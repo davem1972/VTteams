@@ -471,6 +471,11 @@ pub enum BrowserError {
     #[error("the browser was closed before the sign-in finished")]
     Closed,
 
+    /// A silent (headless) browser stayed on the Microsoft sign-in page, which only a person can complete, so waiting
+    /// longer cannot succeed.
+    #[error("the browser profile is at the Microsoft sign-in page; signing in needs a person")]
+    SignInPage,
+
     /// The profile directory could not be created, or a file in it that must go before a launch could not be removed.
     #[error("cannot prepare the browser profile at {}: {source}", path.display())]
     Profile {

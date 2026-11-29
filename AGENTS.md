@@ -316,7 +316,10 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 - **Teams web.** Only the refresh token and identity are persisted. On a grant refusal for the spaces scope `TeamsAuth::token`
   calls `recover` (headless browser on the private profile; `working_session` redeems every refresh token in the page's cache
   issued to the Teams client id, the signed-in account's first, remembering refused ones in a `dead` set). A failed renewal
-  pauses silent renewals (`RENEWAL_PAUSE`).
+  pauses silent renewals (`RENEWAL_PAUSE`). The silent wait (`SILENT_TIMEOUT`) fails early with `BrowserError::SignInPage` when the
+  headless browser stays at the Microsoft sign-in page for `SIGN_IN_PAGE_POLLS` polls in a row: only a person can finish that
+  page. Single sign-on hops pass through it faster. The visible browser never gives up this way. The count is a judgement,
+  not measured.
 - **A refusal for any other scope** goes through `token_locked`: ask the main scope at once. Fine: only that scope is
   withheld and the app shows it as a side call. Refused too: renew now, ask again, and on failure mark the sign-in lost
   (`sign_in_lost`) so `TeamsBackend::live` fails as `AuthError::Expired` at the next poll. Refusals are remembered per scope

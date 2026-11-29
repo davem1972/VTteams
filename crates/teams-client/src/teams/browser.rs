@@ -27,6 +27,18 @@ const PAGE_HOSTS: [&str; 3] = [
     "teams.microsoft.us",
 ];
 
+/// Hosts of the Microsoft sign-in page. A page here is either a hop of Teams' silent SSO (gone within a second or two) or
+/// a prompt only a person can answer.
+const SIGN_IN_HOSTS: [&str; 3] = [
+    "login.microsoftonline.com",
+    "login.microsoftonline.us",
+    "login.live.com",
+];
+
+/// A silent browser that has been at the sign-in page for this many polls in a row (a second apart) is not passing
+/// through it: it is waiting for a person. The number is a judgement (an SSO hop is quick), not a measured value.
+const SIGN_IN_PAGE_POLLS: u32 = 6;
+
 /// Reads the page's `localStorage`, decrypting the entries MSAL.js v4 encrypts at rest, in the page itself with the
 /// browser's own WebCrypto. An encrypted entry is `{id, nonce, data}`; its key comes from the session cookie
 /// `msal.cache.encryption` (`{id, key}`, URL-encoded JSON): HKDF-SHA256 over that key with the entry's nonce as salt
@@ -362,9 +374,11 @@ impl Drop for Browser {
 pub(crate) enum Poll {
     /// A Teams page with a `localStorage` to read, and that page's origin.
     Storage(String, Map<String, Value>),
-    /// The browser is there but there is nothing to read yet: the page is still loading or still at the sign-in
-    /// screen, or the browser did not answer this time.
+    /// The browser is there but there is nothing to read yet: the page is still loading, or the browser did
+    /// not answer this time.
     Waiting,
+    /// The browser answered, no Teams page has storage to read, and a page is at the Microsoft sign-in.
+    SignInPage,
     /// The browser answered and has no window open at all.
     NoWindow,
     /// The browser process has ended.
@@ -391,10 +405,17 @@ fn look(agent: &ureq::Agent, port: u16, last_counts: &Cell<Option<(usize, u64, u
     if !targets.iter().any(|t| t["type"].as_str() == Some("page")) {
         return Poll::NoWindow;
     }
+    let mut at_sign_in = false;
     for t in targets {
         let Ok(page) = url::Url::parse(t["url"].as_str().unwrap_or("")) else {
             continue;
         };
+        if t["type"].as_str() == Some("page")
+            && page.scheme() == "https"
+            && SIGN_IN_HOSTS.contains(&page.host_str().unwrap_or(""))
+        {
+            at_sign_in = true;
+        }
         if t["type"].as_str() != Some("page")
             || page.scheme() != "https"
             || !PAGE_HOSTS.contains(&page.host_str().unwrap_or(""))
@@ -443,7 +464,11 @@ fn look(agent: &ureq::Agent, port: u16, last_counts: &Cell<Option<(usize, u64, u
             );
         }
     }
-    Poll::Waiting
+    if at_sign_in {
+        Poll::SignInPage
+    } else {
+        Poll::Waiting
+    }
 }
 
 /// A browser from an earlier run may still be open on the profile: vtteams was killed (its window closed, say) while one was
@@ -504,23 +529,38 @@ const NO_WINDOW_POLLS: u32 = 10;
 /// ([`AuthError::TimedOut`]), or the browser is gone ([`BrowserError::Closed`]): it has exited, or has had no window
 /// for [`NO_WINDOW_POLLS`] polls in a row. Someone who closes the sign-in window is not left waiting out the timeout,
 /// with every other request failing meanwhile.
+///
+/// With `silent` set (nobody is there to type), a browser that stays at the Microsoft sign-in page for
+/// [`SIGN_IN_PAGE_POLLS`] polls in a row ends the wait with [`BrowserError::SignInPage`]: that page needs a person,
+/// and waiting out the timeout would only delay saying so.
 fn wait_for_sign_in<T>(
     timeout: Duration,
     every: Duration,
+    silent: bool,
     mut poll: impl FnMut() -> Poll,
     mut ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
 ) -> Result<T> {
     let deadline = Instant::now() + timeout;
     let mut without_window = 0;
+    let mut at_sign_in = 0;
     while Instant::now() < deadline {
-        match poll() {
+        let looked = poll();
+        if matches!(looked, Poll::SignInPage) {
+            at_sign_in += 1;
+            if silent && at_sign_in >= SIGN_IN_PAGE_POLLS {
+                return Err(BrowserError::SignInPage.into());
+            }
+        } else {
+            at_sign_in = 0;
+        }
+        match looked {
             Poll::Storage(origin, storage) => {
                 without_window = 0;
                 if let Some(found) = ready(&origin, &storage) {
                     return Ok(found);
                 }
             }
-            Poll::Waiting => without_window = 0,
+            Poll::Waiting | Poll::SignInPage => without_window = 0,
             Poll::NoWindow => {
                 without_window += 1;
                 if without_window >= NO_WINDOW_POLLS {
@@ -544,7 +584,13 @@ pub(crate) fn capture<T>(
 ) -> Result<T> {
     let exe = find_browser(options.executable.as_deref())?;
     let mut browser = Browser::launch(&exe, &options.profile_dir, headless)?;
-    let result = wait_for_sign_in(timeout, Duration::from_secs(1), || browser.poll(), ready);
+    let result = wait_for_sign_in(
+        timeout,
+        Duration::from_secs(1),
+        headless,
+        || browser.poll(),
+        ready,
+    );
     browser.close();
     result
 }
@@ -717,8 +763,8 @@ mod tests {
             1,
         );
         assert!(
-            matches!(look_at(port), Poll::Waiting),
-            "a window still at the sign-in screen is not a Teams page, and not a closed window either"
+            matches!(look_at(port), Poll::SignInPage),
+            "a window at the sign-in screen is not a Teams page and not a closed window: it is reported as the sign-in page"
         );
     }
 
@@ -749,6 +795,21 @@ mod tests {
         wait_for_sign_in(
             Duration::from_millis(timeout_ms),
             Duration::from_millis(1),
+            false,
+            poll,
+            ready,
+        )
+    }
+
+    fn quick_silent<T>(
+        timeout_ms: u64,
+        poll: impl FnMut() -> Poll,
+        ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
+    ) -> Result<T> {
+        wait_for_sign_in(
+            Duration::from_millis(timeout_ms),
+            Duration::from_millis(1),
+            true,
             poll,
             ready,
         )
@@ -791,6 +852,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found, "https://teams.cloud.microsoft");
+    }
+
+    #[test]
+    fn a_silent_browser_stuck_at_the_sign_in_page_gives_up_at_once() {
+        let started = Instant::now();
+        let err = quick_silent(60_000, || Poll::SignInPage, |_, _| None::<()>).unwrap_err();
+        assert!(
+            matches!(err, Error::Browser(BrowserError::SignInPage)),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "did not wait out the timeout"
+        );
+    }
+
+    #[test]
+    fn a_hop_through_the_sign_in_page_is_not_given_up_on() {
+        let mut polls = 0;
+        let found = quick_silent(
+            60_000,
+            || {
+                polls += 1;
+                // Nearly enough sign-in polls to give up, a poll elsewhere (which resets the count), nearly
+                // enough again, then the Teams page: single sign-on passing through.
+                match polls {
+                    n if n < SIGN_IN_PAGE_POLLS => Poll::SignInPage,
+                    n if n == SIGN_IN_PAGE_POLLS => Poll::Waiting,
+                    n if n < 2 * SIGN_IN_PAGE_POLLS => Poll::SignInPage,
+                    _ => Poll::Storage("https://teams.cloud.microsoft".into(), Map::new()),
+                }
+            },
+            |origin, _| Some(origin.to_string()),
+        )
+        .unwrap();
+        assert_eq!(found, "https://teams.cloud.microsoft");
+    }
+
+    #[test]
+    fn a_visible_browser_waits_at_the_sign_in_page_for_the_person() {
+        let err = quick(30, || Poll::SignInPage, |_, _| None::<()>).unwrap_err();
+        assert!(matches!(err, Error::Auth(AuthError::TimedOut)), "{err:?}");
     }
 
     #[test]
