@@ -44,11 +44,12 @@ fn skin() -> MadSkin {
 /// recognised at all, and a backslash-escaped `_` (`%AI\_Service`, written by htmd or `plain_to_markdown` to stop a
 /// literal underscore in someone's text from being misread, though termimad was never going to) is not unescaped the
 /// way `\*` is, so the backslash itself would reach the screen. pulldown-cmark follows CommonMark, so let it say which
-/// delimiters really are emphasis: those are rewritten to `*` / `**`, every other `*` is escaped, `\_` is unescaped,
+/// delimiters really are emphasis: those are rewritten to `*` / `**`, every other `*` is escaped, `\_` (and the `\$`, `\&`,
+/// `\[`, `\]` htmd writes) is unescaped,
 /// and code, list bullets and rules are left alone.
 fn normalize_emphasis(md: &str) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag};
-    if !md.contains(['*', '_']) {
+    if !md.contains(['*', '_', '\\']) {
         return md.to_string();
     }
     let mut delims = std::collections::HashSet::new();
@@ -88,8 +89,19 @@ fn normalize_emphasis(md: &str) -> String {
             // not treat `\_` as an escape sequence either: it shows the backslash. So `%AI\_Service`
             // would otherwise reach the screen with a literal backslash in it; drop it here instead,
             // since termimad was never going to read the underscore as emphasis regardless.
+            //
+            // In CommonMark a backslash before any ASCII punctuation is an escape, and termimad shows the backslash for
+            // all but `*`, `` ` ``, `~`, `|` and `\` itself: a message about "$2.30" would show as "\$2.30" and an
+            // agent's "\<MAXSTACK>" with its backslash. So it goes, except where the character would then start
+            // something at the head of a line (`#`, `>`, `-`, `+`, a number's `.` or `)`).
             match chars.next() {
-                Some((_, '_')) => out.push('_'),
+                Some((_, next))
+                    if next.is_ascii_punctuation()
+                        && !matches!(next, '*' | '`' | '~' | '|' | '\\')
+                        && !starts_something(out.rsplit('\n').next().unwrap_or(""), next) =>
+                {
+                    out.push(next);
+                }
                 Some((_, next)) => {
                     out.push(c);
                     out.push(next);
@@ -107,13 +119,76 @@ fn normalize_emphasis(md: &str) -> String {
     out
 }
 
+/// A table's delimiter row (`| - | - |`) needs three dashes in each cell: termimad reads a one-dash cell as a list bullet
+/// and draws "•" where the rule should be. htmd writes the row as wide as the widest cell, so a table of one-character
+/// cells (a spreadsheet's `1 | 2`) comes out that way. pulldown-cmark says where each table is; only its second line is
+/// touched, so text that merely looks like a delimiter row, and code, are left alone.
+fn widen_table_delimiters(md: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    if !md.contains('|') {
+        return md.to_string();
+    }
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (event, range) in Parser::new_ext(md, Options::ENABLE_TABLES).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Table(_))) {
+            continue;
+        }
+        let mut lines = md[range.clone()].split_inclusive('\n');
+        let (Some(first), Some(second)) = (lines.next(), lines.next()) else {
+            continue;
+        };
+        let delimiter = second.trim_end_matches(['\r', '\n']);
+        let widened = delimiter
+            .split('|')
+            .map(|cell| {
+                let rule = cell.trim();
+                let dashes = rule.chars().filter(|&c| c == '-').count();
+                if dashes == 0 || dashes >= 3 || !rule.chars().all(|c| matches!(c, '-' | ':')) {
+                    return cell.to_owned();
+                }
+                let (left, right) = (rule.starts_with(':'), rule.ends_with(':'));
+                let rule = format!(
+                    "{}{}{}",
+                    if left { ":" } else { "" },
+                    "-".repeat(3 - usize::from(left) - usize::from(right)),
+                    if right { ":" } else { "" }
+                );
+                cell.replace(cell.trim(), &rule)
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        if widened != delimiter {
+            let start = range.start + first.len();
+            edits.push((start..start + delimiter.len(), widened));
+        }
+    }
+    let mut out = md.to_string();
+    for (range, text) in edits.into_iter().rev() {
+        out.replace_range(range, &text);
+    }
+    out
+}
+
+/// Whether `next`, written after `line_so_far` (the text of its line up to it), would start a heading, a quote, a list
+/// item or a numbered one if it lost its backslash.
+fn starts_something(line_so_far: &str, next: char) -> bool {
+    match next {
+        '#' | '>' | '-' | '+' => line_so_far.chars().all(|c| c == ' '),
+        '.' | ')' => {
+            let digits = line_so_far.trim_start();
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 /// Lay out `md` for `width` columns and return styled lines.
 pub fn render_markdown(md: &str, width: usize) -> Vec<Line<'static>> {
     // crossterm drops colour codes when stdout is not a terminal (tests, `--dump`, pipes). We parse the codes
     // ourselves rather than print them, so always emit them.
     termimad::crossterm::style::force_color_output(true);
     let skin = skin();
-    let md = normalize_emphasis(md);
+    let md = normalize_emphasis(&widen_table_delimiters(md));
     let text = FmtText::from(&skin, &md, Some(width.max(10)));
     ansi_to_lines(&text.to_string())
 }
@@ -445,6 +520,113 @@ mod tests {
         // A code span or block is someone's literal text and is left exactly as written.
         assert_eq!(plain(r"`a\_b`"), r"a\_b");
         assert!(plain("```\nlet a = x\\_y;\n```").contains(r"x\_y"));
+    }
+
+    #[test]
+    fn a_table_of_one_character_cells_gets_a_rule_not_bullets() {
+        let shown = |md: &str| {
+            render_markdown(md, 40)
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|s| s.content.to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for md in [
+            "| a | b |\n| - | - |\n| 1 | 2 |",
+            "| a | b |\n|:-:|-:|\n| 1 | 2 |",
+            "| a | b |\n| -- | - |\n| 1 | 2 |",
+        ] {
+            let table = shown(md);
+            assert!(!table.contains('•'), "{md:?}: {table}");
+            assert!(table.contains('─'), "{md:?}: {table}");
+        }
+        // Wider cells, text that only looks like a rule, and code are left as they are.
+        assert_eq!(
+            widen_table_delimiters("| aaa | bbb |\n| --- | :-: |\n| 1 | 2 |"),
+            "| aaa | bbb |\n| --- | :-: |\n| 1 | 2 |"
+        );
+        assert_eq!(
+            widen_table_delimiters("just text\n- | -"),
+            "just text\n- | -"
+        );
+        assert_eq!(
+            widen_table_delimiters("```\n| a |\n| - |\n```"),
+            "```\n| a |\n| - |\n```"
+        );
+        // Alignment colons stay, and the row stays a rule.
+        assert_eq!(
+            widen_table_delimiters("| a | b |\n|:-|-:|\n| 1 | 2 |"),
+            "| a | b |\n|:--|--:|\n| 1 | 2 |"
+        );
+    }
+
+    /// A directory tree is box-drawing characters in a fence, and a message may use one in a sentence. Neither is a table
+    /// that has been drawn already: the fence closes, what follows it shows, and emphasis next to the line still works.
+    #[test]
+    fn box_drawing_characters_in_a_fence_or_in_prose_change_nothing_around_them() {
+        let md = "before\n\n```\nproject/\n├── src\n│   └── main.rs\n└── Cargo.toml\n```\n\nafter **bold**\n\nUse ─ for lines and **bold**";
+        let lines = render_markdown(md, 60)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let text = lines.join("\n");
+        for wanted in [
+            "before",
+            "project/",
+            "├── src",
+            "└── Cargo.toml",
+            "after bold",
+            "Use ─ for lines and bold",
+        ] {
+            assert!(text.contains(wanted), "{wanted:?} in:\n{text}");
+        }
+        assert!(!text.contains("```") && !text.contains("**"), "{text}");
+    }
+    #[test]
+    fn a_backslash_before_any_punctuation_is_an_escape_and_shows_no_backslash() {
+        // What an agent writes to keep `<MAXSTACK>` from being read as a tag.
+        assert_eq!(
+            plain(r"error handler registration in case of \<MAXSTACK>"),
+            "error handler registration in case of <MAXSTACK>"
+        );
+        for c in "!\"%'(),/:;<=?@^{}".chars() {
+            assert_eq!(plain(&format!(r"a \{c} b")), format!("a {c} b"), "{c}");
+        }
+        // At the head of a line the character would start something, so it keeps its backslash there.
+        assert_eq!(plain(r"\# not a heading"), r"\# not a heading");
+        assert_eq!(plain(r"\- not a list"), r"\- not a list");
+        assert_eq!(plain(r"\> not a quote"), r"\> not a quote");
+        assert_eq!(plain(r"1\. not a list"), r"1\. not a list");
+        // Mid-line they are plain characters.
+        assert_eq!(plain(r"issue \#42, a \- b, 3\.5"), "issue #42, a - b, 3.5");
+        // The ones termimad handles itself are left to it, and code is left as written.
+        assert_eq!(plain(r"\*not bold\* and a\|b"), "*not bold* and a|b");
+        assert_eq!(plain(r"`\<x>`"), r"\<x>");
+    }
+
+    #[test]
+    fn the_other_characters_htmd_escapes_show_no_backslash_either() {
+        // A message about money, an ampersand and brackets, as htmd writes it.
+        assert_eq!(
+            plain(r"about \$2.30 for R\&D \[draft\]"),
+            "about $2.30 for R&D [draft]"
+        );
+        // An escaped backslash stays one, and code is left as written.
+        assert_eq!(plain(r"a \\ b"), r"a \ b");
+        assert_eq!(plain(r"`\$x`"), r"\$x");
+        // Through the whole path from a Teams message.
+        let md = crate::convert::html_to_markdown("<p>that's about $2.30</p>", "me");
+        assert_eq!(plain(&md), "that's about $2.30");
     }
     #[test]
     fn headings_are_styled_not_plain() {

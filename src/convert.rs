@@ -190,6 +190,70 @@ fn normalize_pre(html: &str) -> String {
     out
 }
 
+/// Whether `lower` (lower-case HTML) has an element named `name` starting at `at`: `<th` is the cell, not `<thead`.
+fn tag_at(lower: &str, at: usize, name: &str) -> bool {
+    lower[at..]
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(name))
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+/// Markdown has no table without a header row, and the converter gives a table with no `<th>` up altogether: its cells
+/// come out as paragraphs, which loses the rows and columns. Tables pasted from a spreadsheet are like that. The first
+/// row of such a table is made the header, which is how Markdown would write it, so the structure survives. A table
+/// that has a header, or holds another table, is left as it is.
+fn normalize_tables(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<table") {
+        return html.to_owned();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    while let Some(start) = lower[at..].find("<table").map(|i| at + i) {
+        let Some(end) = lower[start..].find("</table>").map(|i| start + i) else {
+            break;
+        };
+        let body = start + "<table".len();
+        let has = |name: &str| {
+            (body..end).any(|i| lower.as_bytes()[i] == b'<' && tag_at(&lower, i, name))
+        };
+        out.push_str(&html[at..start]);
+        let first_row =
+            (body..end).find(|&i| lower.as_bytes()[i] == b'<' && tag_at(&lower, i, "tr"));
+        let row_end = first_row.and_then(|row| lower[row..end].find("</tr").map(|i| row + i));
+        match (first_row, row_end) {
+            (Some(row), Some(row_end)) if !has("th") && !has("table") => {
+                out.push_str(&html[start..row]);
+                let mut cursor = row;
+                while cursor < row_end {
+                    let rest = &lower[cursor..row_end];
+                    let Some(i) = rest.find('<').map(|i| cursor + i) else {
+                        break;
+                    };
+                    out.push_str(&html[cursor..i]);
+                    if tag_at(&lower, i, "td") {
+                        out.push_str("<th");
+                        cursor = i + "<td".len();
+                    } else if lower[i..].starts_with("</td")
+                        && !lower[i + 4..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                    {
+                        out.push_str("</th");
+                        cursor = i + "</td".len();
+                    } else {
+                        out.push('<');
+                        cursor = i + 1;
+                    }
+                }
+                out.push_str(&html[cursor..end]);
+            }
+            _ => out.push_str(&html[start..end]),
+        }
+        at = end;
+    }
+    out.push_str(&html[at..]);
+    out
+}
+
 fn normalize_bare_code(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -445,7 +509,9 @@ pub fn html_to_markdown(html: &str, me_id: &str) -> String {
     if nests_too_deeply(html) || has_more_elements_than(html, MAX_HTML_ELEMENTS) {
         return tidy(&html_to_plain(html));
     }
-    let html = normalize_bare_code(&normalize_pre(&normalize_codeblocks(html)));
+    let html = normalize_bare_code(&normalize_pre(&normalize_codeblocks(&normalize_tables(
+        html,
+    ))));
     let converted = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("vtteams-convert".into())
@@ -1887,6 +1953,52 @@ mod tests {
     fn list_markers_are_narrowed_outside_code() {
         let md = tidy("*   one\n1.  two\n```\n*   keep\n```");
         assert_eq!(md, "* one\n1. two\n```\n*   keep\n```");
+    }
+
+    #[test]
+    fn a_table_with_no_header_row_keeps_its_rows_and_columns() {
+        // A spreadsheet's paste has only cells; without a header row the converter used to give paragraphs.
+        let md = html_to_markdown(
+            "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></tbody></table>",
+            "me",
+        );
+        assert_eq!(md, "| a | b |\n| - | - |\n| 1 | 2 |");
+        // Upper case and attributes are the same table.
+        let md = html_to_markdown(
+            "<TABLE border=1><TR class=x><TD>a</TD><TD>b</TD></TR><TR><TD>1</TD><TD>2</TD></TR></TABLE>",
+            "me",
+        );
+        assert_eq!(md, "| a | b |\n| - | - |\n| 1 | 2 |");
+        // Two tables in one message, text between them kept.
+        let md = html_to_markdown(
+            "<table><tr><td>a</td></tr></table><p>mid</p><table><tr><td>b</td></tr></table>",
+            "me",
+        );
+        assert_eq!(md, "| a |\n| - |\n\nmid\n\n| b |\n| - |");
+    }
+
+    #[test]
+    fn a_table_that_has_a_header_or_holds_a_table_is_left_as_it_is() {
+        let with_header =
+            "<table><thead><tr><th>h</th></tr></thead><tbody><tr><td>x</td></tr></tbody></table>";
+        assert_eq!(html_to_markdown(with_header, "me"), "| h |\n| - |\n| x |");
+        assert_eq!(
+            normalize_tables(with_header),
+            with_header,
+            "a header is not promoted twice"
+        );
+        let nested = "<table><tr><td><table><tr><td>in</td></tr></table></td></tr></table>";
+        assert_eq!(normalize_tables(nested), nested);
+        // Truncated or hostile markup does not panic and keeps its text.
+        for html in [
+            "<table><tr><td>a</td>",
+            "<table",
+            "<table><tr",
+            "</table><table></table>",
+        ] {
+            let _ = normalize_tables(html);
+        }
+        assert_eq!(html_to_markdown("<table><tr><td>a</td>", "me"), "a");
     }
 
     #[test]
