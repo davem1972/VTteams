@@ -522,6 +522,13 @@ pub enum StoreError {
         source: std::io::Error,
     },
 
+    /// Stored bytes exceed the limit requested by the caller.
+    #[error("stored value is larger than the {limit_bytes}-byte limit")]
+    TooLarge {
+        /// The largest accepted value.
+        limit_bytes: usize,
+    },
+
     /// Stored credentials exist but are not in a readable format.
     #[error("stored credentials are unreadable: {source}")]
     Corrupt {

@@ -469,7 +469,17 @@ fn unreadable(e: VaultError) -> StoreError {
 
 impl CredentialStore for EncryptedStore {
     fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(sealed) = self.file.load()? else {
+        self.load_bounded(MAX_CREDENTIAL_BYTES)
+            .map_err(|error| match error {
+                StoreError::TooLarge { .. } => unreadable(VaultError::Open(OpenError::TooLarge)),
+                other => other,
+            })
+    }
+
+    fn load_bounded(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        let max_plain = max_bytes.min(MAX_CREDENTIAL_BYTES);
+        let max_sealed = HEADER_LEN.saturating_add(TAG_LEN).saturating_add(max_plain);
+        let Some(sealed) = self.file.load_bounded(max_sealed)? else {
             return Ok(None);
         };
         let key = match self.keys.get() {
@@ -477,12 +487,17 @@ impl CredentialStore for EncryptedStore {
             Ok(None) => return Err(unreadable(VaultError::KeyMissing)),
             Err(e) => return Err(unreadable(VaultError::Key(e))),
         };
-        open(&key, &self.aad(), &sealed, MAX_CREDENTIAL_BYTES)
+        open(&key, &self.aad(), &sealed, max_plain)
             .map(|plain| Some(plain.to_vec()))
             .map_err(|e| unreadable(VaultError::Open(e)))
     }
 
     fn save(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        if bytes.len() > MAX_CREDENTIAL_BYTES {
+            return Err(StoreError::TooLarge {
+                limit_bytes: MAX_CREDENTIAL_BYTES,
+            });
+        }
         let cannot_encrypt = |e: VaultError| StoreError::Io {
             action: "encrypt",
             path: self.file.path().to_path_buf(),
@@ -720,6 +735,30 @@ mod tests {
         assert!(keys.has_key());
         assert!(store.clear().unwrap() && !store.clear().unwrap());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encrypted_store_limits_plaintext_and_ciphertext_before_returning_data() {
+        let dir = temp("bounded-store");
+        let keys = MemoryKeys::new();
+        let store = store(&dir, keys);
+        assert!(matches!(
+            store.save(&vec![0; MAX_CREDENTIAL_BYTES + 1]),
+            Err(StoreError::TooLarge {
+                limit_bytes: MAX_CREDENTIAL_BYTES
+            })
+        ));
+        assert!(!store.path().exists(), "oversized plaintext is not sealed");
+
+        store.save(b"small").unwrap();
+        assert_eq!(
+            store.load_bounded(5).unwrap().as_deref(),
+            Some(&b"small"[..])
+        );
+        assert!(matches!(
+            store.load_bounded(4),
+            Err(StoreError::TooLarge { limit_bytes: _ })
+        ));
     }
 
     #[test]

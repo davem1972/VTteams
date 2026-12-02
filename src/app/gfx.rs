@@ -215,6 +215,10 @@ impl App {
 
     /// The window changed size: if the cell size came from the system, read it again.
     pub fn on_resize(&mut self, system_cell: Option<CellPx>) {
+        self.begin_agent_permission_frame();
+        if let crate::app::Overlay::AgentWrite(write) = &mut self.overlay {
+            write.layout_stale = true;
+        }
         if self.gfx.cell_from_system
             && let Some(cell) = system_cell
             && self.gfx.cell != Some(cell)

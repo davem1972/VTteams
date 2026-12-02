@@ -105,6 +105,20 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     cache_dir_from(|var| std::env::var_os(var), os)
 }
 
+/// The runtime directory for private transient sockets, when the platform provides an absolute one.
+#[cfg(unix)]
+pub fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// The system temporary directory for a private transient socket when runtime and cache paths are too long.
+#[cfg(unix)]
+pub fn temp_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
 /// The operating systems whose cache location differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Os {
@@ -143,8 +157,10 @@ fn cache_dir_from(
 pub struct Vault {
     pub mode: CredentialsMode,
     /// The key in the operating system's credential store. `None` only with `credentials = file`, when that store cannot
-    /// be used: nothing is then encrypted, and there is no cache.
+    /// be used: the sign-in is plaintext and there is no cache.
     pub keys: Option<Arc<dyn KeyProvider>>,
+    /// Why opening the key provider failed, retained so assistant storage can fail closed with a useful notice.
+    pub key_error: Option<String>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -152,6 +168,7 @@ impl std::fmt::Debug for Vault {
         f.debug_struct("Vault")
             .field("mode", &self.mode)
             .field("keys", &self.keys.is_some())
+            .field("key_error", &self.key_error.is_some())
             .finish()
     }
 }
@@ -159,7 +176,11 @@ impl std::fmt::Debug for Vault {
 impl Vault {
     /// A vault with no key store, for the demo and the one-frame dump of nothing stored.
     pub fn none(mode: CredentialsMode) -> Self {
-        Self { mode, keys: None }
+        Self {
+            mode,
+            keys: None,
+            key_error: None,
+        }
     }
 }
 
@@ -187,11 +208,16 @@ pub fn open_vault_with(
         Ok(keys) => Ok(Vault {
             mode,
             keys: Some(keys),
+            key_error: None,
         }),
         Err(e) if mode.encrypts() => Err(unusable_store(&e)),
         Err(e) => {
             log::info!("no credential store for the cache ({e}); the cache is off");
-            Ok(Vault { mode, keys: None })
+            Ok(Vault {
+                mode,
+                keys: None,
+                key_error: Some(e.to_string()),
+            })
         }
     }
 }

@@ -112,6 +112,22 @@ impl App {
 
     /// Edit the selected message.
     pub(super) fn edit_selected(&mut self) {
+        // The assistant's turns: a prompt of yours goes back in the prompt box to be sent again (it cannot be changed
+        // where it was, the agent has already heard it); a reply is the agent's and cannot be edited.
+        if let Some(item) = self.state().and_then(|st| st.selected_item()).cloned() {
+            if item.prompt {
+                self.agent_on();
+                self.editor.set_text(&item.text);
+                self.focus = Focus::Editor;
+                self.set_status(
+                    "prompt put back in the box: change it and send it again",
+                    false,
+                );
+            } else {
+                self.set_status("the assistant's reply cannot be edited; y copies it", true);
+            }
+            return;
+        }
         if self.refuse_edit_in_channel() {
             return;
         }
@@ -153,6 +169,9 @@ impl App {
     }
 
     fn begin_edit(&mut self, m: &Msg) {
+        // Whatever is being edited was sent to the chat, so what is written is a message again, never a prompt:
+        // Enter then saves the edit and cannot go to the assistant.
+        self.show_teams_tab();
         if self.refuse_edit_in_channel() {
             return;
         }
@@ -312,6 +331,11 @@ impl App {
             .editing
             .as_ref()
             .is_some_and(|e| e.chat_id == chat_id && e.message_id == message_id);
+        let parked_ours = self
+            .boxes
+            .get(&chat_id)
+            .and_then(|state| state.editing.as_ref())
+            .is_some_and(|e| e.chat_id == chat_id && e.message_id == message_id);
         match result {
             Ok(()) => {
                 if let Some(st) = self.states.get_mut(&chat_id) {
@@ -321,11 +345,23 @@ impl App {
                 }
                 if ours {
                     self.cancel_edit(true);
+                } else if parked_ours
+                    && let Some(state) = self.boxes.get_mut(&chat_id)
+                    && let Some(editing) = state.editing.take()
+                {
+                    state.text = editing.draft;
                 }
                 self.set_status("message edited", false);
             }
             Err(e) => {
                 if ours && let Some(editing) = self.editing.as_mut() {
+                    editing.saving = false;
+                } else if parked_ours
+                    && let Some(editing) = self
+                        .boxes
+                        .get_mut(&chat_id)
+                        .and_then(|state| state.editing.as_mut())
+                {
                     editing.saving = false;
                 }
                 let what = if e.delivery_unknown() {

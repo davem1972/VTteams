@@ -19,6 +19,25 @@ pub trait CredentialStore: Send + Sync {
     /// [`StoreError`] when the storage exists but cannot be read.
     fn load(&self) -> Result<Option<Vec<u8>>, StoreError>;
 
+    /// Load the stored bytes only if they fit within `max_bytes`.
+    ///
+    /// Implementations backed by files should enforce the limit while reading, before allocating the whole file.
+    /// The default preserves compatibility for stores that hold an already-bounded value in memory.
+    ///
+    /// # Errors
+    /// [`StoreError`] when the storage cannot be read or its value exceeds `max_bytes`.
+    fn load_bounded(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(bytes) = self.load()? else {
+            return Ok(None);
+        };
+        if bytes.len() > max_bytes {
+            return Err(StoreError::TooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
     /// Replace the stored bytes. Implementations should not leave a half-written value behind on failure.
     ///
     /// # Errors
@@ -85,6 +104,26 @@ impl CredentialStore for FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(self.io("read", &self.path, e)),
         }
+    }
+
+    fn load_bounded(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        use std::io::Read;
+        let file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(self.io("read", &self.path, e)),
+        };
+        let read_limit = (max_bytes as u64).saturating_add(1);
+        let mut bytes = Vec::new();
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.io("read", &self.path, e))?;
+        if bytes.len() > max_bytes {
+            return Err(StoreError::TooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+        Ok(Some(bytes))
     }
 
     fn save(&self, bytes: &[u8]) -> Result<(), StoreError> {
@@ -241,6 +280,25 @@ mod tests {
         store.save(b"x").unwrap();
         assert_eq!(store.load().unwrap().as_deref(), Some(&b"x"[..]));
         assert!(store.clear().unwrap() && !store.clear().unwrap());
+    }
+
+    #[test]
+    fn file_store_bounded_load_accepts_the_limit_and_rejects_the_next_byte() {
+        let dir = crate::testdir::TestDir::new("store-bounded");
+        let store = FileStore::new(dir.join("credentials"));
+        store.save(b"1234").unwrap();
+        assert_eq!(
+            store.load_bounded(4).unwrap().as_deref(),
+            Some(&b"1234"[..])
+        );
+        assert!(matches!(
+            store.load_bounded(3),
+            Err(StoreError::TooLarge { limit_bytes: 3 })
+        ));
+        assert!(matches!(
+            store.load_bounded(0),
+            Err(StoreError::TooLarge { limit_bytes: 0 })
+        ));
     }
 
     #[cfg(any(feature = "graph", feature = "teams"))]

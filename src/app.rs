@@ -1,5 +1,8 @@
 //! Application coordination, background work and event routing.
 
+mod agent_settings;
+mod agent_write;
+mod agent_write_edit;
 mod cache;
 mod chat;
 mod chats;
@@ -21,7 +24,19 @@ mod sign_in;
 mod status;
 mod teams;
 
+use crate::agent::{
+    AgentError, AgentGuardSignal, AgentLink, FocusTab, Inbound as AgentInbound, Launch, McpServer,
+    NewSession, Outbound, PermissionRequest, PermissionResult, PromptStop, RequestHandle,
+    SessionId, SessionKind,
+    confirm::WriteGate,
+    mcp::{McpEndpoint, McpMethod, McpRequest, McpResponse},
+    permit::{PendingPermission, WritePermit},
+    tools::{self, LoadedData, Scope, ToolData, ToolJob, ToolRegistry, ToolResult},
+    transcript::Transcript,
+};
+use crate::assistant_state::{Saved, SavedSession};
 use crate::bell::Bell;
+use crate::chat_settings::ChatSettings;
 pub use chat::ChatState;
 use chat::Fetch;
 use chats::ChatList;
@@ -50,10 +65,12 @@ use crate::workers::{Job, Lane, Workers};
 use chrono::Utc;
 use image::RgbImage;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::{HashMap, HashSet};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use teams_client::{
@@ -70,11 +87,36 @@ const OPEN_DWELL: Duration = Duration::from_millis(150);
 /// The least time between two steps of the animation clock (`App::tick`). The loop wakes every 60 ms when idle, and sooner
 /// when a key arrives or a picture is being encoded; the clock does not run faster for that.
 const TICK_EVERY: Duration = Duration::from_millis(50);
+const MAX_AGENT_SESSIONS: usize = 4;
+/// How many `teams_wait_for_messages` calls may be waiting at once.
+const MAX_WATCHES: usize = 8;
+/// How often a conversation an agent is watching is read, whoever is looking at it and however idle the person is. A
+/// push hint from the service brings the read forward.
+const WATCH_POLL: Duration = Duration::from_secs(15);
+/// How often the log says a watch is still waiting.
+const WATCH_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// A `teams_wait_for_messages` call that is waiting for something to arrive. The agent's MCP request stays open, and
+/// the app answers it from the polling it does anyway.
+struct Watch {
+    /// Numbers a watch in the log, so its lines can be followed from start to end.
+    id: u64,
+    session: SessionId,
+    request: tools::WatchRequest,
+    /// When the log last said this watch was still waiting.
+    last_beat: Instant,
+    /// The cursor: messages created after this are new. Set from the newest loaded message when the call gave none.
+    since_ms: Option<i64>,
+    started: Instant,
+    response: SyncSender<McpResponse>,
+}
 /// The header's gradient moves once for this many ticks (240 ms: about four times a second at most).
 const HEADER_EVERY: usize = 4;
 /// How often to retry [`App::fetch_me`] while it has not yet succeeded; `Schedule::due` backs this off on repeated
 /// failures the same way the chat list and message polls do.
 const ME_RETRY: Duration = Duration::from_secs(20);
+static NEXT_BACKEND_INSTANCE: AtomicU64 = AtomicU64::new(1);
+static NEXT_AGENT_SESSION: AtomicU64 = AtomicU64::new(1);
 /// How long the service asked us to wait, when `e` is a throttled answer (a missing hint counts as a default wait).
 fn throttle_hold(e: &Error) -> Option<Duration> {
     match e {
@@ -83,6 +125,67 @@ fn throttle_hold(e: &Error) -> Option<Duration> {
         }
         _ => None,
     }
+}
+
+fn throttle_hold_for_tool(job: &ToolJob, data: &ToolData) -> Option<Duration> {
+    match data {
+        ToolData::Messages(Err(error)) | ToolData::Search(Err(error))
+            if job.conversation_id().is_some() =>
+        {
+            throttle_hold(error)
+        }
+        ToolData::Chats(Err(error)) | ToolData::Me(Err(error)) => throttle_hold(error),
+        ToolData::Teams(Err(error)) => throttle_hold(error),
+        _ => None,
+    }
+}
+
+fn send_tool_response(response: SyncSender<McpResponse>, result: ToolResult) {
+    deliver_tool_response(response, result);
+}
+
+/// Answer a tool call, and say whether the agent was still there to take the answer: it is not when its call was
+/// abandoned, and nothing else says so.
+fn deliver_tool_response(response: SyncSender<McpResponse>, result: ToolResult) -> bool {
+    log::debug!(
+        "assistant: tool answered {}",
+        if result.is_error {
+            "with an error"
+        } else {
+            "ok"
+        }
+    );
+    response
+        .send(McpResponse::Result(json!({
+            "content": [{ "type": "text", "text": result.text }],
+            "structuredContent": result.structured,
+            "isError": result.is_error
+        })))
+        .is_ok()
+}
+
+/// End a watch with `result` and log how it went: how long it waited, why it ended, and whether the agent took the
+/// answer. Counts, durations and a tagged id only; never a message, a name or a title.
+fn finish_watch(watch: Watch, result: ToolResult, outcome: &str) {
+    let tag = teams_client::id_tag(&watch.request.conversation);
+    let waited = watch.started.elapsed().as_millis();
+    let errored = result.is_error;
+    let delivered = deliver_tool_response(watch.response, result);
+    log::info!(
+        "assistant: session {:?} watch #{} on {tag} ended after {waited} ms: {outcome}{}{}",
+        watch.session,
+        watch.id,
+        if errored {
+            " (answered with an error)"
+        } else {
+            ""
+        },
+        if delivered {
+            ""
+        } else {
+            "; the agent had stopped listening, so nothing was delivered"
+        }
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +224,12 @@ pub enum Overlay {
     SignIn {
         since: Instant,
     },
+    /// A reverse ACP request that must be answered with an advertised option or cancelled.
+    AgentPermission(PendingPermission),
+    /// A prepared Teams write; distinct from an ACP permission request.
+    AgentWrite(WritePermit),
+    /// The settings of the open chat's assistant (`App::agent_settings`, `app/agent_settings.rs`).
+    AgentSettings,
 }
 
 /// What choosing an emoji in the selector does.
@@ -242,6 +351,33 @@ pub enum Ev {
     SignedIn(Result<(), Error>),
     /// The start-up cache was written (its size), or could not be. Only logged: nobody asked for it.
     CacheWritten(Result<usize, String>),
+    /// A typed ACP event. This is intentionally not a Teams sign-in failure.
+    Agent(AgentInbound),
+    /// A read-only MCP job completed on a backend worker; this is never a sign-in-loss event.
+    AgentTool {
+        session: SessionId,
+        result: Result<(ToolJob, ToolData), Error>,
+        response: SyncSender<McpResponse>,
+    },
+    /// A confirmed assistant write finished on the interactive backend lane.
+    AgentWriteFinished {
+        session: SessionId,
+        id: u64,
+        action: String,
+        conversation: String,
+        fingerprints: Vec<String>,
+        result: Result<Option<String>, Error>,
+        response: SyncSender<McpResponse>,
+        edited: Option<String>,
+    },
+    /// Reaction catalogue fetched before a reaction is shown for approval.
+    AgentReactionCatalog {
+        session: SessionId,
+        name: String,
+        arguments: Value,
+        response: SyncSender<McpResponse>,
+        result: Result<Vec<EmojiInfo>, Error>,
+    },
 }
 
 impl Ev {
@@ -296,6 +432,117 @@ struct Desktop {
     open_dwell: Duration,
 }
 
+struct AgentHost {
+    /// Asked of the agent for every session (`assistant_profiles.NAME.model` and `.effort`).
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    link: Box<dyn AgentLink>,
+    launch: Launch,
+    session_cwd: PathBuf,
+    extra_mcp_servers: Vec<McpServer>,
+    session: SessionId,
+    mcp_requests_tx: Sender<McpRequest>,
+    additional_mcp_endpoints: HashMap<SessionId, McpEndpoint>,
+    additional_sessions: HashMap<SessionId, AgentSession>,
+    session_order: Vec<SessionId>,
+    bridge_executable: Option<PathBuf>,
+    mcp_setup_error: Option<String>,
+    mcp_endpoint: Option<McpEndpoint>,
+    mcp_requests: Receiver<McpRequest>,
+    tools: ToolRegistry,
+    confirm: WriteGate,
+    pending_writes: HashMap<u64, PendingAgentWrite>,
+    signal: Option<AgentGuardSignal>,
+    started: bool,
+    ready: bool,
+    dead: bool,
+    /// The main session has had its briefing (`agent::briefing`) with a prompt.
+    briefed: bool,
+    /// Something was said in the main session. The agent keeps a session only once it is used, so an unused one is not
+    /// asked for by a later run.
+    used: bool,
+    /// The agent's own id for the main session, which a later run can ask it to load.
+    remote_id: Option<String>,
+    /// The agent is replaying the main session's history into the transcript.
+    restoring: bool,
+    prompt_open: bool,
+    cancel_requested: bool,
+    composer: String,
+    transcript: Transcript,
+    permissions: VecDeque<PendingPermission>,
+}
+
+/// The fields of one assistant session that loading an earlier session changes, main or not.
+struct SessionSlots<'a> {
+    transcript: &'a mut Transcript,
+    remote_id: &'a mut Option<String>,
+    restoring: &'a mut bool,
+    briefed: &'a mut bool,
+    used: &'a mut bool,
+    ready: &'a mut bool,
+}
+
+struct AgentSession {
+    kind: SessionKind,
+    ready: bool,
+    dead: bool,
+    briefed: bool,
+    /// Something was said in this session (see `AgentHost::used`).
+    used: bool,
+    /// The agent's own id for this session, which a later run can ask it to load.
+    remote_id: Option<String>,
+    /// Brought back from the last run but not asked for yet: it loads when first shown.
+    unloaded: bool,
+    /// The agent is replaying this session's history into the transcript.
+    restoring: bool,
+    prompt_open: bool,
+    cancel_requested: bool,
+    composer: String,
+    transcript: Transcript,
+    tools: ToolRegistry,
+    /// What the person set for this chat's assistant: folders, instructions and its own model, effort and mode.
+    settings: ChatSettings,
+}
+
+impl AgentSession {
+    fn new(kind: SessionKind) -> Self {
+        Self {
+            kind,
+            ready: false,
+            dead: false,
+            briefed: false,
+            used: false,
+            remote_id: None,
+            unloaded: false,
+            restoring: false,
+            prompt_open: false,
+            cancel_requested: false,
+            composer: String::new(),
+            transcript: Transcript::default(),
+            tools: ToolRegistry::new(),
+            settings: ChatSettings::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TeamsBox {
+    text: String,
+    editing: Option<Editing>,
+    replying: Option<Replying>,
+    subject: Option<String>,
+}
+
+impl TeamsBox {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.editing.is_none()
+            && self.replying.is_none()
+            && self.subject.is_none()
+    }
+}
+
 /// The stand-ins an app built by [`App::for_test`] uses, for a test to read and fill.
 #[cfg(test)]
 pub struct Fakes {
@@ -303,6 +550,13 @@ pub struct Fakes {
     pub opener: Arc<opener::Recorder>,
 }
 
+struct PendingAgentWrite {
+    session: SessionId,
+    prepared: tools::PreparedWrite,
+    response: SyncSender<McpResponse>,
+    /// The Markdown the person changed the agent's draft to, when they did: the agent is told what was really sent.
+    edited: Option<String>,
+}
 pub struct App {
     pub backend: Arc<dyn Backend>,
     pub me: Option<Me>,
@@ -318,6 +572,35 @@ pub struct App {
     /// Whether the terminal is in front. Terminals that do not report focus are always treated as focused.
     focused: bool,
     workers: Workers,
+    agent: Option<AgentHost>,
+    /// The active assistant tab's lines, laid out by `ui::prepare`.
+    /// Chats whose assistant is switched off: its turns are not shown, but it is still bound and its conversation kept.
+    agent_hidden: HashSet<String>,
+    /// Settings chosen in the dialog for a chat that has no assistant yet, given to it when it is made.
+    pending_agent_settings: HashMap<String, ChatSettings>,
+    /// The assistant's draft being edited in the message box (`app/agent_write_edit.rs`).
+    write_edit: Option<agent_write_edit::WriteEdit>,
+    /// The open assistant-settings dialog, while `overlay` is `Overlay::AgentSettings`.
+    agent_settings: Option<Box<agent_settings::AgentSettingsDialog>>,
+    assistant_mcp_servers: Vec<McpServer>,
+    /// Model, effort and mode from the profile, held until the agent link is installed.
+    assistant_session_options: (Option<String>, Option<String>, Option<String>),
+    /// Where the sessions of this run are remembered, and the agent profile they belong to.
+    assistant_state: Option<(Arc<dyn teams_client::CredentialStore>, String)>,
+    /// Sessions whose earlier history could not be loaded and which are being opened anew; told when they open.
+    replaced_sessions: HashSet<SessionId>,
+    /// Agent calls waiting for a conversation to say something (`teams_wait_for_messages`).
+    watches: Vec<Watch>,
+    /// Chat states created only to service agent watches, removed when no longer watched or adopted by the app.
+    watch_states: HashSet<String>,
+    next_watch_id: u64,
+    /// Dispatched operations remain protected even if their originating ACP session is replaced.
+    active_agent_writes: HashMap<(SessionId, u64), (String, Vec<String>)>,
+    /// Exact writes whose delivery was ambiguous stay blocked even if the ACP session is replaced.
+    uncertain_agent_writes: HashSet<(String, String)>,
+    /// If the bounded exact-fingerprint set fills, reject every later write rather than evicting a block.
+    uncertain_agent_writes_saturated: bool,
+    backend_instance: u64,
     clipboard: Arc<dyn Clipboard>,
     opener: Arc<dyn Opener>,
     /// Where pictures are saved to be opened in the browser.
@@ -334,8 +617,12 @@ pub struct App {
     pub filtering: bool,
     pub unread_only: bool,
     pub focus: Focus,
+    /// Which assistant session (if any) is shown in the main pane.
+    agent_tab: FocusTab,
     pub states: HashMap<String, ChatState>,
     read: ReadState,
+    /// Chat and channel composer state parked while assistant sessions are enabled.
+    boxes: HashMap<String, TeamsBox>,
     drafts: HashMap<String, String>,
     pub editor: Editor,
     /// How keys are read: vim's modes, or the standard keys of a text box (see `Keymap`).
@@ -361,6 +648,13 @@ pub struct App {
     pub header_phase: usize,
     pub quit: bool,
     pub overlay: Overlay,
+    /// Exact request, selection and layout recorded after a successful terminal frame.
+    presented_agent_permission: Option<(
+        RequestHandle,
+        PermissionRequest,
+        Option<usize>,
+        crate::agent::permit::Plan,
+    )>,
     pub cmdline: Option<String>,
     pending_g: bool,
     ctrl_w: bool,
@@ -416,6 +710,8 @@ pub struct App {
     /// Mark links as terminal hyperlinks when drawing (the `hyperlinks` setting; see `hyperlink.rs`). Off until `main` turns it
     /// on, so tests and `--dump`, whose frames are read as text, see none.
     pub hyperlinks: bool,
+    /// A persistent security warning, rendered separately from replaceable status messages.
+    startup_notice: Option<String>,
     /// The encrypted copy of the lists kept for the next start-up, if there is one (see `app/cache.rs`).
     cache: Option<Arc<crate::cache::Cache>>,
     /// The lists have been read from the service since the cache was last written.
@@ -427,6 +723,8 @@ pub struct App {
     /// Who is signed in, as the cache says, until the service has said so itself: it is what tells the person's own
     /// name in a chat's title from the others, and the bell's own messages from theirs, before `me` has arrived.
     account_hint: Option<String>,
+    /// Confirmation policy for assistant-requested Teams writes.
+    assistant_confirm: crate::settings::AssistantConfirm,
 }
 
 /// How many search results the picker offers: one for each of the keys 1-9 that jump to it.
@@ -526,6 +824,36 @@ impl App {
         Self::with_parts(backend, workers, desktop)
     }
 
+    /// A successful frame establishes the current Teams-write layout and selection.
+    pub(crate) fn agent_write_frame_succeeded(&mut self) {
+        let Overlay::AgentWrite(snapshot) = self.overlay.clone() else {
+            return;
+        };
+        let Some(plan) = self.view.geometry.agent_write_plan.clone() else {
+            if let Overlay::AgentWrite(write) = &mut self.overlay {
+                write.invalidate_preview_coverage();
+                write.layout_stale = true;
+            }
+            return;
+        };
+        let expected = crate::agent::permit::write_plan(self.view.screen, &snapshot);
+        if plan != expected {
+            if let Overlay::AgentWrite(write) = &mut self.overlay {
+                write.invalidate_preview_coverage();
+                write.layout_stale = true;
+            }
+            return;
+        }
+        let total = self.write_preview_line_count(&snapshot, &plan);
+        let preview_fits = self.write_preview_fits(&snapshot, &plan);
+        if let Overlay::AgentWrite(write) = &mut self.overlay
+            && write.id == snapshot.id
+        {
+            write.record_preview_frame(&plan, total, preview_fits);
+            write.layout_stale = false;
+        }
+    }
+
     /// An app that touches nothing outside itself: background work runs on the calling thread, the clipboard is in
     /// memory, links are recorded instead of opened, and a chat opens as soon as it is selected. No threads, timers or
     /// system state, so a test's outcome does not depend on timing.
@@ -554,10 +882,1230 @@ impl App {
         self.clipboard = clipboard;
     }
 
+    /// Set how often prepared assistant Teams writes require a UI confirmation.
+    pub fn set_assistant_confirm(&mut self, policy: crate::settings::AssistantConfirm) {
+        self.assistant_confirm = policy;
+    }
+
+    /// Set the selected profile's extra stdio MCP servers before installing its ACP link.
+    /// The model, effort and mode the selected profile asks for; `None` keeps the agent's default.
+    pub fn set_assistant_session_options(
+        &mut self,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+    ) {
+        if let Some(agent) = self.agent.as_mut() {
+            agent.model = model;
+            agent.effort = effort;
+            agent.mode = mode;
+        } else {
+            self.assistant_session_options = (model, effort, mode);
+        }
+    }
+
+    pub fn set_assistant_mcp_servers(&mut self, servers: Vec<McpServer>) {
+        if let Some(agent) = self.agent.as_mut() {
+            agent.extra_mcp_servers = servers;
+        } else {
+            self.assistant_mcp_servers = servers;
+        }
+    }
+
+    /// Install an ACP link and its already-resolved command. The child is not launched until `start_agent`.
+    pub fn set_agent_link(
+        &mut self,
+        link: Box<dyn AgentLink>,
+        launch: Launch,
+        session_cwd: PathBuf,
+        signal: Option<AgentGuardSignal>,
+    ) {
+        let pending_sessions = self
+            .agent
+            .as_ref()
+            .map(|agent| {
+                agent
+                    .pending_writes
+                    .values()
+                    .map(|pending| pending.session)
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        for session in pending_sessions {
+            self.cancel_agent_writes(
+                session,
+                "assistant session was replaced before dispatch; no Teams write was sent",
+            );
+        }
+        self.shutdown_agent(Duration::from_millis(200));
+        self.presented_agent_permission = None;
+        let session = SessionId::new(NEXT_AGENT_SESSION.fetch_add(1, Ordering::Relaxed));
+        let (requests, mcp_requests) = channel();
+        let (bridge_executable, mcp_endpoint, mcp_setup_error) = match std::env::current_exe()
+            .and_then(|executable| {
+                McpEndpoint::spawn(session, requests.clone()).map(|endpoint| (executable, endpoint))
+            }) {
+            Ok((executable, endpoint)) => (Some(executable), Some(endpoint), None),
+            Err(error) => (
+                None,
+                None,
+                Some(format!(
+                    "assistant MCP endpoint unavailable ({:?})",
+                    error.kind()
+                )),
+            ),
+        };
+        let extra_mcp_servers = std::mem::take(&mut self.assistant_mcp_servers);
+        let (model, effort, mode) = std::mem::take(&mut self.assistant_session_options);
+        self.agent = Some(AgentHost {
+            model,
+            effort,
+            mode,
+            link,
+            launch,
+            session_cwd,
+            extra_mcp_servers,
+            session,
+            mcp_requests_tx: requests,
+            additional_mcp_endpoints: HashMap::new(),
+            additional_sessions: HashMap::new(),
+            session_order: Vec::new(),
+            bridge_executable,
+            mcp_setup_error,
+            mcp_endpoint,
+            mcp_requests,
+            tools: ToolRegistry::new(),
+            confirm: WriteGate::default(),
+            pending_writes: HashMap::new(),
+            signal,
+            started: false,
+            ready: false,
+            dead: false,
+            briefed: false,
+            used: false,
+            remote_id: None,
+            restoring: false,
+            prompt_open: false,
+            cancel_requested: false,
+            composer: String::new(),
+            transcript: Transcript::default(),
+            permissions: VecDeque::new(),
+        });
+        for (chat_id, draft) in self.drafts.drain() {
+            self.boxes.entry(chat_id).or_default().text = draft;
+        }
+        if matches!(
+            self.overlay,
+            Overlay::AgentPermission(_) | Overlay::AgentWrite(_)
+        ) {
+            self.overlay = Overlay::None;
+        }
+        self.agent_tab = FocusTab::Teams;
+    }
+
+    /// The lock-free process cleanup signal for the panic hook, if an ACP link is installed.
+    pub fn agent_guard_signal(&self) -> Option<AgentGuardSignal> {
+        self.agent.as_ref()?.signal.clone()
+    }
+
+    /// Queue process launch and the single Phase 1 ACP session. The transport owns all process I/O.
+    pub fn start_agent(&mut self) {
+        if let Some(error) = self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.mcp_setup_error.clone())
+        {
+            self.set_status(error, true);
+        }
+        // What the last run left for this agent and folder: the main session is loaded in place of a new one, and the
+        // other tabs come back unloaded, to be loaded when they are first shown.
+        let saved = self.saved_agent_sessions();
+        let started = if let Some(agent) = self.agent.as_mut() {
+            if agent.started {
+                return;
+            }
+            agent.started = true;
+            agent.link.request(Outbound::Start(agent.launch.clone()))
+        } else {
+            return;
+        };
+        let main = self.agent.as_ref().map(|agent| agent.session);
+        let result = started.and_then(|()| {
+            let main = main.ok_or(AgentError::InvalidState("the assistant is not enabled"))?;
+            // Only a main session that was used has anything for the agent to load; an unused one was never kept.
+            let restore = saved
+                .as_ref()
+                .and_then(|saved| saved.sessions().first())
+                .filter(|session| session.used())
+                .map(|session| session.remote_id.clone());
+            if let Some(agent) = self.agent.as_mut() {
+                agent.remote_id = restore.clone();
+                agent.used = restore.is_some();
+                if restore.is_some()
+                    && let Some(saved) = saved.as_ref().and_then(|saved| saved.sessions().first())
+                {
+                    agent.transcript.expect_turn_times(saved.turn_times());
+                }
+            }
+            self.request_agent_session(main, restore)
+        });
+        if let Err(error) = result {
+            self.set_status(format!("assistant did not start: {error}"), true);
+            self.shutdown_agent(Duration::from_millis(200));
+        } else if let Some(saved) = saved {
+            self.install_restored_sessions(&saved);
+        }
+    }
+
+    /// What an earlier run saved for this agent profile and working folder, if anything usable.
+    fn saved_agent_sessions(&self) -> Option<Saved> {
+        let (store, profile) = self.assistant_state.as_ref()?;
+        let agent = self.agent.as_ref()?;
+        Saved::load(
+            store.as_ref(),
+            profile,
+            &agent.session_cwd.to_string_lossy(),
+        )
+    }
+
+    /// Bring back the tabs after the main one as they were left: bound the same, in the same order, each waiting
+    /// unloaded until it is first shown (loading replays its whole history).
+    fn install_restored_sessions(&mut self, saved: &Saved) {
+        let Some(agent) = self.agent.as_mut() else {
+            return;
+        };
+        for session in saved.sessions().iter().skip(1) {
+            if agent.additional_sessions.len() + 1 >= MAX_AGENT_SESSIONS {
+                break;
+            }
+            let Some(kind) = session.kind() else {
+                continue;
+            };
+            let id = SessionId::new(NEXT_AGENT_SESSION.fetch_add(1, Ordering::Relaxed));
+            let mut state = AgentSession::new(kind);
+            // An unused tab comes back as a tab only: its old id has nothing behind it, so a new session is started
+            // when it is first shown, and nobody is told that a load failed.
+            state.used = session.used();
+            state.remote_id = session.used().then(|| session.remote_id.clone());
+            state.unloaded = true;
+            state.settings = session.settings().clone();
+            state.transcript.expect_turn_times(session.turn_times());
+            agent.additional_sessions.insert(id, state);
+            agent.session_order.push(id);
+        }
+    }
+
+    /// Ask the agent for the session `session`: a new one, or with `restore` the agent's own earlier session of that
+    /// id, whose history it replays into the transcript before the session opens.
+    fn request_agent_session(
+        &mut self,
+        session: SessionId,
+        restore: Option<String>,
+    ) -> Result<(), AgentError> {
+        let agent = self
+            .agent
+            .as_mut()
+            .ok_or(AgentError::InvalidState("the assistant is not enabled"))?;
+        let main = session == agent.session;
+        if !main
+            && !agent.additional_mcp_endpoints.contains_key(&session)
+            && agent.bridge_executable.is_some()
+            && let Ok(endpoint) = McpEndpoint::spawn(session, agent.mcp_requests_tx.clone())
+        {
+            agent.additional_mcp_endpoints.insert(session, endpoint);
+        }
+        let endpoint = if main {
+            agent.mcp_endpoint.as_ref()
+        } else {
+            agent.additional_mcp_endpoints.get(&session)
+        };
+        let mut mcp_servers = endpoint
+            .zip(agent.bridge_executable.as_ref())
+            .map(|(endpoint, executable)| vec![endpoint.declaration(executable.clone())])
+            .unwrap_or_default();
+        mcp_servers.extend(agent.extra_mcp_servers.iter().cloned());
+        let restoring = restore.is_some();
+        if restoring {
+            if main {
+                agent.restoring = true;
+                agent.transcript.begin_replay();
+            } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+                state.restoring = true;
+                state.transcript.begin_replay();
+            }
+        }
+        // A chat's own settings come before the profile's.
+        let own = agent
+            .additional_sessions
+            .get(&session)
+            .map(|state| state.settings.clone())
+            .unwrap_or_default();
+        let result = agent.link.request(Outbound::NewSession(NewSession {
+            local_id: session,
+            cwd: agent.session_cwd.clone(),
+            mcp_servers,
+            model: own.model.clone().or_else(|| agent.model.clone()),
+            effort: own.effort.clone().or_else(|| agent.effort.clone()),
+            mode: own.mode.clone().or_else(|| agent.mode.clone()),
+            directories: own.directory_paths(),
+            restore,
+        }));
+        if result.is_err() && restoring {
+            self.stop_restoring(session);
+        }
+        result
+    }
+
+    /// Leave replay mode and forget what had been replayed.
+    fn stop_restoring(&mut self, session: SessionId) {
+        let Some(agent) = self.agent.as_mut() else {
+            return;
+        };
+        if session == agent.session {
+            agent.restoring = false;
+            agent.transcript = Transcript::default();
+        } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+            state.restoring = false;
+            state.transcript = Transcript::default();
+        }
+    }
+
+    /// Write down which sessions this run has, for the next one to load. Only the ids and bindings, never text.
+    fn save_agent_sessions(&self) {
+        let (Some((store, profile)), Some(agent)) =
+            (self.assistant_state.as_ref(), self.agent.as_ref())
+        else {
+            return;
+        };
+        let Some(main) = agent.remote_id.clone() else {
+            return;
+        };
+        let mut sessions = vec![
+            SavedSession::new(main, &SessionKind::Main, agent.used)
+                .with_turn_times(&agent.transcript.turn_times()),
+        ];
+        for id in &agent.session_order {
+            let Some(state) = agent.additional_sessions.get(id) else {
+                continue;
+            };
+            // A tab nobody has used is kept as a tab, with or without an id; a used one cannot be loaded without it.
+            let remote = state.remote_id.clone().unwrap_or_default();
+            if state.used && remote.is_empty() {
+                continue;
+            }
+            sessions.push(
+                SavedSession::new(remote, &state.kind, state.used)
+                    .with_turn_times(&state.transcript.turn_times())
+                    .with_settings(&state.settings),
+            );
+        }
+        Saved::new(profile, &agent.session_cwd.to_string_lossy(), sessions).save(store.as_ref());
+    }
+
+    /// Start a restored tab the first time it is shown: a used one loads its history, and one nobody used (which the
+    /// agent never kept, so there is nothing to load) starts a new session without a word about it.
+    fn load_restored_session(&mut self, session: SessionId) {
+        let Some(state) = self
+            .agent
+            .as_mut()
+            .and_then(|agent| agent.additional_sessions.get_mut(&session))
+            .filter(|state| state.unloaded)
+        else {
+            return;
+        };
+        state.unloaded = false;
+        let restore = if state.used {
+            state.remote_id.clone()
+        } else {
+            state.remote_id = None;
+            None
+        };
+        if let Err(error) = self.request_agent_session(session, restore) {
+            self.set_status(format!("assistant session did not load: {error}"), true);
+        }
+    }
+
+    /// Install where the sessions of this run are remembered, and the agent profile they belong to.
+    pub fn set_assistant_state(
+        &mut self,
+        store: Arc<dyn teams_client::CredentialStore>,
+        profile: String,
+    ) {
+        self.assistant_state = Some((store, profile));
+    }
+
+    /// The parts of a session that restoring touches, whether it is the main session or one of the others.
+    fn agent_slots(&mut self, session: SessionId) -> Option<SessionSlots<'_>> {
+        let agent = self.agent.as_mut()?;
+        if session == agent.session {
+            Some(SessionSlots {
+                transcript: &mut agent.transcript,
+                remote_id: &mut agent.remote_id,
+                restoring: &mut agent.restoring,
+                briefed: &mut agent.briefed,
+                used: &mut agent.used,
+                ready: &mut agent.ready,
+            })
+        } else {
+            let state = agent.additional_sessions.get_mut(&session)?;
+            Some(SessionSlots {
+                transcript: &mut state.transcript,
+                remote_id: &mut state.remote_id,
+                restoring: &mut state.restoring,
+                briefed: &mut state.briefed,
+                used: &mut state.used,
+                ready: &mut state.ready,
+            })
+        }
+    }
+
+    /// Whether the agent is replaying this session's history.
+    fn agent_session_restoring(&self, session: SessionId) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return false;
+        };
+        if session == agent.session {
+            agent.restoring
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_some_and(|state| state.restoring)
+        }
+    }
+
+    fn agent_session_dead(&self, session: SessionId) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return true;
+        };
+        if session == agent.session {
+            agent.dead
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_none_or(|state| state.dead)
+        }
+    }
+
+    /// Stop the agent link within `budget`; safe to call again from `Drop`.
+    pub fn shutdown_agent(&mut self, budget: Duration) {
+        if let Some(agent) = self.agent.as_mut() {
+            agent.link.shutdown(budget);
+            if let Some(mut endpoint) = agent.mcp_endpoint.take() {
+                endpoint.shutdown();
+            }
+            for (_, mut endpoint) in agent.additional_mcp_endpoints.drain() {
+                endpoint.shutdown();
+            }
+        }
+    }
+
+    /// Ask the ACP supervisor to stop without blocking the UI thread.
+    pub fn stop_agent(&mut self) {
+        // Stopping the assistant ends this agent's conversations: its next run starts fresh. Another agent's saved
+        // sessions are left alone. Quitting does not come through here.
+        if let (Some((store, profile)), Some(agent)) =
+            (self.assistant_state.as_ref(), self.agent.as_ref())
+        {
+            Saved::forget(
+                store.as_ref(),
+                profile,
+                &agent.session_cwd.to_string_lossy(),
+            );
+        }
+        let result = self
+            .agent
+            .as_mut()
+            .and_then(|agent| agent.started.then(|| agent.link.request(Outbound::Stop)));
+        if let Some(Err(error)) = result {
+            self.set_status(format!("assistant did not stop cleanly: {error}"), true);
+        }
+    }
+
+    /// Whether an assistant tab is installed, including while its child is starting or has exited.
+    pub fn assistant_available(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Whether an assistant session is currently shown.
+    pub fn assistant_tab_active(&self) -> bool {
+        self.assistant_available() && matches!(self.agent_tab, FocusTab::Session(_))
+    }
+
+    fn active_agent_session(&self) -> Option<SessionId> {
+        match self.agent_tab {
+            FocusTab::Teams => None,
+            FocusTab::Session(session) => Some(session),
+        }
+    }
+
+    fn bound_agent_conversations(&self) -> Vec<String> {
+        self.agent
+            .as_ref()
+            .into_iter()
+            .flat_map(|agent| agent.additional_sessions.values())
+            .filter_map(|state| match &state.kind {
+                SessionKind::Chat(id) | SessionKind::Channel(id) => Some(id.clone()),
+                SessionKind::Main | SessionKind::Workspace => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    /// The assistant session currently displayed, if any.
+    pub fn active_agent_session_id(&self) -> Option<SessionId> {
+        self.active_agent_session()
+    }
+
+    #[cfg(test)]
+    /// The primary assistant session id, if installed.
+    pub fn main_agent_session_id(&self) -> Option<SessionId> {
+        self.agent.as_ref().map(|agent| agent.session)
+    }
+
+    fn agent_session_ready(&self, session: SessionId) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return false;
+        };
+        if session == agent.session {
+            agent.ready && !agent.dead
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_some_and(|state| state.ready && !state.dead)
+        }
+    }
+
+    fn agent_session_prompt_open(&self, session: SessionId) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return false;
+        };
+        if session == agent.session {
+            agent.prompt_open
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_some_and(|state| state.prompt_open)
+        }
+    }
+
+    fn agent_session_kind(&self, session: SessionId) -> Option<SessionKind> {
+        let agent = self.agent.as_ref()?;
+        if session == agent.session {
+            Some(SessionKind::Main)
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .map(|state| state.kind.clone())
+        }
+    }
+
+    fn add_agent_session(&mut self, kind: SessionKind) -> Option<SessionId> {
+        let Some(agent) = self.agent.as_ref() else {
+            self.set_status("the assistant is not enabled", true);
+            return None;
+        };
+        // Started first: starting brings back the tabs of the last run, and one of them may be this one.
+        if !agent.started {
+            self.start_agent();
+        }
+        let agent = self.agent.as_ref()?;
+        if let Some(existing) = agent
+            .additional_sessions
+            .iter()
+            .find_map(|(id, state)| (state.kind == kind).then_some(*id))
+        {
+            return Some(existing);
+        }
+        if agent.additional_sessions.len() + 1 >= MAX_AGENT_SESSIONS {
+            self.set_status(
+                format!("at most {MAX_AGENT_SESSIONS} assistant sessions can be open"),
+                true,
+            );
+            return None;
+        }
+        let session = SessionId::new(NEXT_AGENT_SESSION.fetch_add(1, Ordering::Relaxed));
+        // What was set in the dialog before the session existed (a chat being given its assistant) is its from the start.
+        let mut state = AgentSession::new(kind.clone());
+        if let SessionKind::Chat(id) | SessionKind::Channel(id) = &kind
+            && let Some(settings) = self.pending_agent_settings.remove(id)
+        {
+            state.settings = settings;
+        }
+        let agent = self.agent.as_mut()?;
+        agent.additional_sessions.insert(session, state);
+        agent.session_order.push(session);
+        if let Err(error) = self.request_agent_session(session, None) {
+            if let Some(agent) = self.agent.as_mut() {
+                agent.additional_sessions.remove(&session);
+                agent.session_order.retain(|id| *id != session);
+                agent.additional_mcp_endpoints.remove(&session);
+            }
+            self.set_status(format!("assistant session did not open: {error}"), true);
+            return None;
+        }
+        Some(session)
+    }
+
+    fn switch_to_agent_session(&mut self, session: SessionId) {
+        if self.active_agent_session() == Some(session) {
+            return;
+        }
+        // A tab restored from the last run is loaded now, the first time it is shown.
+        self.load_restored_session(session);
+        if let Some(previous) = self.active_agent_session() {
+            let composer = self.editor.text();
+            if let Some(agent) = self.agent.as_mut() {
+                if previous == agent.session {
+                    agent.composer = composer;
+                } else if let Some(state) = agent.additional_sessions.get_mut(&previous) {
+                    state.composer = composer;
+                }
+            }
+        } else {
+            self.park_current_teams_box();
+            self.editing = None;
+            self.replying = None;
+            self.subject = None;
+        }
+        self.agent_tab = FocusTab::Session(session);
+        let composer = self.agent.as_ref().and_then(|agent| {
+            if session == agent.session {
+                Some(agent.composer.clone())
+            } else {
+                agent
+                    .additional_sessions
+                    .get(&session)
+                    .map(|state| state.composer.clone())
+            }
+        });
+        if let Some(composer) = composer {
+            self.editor.set_text(&composer);
+        }
+        self.focus = Focus::Editor;
+        self.editor.set_mode(crate::editor::Mode::Insert);
+    }
+
+    fn park_current_teams_box(&mut self) {
+        if !self.assistant_available() || self.assistant_tab_active() {
+            return;
+        }
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let state = TeamsBox {
+            text: self.editor.text(),
+            editing: self.editing.take(),
+            replying: self.replying.take(),
+            subject: self.subject.take(),
+        };
+        self.drafts.remove(&chat_id);
+        if state.is_empty() {
+            self.boxes.remove(&chat_id);
+        } else {
+            self.boxes.insert(chat_id, state);
+        }
+    }
+
+    fn load_current_teams_box(&mut self) {
+        let Some(chat_id) = self.current.clone() else {
+            self.editor.clear();
+            self.editing = None;
+            self.replying = None;
+            self.subject = None;
+            return;
+        };
+        if self.assistant_available() {
+            if let Some(state) = self.boxes.remove(&chat_id) {
+                self.editor.set_text(&state.text);
+                self.editing = state.editing;
+                self.replying = state.replying;
+                self.subject = state.subject;
+            } else {
+                self.editor.clear();
+                self.editing = None;
+                self.replying = None;
+                self.subject = None;
+            }
+        } else {
+            match self.drafts.get(&chat_id) {
+                Some(draft) => self.editor.set_text(draft),
+                None => self.editor.clear(),
+            }
+            self.editing = None;
+            self.replying = None;
+            self.subject = None;
+        }
+    }
+
+    #[cfg(test)]
+    /// The currently selected assistant transcript, if an ACP session is installed.
+    pub fn agent_transcript(&self) -> Option<&Transcript> {
+        let session = self.active_agent_session()?;
+        let agent = self.agent.as_ref()?;
+        if session == agent.session {
+            Some(&agent.transcript)
+        } else {
+            Some(&agent.additional_sessions.get(&session)?.transcript)
+        }
+    }
+
+    /// Whether the ACP session has opened and can accept prompts.
+    pub fn agent_ready(&self) -> bool {
+        self.active_agent_session()
+            .is_some_and(|session| self.agent_session_ready(session))
+    }
+
+    /// Whether a prompt is waiting for its terminal event.
+    pub fn agent_prompt_open(&self) -> bool {
+        self.active_agent_session()
+            .is_some_and(|session| self.agent_session_prompt_open(session))
+    }
+
+    #[cfg(test)]
+    /// Switch to the main assistant tab, parking the selected Teams chat's draft.
+    pub fn show_agent_tab(&mut self) {
+        if self.agent.is_none() {
+            self.set_status("the assistant is not enabled", true);
+            return;
+        }
+        let Some(session) = self.agent.as_ref().map(|agent| agent.session) else {
+            return;
+        };
+        self.switch_to_agent_session(session);
+    }
+
+    /// The session bound to the chat or channel `id`, if there is one.
+    fn bound_session_of(&self, id: &str) -> Option<SessionId> {
+        self.agent
+            .as_ref()?
+            .additional_sessions
+            .iter()
+            .find_map(|(session, state)| match &state.kind {
+                SessionKind::Chat(bound) | SessionKind::Channel(bound) if bound == id => {
+                    Some(*session)
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether the open chat has an assistant that is on: one is bound to it, and it has not been hidden.
+    pub fn agent_on_here(&self) -> bool {
+        self.current.as_deref().is_some_and(|id| {
+            self.bound_session_of(id).is_some() && !self.agent_hidden.contains(id)
+        })
+    }
+
+    /// What the open chat's title says of its assistant ("agent working"), when it is on.
+    pub fn agent_chat_status(&self) -> Option<String> {
+        if !self.agent_on_here() {
+            return None;
+        }
+        let session = self.bound_session_of(self.current.as_deref()?)?;
+        let spinner = crate::theme::SPINNER[(self.tick / 2) % crate::theme::SPINNER.len()];
+        Some(if self.agent_session_dead(session) {
+            "agent offline".to_owned()
+        } else if self.agent_session_restoring(session) {
+            format!("agent {spinner} restoring")
+        } else if self.agent_session_prompt_open(session) {
+            format!("agent {spinner} working")
+        } else if !self.agent_session_ready(session) {
+            "agent starting".to_owned()
+        } else {
+            "agent".to_owned()
+        })
+    }
+
+    /// Turn the assistant on for the open chat: bind one if the chat has none, show its turns among the messages and
+    /// make the box a prompt to it. Nothing the chat has said to the assistant is lost by turning it off and on.
+    pub fn agent_on(&mut self) {
+        if self.agent.is_none() {
+            self.set_status("the assistant is not enabled", true);
+            return;
+        }
+        let Some(id) = self.current.clone() else {
+            self.set_status("open a chat or channel first", true);
+            return;
+        };
+        self.agent_hidden.remove(&id);
+        self.show_bound_agent_tab();
+    }
+
+    /// Hide the assistant's turns in the open chat and make the box a message again. Its conversation is kept.
+    pub fn agent_off(&mut self) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if self.bound_session_of(&id).is_none() {
+            self.set_status("no assistant is bound to this chat", true);
+            return;
+        }
+        self.show_teams_tab();
+        self.agent_hidden.insert(id);
+    }
+
+    /// Remove the assistant from the open chat for good: its session is forgotten and what it said goes from the chat's
+    /// timeline. Nothing else removes a bound assistant.
+    pub fn agent_unbind(&mut self) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let Some(session) = self.bound_session_of(&id) else {
+            self.set_status("no assistant is bound to this chat", true);
+            return;
+        };
+        if self.agent_session_prompt_open(session) {
+            self.set_status(
+                "wait for the assistant to finish or cancel it with Esc first",
+                true,
+            );
+            return;
+        }
+        if self.active_agent_session() == Some(session) {
+            self.show_teams_tab();
+        }
+        if let Some(agent) = self.agent.as_mut() {
+            agent.additional_sessions.remove(&session);
+            agent
+                .session_order
+                .retain(|candidate| *candidate != session);
+            if let Some(mut endpoint) = agent.additional_mcp_endpoints.remove(&session) {
+                endpoint.shutdown();
+            }
+        }
+        self.agent_hidden.remove(&id);
+        self.save_agent_sessions();
+        self.set_status("the assistant was removed from this chat", false);
+    }
+
+    /// Ctrl-G: turn the box from a message into a prompt for the chat's assistant, or back. In a chat with no assistant
+    /// it turns one on first.
+    pub fn toggle_prompt_mode(&mut self) {
+        if self.write_edit.is_some() {
+            self.set_status(
+                "finish editing the assistant's draft first: Enter or Esc",
+                true,
+            );
+            return;
+        }
+        if self.assistant_tab_active() {
+            self.show_teams_tab();
+        } else {
+            self.start_assistant_here();
+        }
+    }
+
+    /// Open or focus a session bound to the selected chat or channel.
+    pub fn show_bound_agent_tab(&mut self) {
+        let Some(id) = self.current.clone() else {
+            self.set_status("open a chat or channel first", true);
+            return;
+        };
+        let kind = if self.current_channel().is_some() {
+            SessionKind::Channel(id.clone())
+        } else {
+            SessionKind::Chat(id.clone())
+        };
+        if let Some(session) = self.add_agent_session(kind) {
+            self.states
+                .entry(id)
+                .or_insert_with(ChatState::new)
+                .sched
+                .refresh_soon();
+            self.switch_to_agent_session(session);
+        }
+    }
+
+    /// Switch back to the Teams chat, restoring its draft without overwriting the assistant composer.
+    pub fn show_teams_tab(&mut self) {
+        if !self.assistant_tab_active() {
+            return;
+        }
+        let session = self.active_agent_session();
+        let composer = self.editor.text();
+        if let Some(agent) = self.agent.as_mut()
+            && let Some(session) = session
+        {
+            if session == agent.session {
+                agent.composer = composer;
+            } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+                state.composer = composer;
+            }
+        }
+        self.agent_tab = FocusTab::Teams;
+        self.load_current_teams_box();
+        self.focus = Focus::Editor;
+        self.editor.set_mode(crate::editor::Mode::Insert);
+    }
+
+    /// Submit the assistant composer. A user transcript row is created only after the transport accepts the prompt.
+    pub fn submit_agent_prompt(&mut self) {
+        let Some(session) = self.active_agent_session() else {
+            self.set_status("press Ctrl-G to prompt this chat's assistant", true);
+            return;
+        };
+        let text = teams_client::clean(&self.editor.text());
+        if text.trim().is_empty() {
+            self.set_status("nothing to send to the assistant", true);
+            return;
+        }
+        if text.len() > crate::agent::transcript::MAX_TEXT_BYTES {
+            self.set_status(
+                "assistant prompts are limited to 1 MiB of cleaned text",
+                true,
+            );
+            return;
+        }
+        let Some(agent) = self.agent.as_ref() else {
+            self.set_status("the assistant is not enabled", true);
+            return;
+        };
+        let session_dead = if session == agent.session {
+            agent.dead
+        } else {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_none_or(|state| state.dead)
+        };
+        if session_dead {
+            self.set_status(
+                "the assistant has exited; restart vtteams to launch it again",
+                true,
+            );
+            return;
+        }
+        if !self.agent_session_ready(session) {
+            self.set_status("the assistant session is still starting", false);
+            return;
+        }
+        if self.agent_session_prompt_open(session) {
+            self.set_status(
+                "wait for the assistant turn to finish or cancel it with Esc",
+                true,
+            );
+            return;
+        }
+        // The first prompt of a session carries the briefing; the transcript shows only what the person typed.
+        let briefing = self.agent.as_ref().and_then(|agent| {
+            let (kind, briefed, instructions) = if session == agent.session {
+                (SessionKind::Main, agent.briefed, String::new())
+            } else {
+                let state = agent.additional_sessions.get(&session)?;
+                (
+                    state.kind.clone(),
+                    state.briefed,
+                    state.settings.instructions.clone(),
+                )
+            };
+            (!briefed).then(|| crate::agent::briefing::briefing(&kind, &instructions))
+        });
+        let wire_text = match &briefing {
+            Some(briefing) => format!("{briefing}{text}"),
+            None => text.clone(),
+        };
+        let result = self.agent.as_mut().map(|agent| {
+            agent.link.request(Outbound::Prompt {
+                session,
+                text: wire_text,
+            })
+        });
+        match result {
+            Some(Ok(())) => {
+                // The first prompt makes the session one the agent keeps, so it is worth loading next time.
+                let mut newly_used = false;
+                if let Some(agent) = self.agent.as_mut() {
+                    if session == agent.session {
+                        agent.transcript.begin_turn(&text);
+                        agent.briefed = true;
+                        newly_used = !std::mem::replace(&mut agent.used, true);
+                        agent.prompt_open = true;
+                        agent.cancel_requested = false;
+                    } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+                        state.transcript.begin_turn(&text);
+                        state.briefed = true;
+                        newly_used = !std::mem::replace(&mut state.used, true);
+                        state.prompt_open = true;
+                        state.cancel_requested = false;
+                    }
+                }
+                if newly_used {
+                    self.save_agent_sessions();
+                }
+                self.editor.clear();
+                // The prompt is the newest thing in the chat: show it.
+                if let Some(state) = self.current.clone().and_then(|id| self.states.get_mut(&id)) {
+                    state.follow = true;
+                }
+                self.set_status("assistant prompt sent", false);
+            }
+            Some(Err(error)) => {
+                self.set_status(
+                    format!("assistant did not accept the prompt: {error}"),
+                    true,
+                );
+            }
+            None => self.set_status("the assistant is not enabled", true),
+        }
+    }
+
+    /// Cancel the active assistant turn without clearing the transcript or composer.
+    pub fn cancel_agent_prompt(&mut self) {
+        let Some(session) = self.active_agent_session() else {
+            return;
+        };
+        let open = self.agent_session_prompt_open(session);
+        let already_requested = self.agent.as_ref().is_some_and(|agent| {
+            if session == agent.session {
+                agent.cancel_requested
+            } else {
+                agent
+                    .additional_sessions
+                    .get(&session)
+                    .is_some_and(|state| state.cancel_requested)
+            }
+        });
+        if !open || already_requested {
+            return;
+        }
+        let result = self
+            .agent
+            .as_mut()
+            .map(|agent| agent.link.request(Outbound::Cancel { session }));
+        match result {
+            Some(Ok(())) => {
+                if let Some(agent) = self.agent.as_mut() {
+                    if session == agent.session {
+                        agent.cancel_requested = true;
+                    } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+                        state.cancel_requested = true;
+                    }
+                }
+                self.set_status("assistant cancellation requested", false);
+            }
+            Some(Err(error)) => {
+                self.set_status(format!("assistant could not be cancelled: {error}"), true);
+            }
+            None => {}
+        }
+    }
+
+    /// Move the selected permission option.
+    pub(super) fn move_agent_permission_selection(&mut self, delta: isize) {
+        let Overlay::AgentPermission(mut pending) = self.overlay.clone() else {
+            return;
+        };
+        let visible = self
+            .agent_permission_plan(&pending.permission)
+            .options
+            .len();
+        pending.selected = if visible == 0 {
+            None
+        } else {
+            let last = visible - 1;
+            Some(match pending.selected.filter(|index| *index < visible) {
+                Some(current) => (current as isize + delta).clamp(0, last as isize) as usize,
+                None if delta < 0 => last,
+                None => 0,
+            })
+        };
+        self.overlay = Overlay::AgentPermission(pending);
+    }
+
+    /// The permission layout from the last prepared frame, or a fail-closed layout before the first frame.
+    pub(super) fn agent_permission_plan(
+        &self,
+        permission: &crate::agent::PermissionRequest,
+    ) -> crate::agent::permit::Plan {
+        self.view
+            .geometry
+            .agent_permission_plan
+            .clone()
+            .unwrap_or_else(|| crate::agent::permit::plan(self.view.screen, permission))
+    }
+
+    /// Select one advertised permission option without answering yet.
+    pub(super) fn select_agent_permission(&mut self, index: usize) {
+        let Overlay::AgentPermission(mut pending) = self.overlay.clone() else {
+            return;
+        };
+        let visible = self
+            .agent_permission_plan(&pending.permission)
+            .options
+            .len();
+        pending.selected = (index < visible).then_some(index);
+        self.overlay = Overlay::AgentPermission(pending);
+    }
+
+    /// Invalidate the proof before a new frame or resize.
+    pub(crate) fn begin_agent_permission_frame(&mut self) {
+        self.presented_agent_permission = None;
+        if let Overlay::AgentWrite(write) = &mut self.overlay {
+            write.layout_stale = true;
+        }
+    }
+
+    /// Record a successfully displayed request, including its selected option.
+    pub(crate) fn agent_permission_frame_succeeded(&mut self) {
+        self.presented_agent_permission =
+            match (&self.overlay, &self.view.geometry.agent_permission_plan) {
+                (Overlay::AgentPermission(pending), Some(plan)) => Some((
+                    pending.request,
+                    pending.permission.clone(),
+                    pending.selected,
+                    plan.clone(),
+                )),
+                _ => None,
+            };
+    }
+
+    /// Answer the visible permission request, returning the exact advertised option id or cancellation.
+    pub(super) fn answer_agent_permission(&mut self, cancel: bool) {
+        self.answer_agent_permission_inner(cancel, false);
+    }
+
+    /// A click explicitly selects and confirms a visible option in one event.
+    pub(super) fn answer_agent_permission_from_click(&mut self, index: usize) {
+        self.select_agent_permission(index);
+        self.answer_agent_permission_inner(false, true);
+    }
+
+    fn answer_agent_permission_inner(&mut self, cancel: bool, clicked_option: bool) {
+        let Overlay::AgentPermission(pending) = self.overlay.clone() else {
+            return;
+        };
+        let visible = self
+            .agent_permission_plan(&pending.permission)
+            .options
+            .len();
+        let result = if cancel {
+            PermissionResult::Cancelled
+        } else if let Some(option) = pending
+            .selected
+            .filter(|index| *index < visible)
+            .and_then(|index| pending.permission.options.get(index))
+        {
+            let proof =
+                self.presented_agent_permission
+                    .as_ref()
+                    .filter(|(request, permission, _, _)| {
+                        *request == pending.request && permission == &pending.permission
+                    });
+            let selection_visible = proof.is_some_and(|(_, _, selected, plan)| {
+                *selected == pending.selected
+                    || (clicked_option
+                        && pending
+                            .selected
+                            .is_some_and(|index| plan.options.get(index).is_some()))
+            });
+            let layout_reviewable =
+                proof.is_some_and(|(_, _, _, plan)| plan.reviewable && selection_visible);
+            if !pending.can_answer_selected(layout_reviewable) {
+                self.set_status(
+                    if option.kind == crate::agent::PermissionOptionKind::Unknown {
+                        "unknown permission choice cannot be approved; reject it or press Esc to cancel"
+                    } else if !pending.permission.reviewable {
+                        "permission details were incomplete; reject it or press Esc to cancel"
+                    } else if proof.is_none() {
+                        "permission request has not been displayed yet; wait for its review screen, reject, or press Esc to cancel"
+                    } else if !selection_visible {
+                        "selected permission choice has not been displayed yet; wait for its review screen, reject, or press Esc to cancel"
+                    } else {
+                        "permission details do not fit the screen; resize it, reject, or press Esc to cancel"
+                    },
+                    true,
+                );
+                return;
+            }
+            PermissionResult::Selected {
+                option_id: option.id.clone(),
+            }
+        } else {
+            self.set_status(
+                "choose a visible permission option, or press Esc to cancel",
+                true,
+            );
+            return;
+        };
+        let queued = self.agent.as_mut().map(|agent| {
+            agent.link.request(Outbound::Reply {
+                request: pending.request,
+                result,
+            })
+        });
+        match queued {
+            Some(Ok(())) => {
+                if let Some(agent) = self.agent.as_mut()
+                    && agent
+                        .permissions
+                        .front()
+                        .is_some_and(|front| front.request == pending.request)
+                {
+                    agent.permissions.pop_front();
+                }
+                self.presented_agent_permission = None;
+                self.overlay = Overlay::None;
+                self.restore_agent_modal();
+                self.set_status(
+                    if cancel {
+                        "assistant permission request cancelled"
+                    } else {
+                        "assistant permission response sent"
+                    },
+                    false,
+                );
+            }
+            Some(Err(error)) => {
+                self.set_status(
+                    format!("assistant did not accept the permission response: {error}"),
+                    true,
+                );
+            }
+            None => self.set_status("the assistant is not enabled", true),
+        }
+    }
+
+    fn present_next_agent_permission(&mut self) {
+        self.restore_agent_modal();
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_agent(
+        backend: Arc<dyn Backend>,
+        link: Box<dyn AgentLink>,
+        launch: Launch,
+        session_cwd: PathBuf,
+    ) -> (Self, Fakes) {
+        let (mut app, fakes) = Self::for_test(backend);
+        app.set_agent_link(link, launch, session_cwd, None);
+        (app, fakes)
+    }
+
     fn with_parts(backend: Arc<dyn Backend>, workers: Workers, desktop: Desktop) -> Self {
         let (tx, rx) = channel();
+        let backend_instance = NEXT_BACKEND_INSTANCE.fetch_add(1, Ordering::Relaxed);
         Self {
             workers,
+            agent: None,
+            agent_hidden: HashSet::new(),
+            pending_agent_settings: HashMap::new(),
+            write_edit: None,
+            agent_settings: None,
+            assistant_mcp_servers: Vec::new(),
+            assistant_session_options: (None, None, None),
+            assistant_state: None,
+            replaced_sessions: HashSet::new(),
+            watches: Vec::new(),
+            watch_states: HashSet::new(),
+            next_watch_id: 1,
+            active_agent_writes: HashMap::new(),
+            uncertain_agent_writes: HashSet::new(),
+            uncertain_agent_writes_saturated: false,
+            backend_instance,
             clipboard: desktop.clipboard,
             opener: desktop.opener,
             image_dir: desktop.image_dir,
@@ -577,8 +2125,10 @@ impl App {
             filtering: false,
             unread_only: false,
             focus: Focus::Chats,
+            agent_tab: FocusTab::Teams,
             states: HashMap::new(),
             read: ReadState::default(),
+            boxes: HashMap::new(),
             drafts: HashMap::new(),
             editor: Editor::with_keymap(Keymap::default()),
             keymap: Keymap::default(),
@@ -595,6 +2145,7 @@ impl App {
             header_phase: 0,
             quit: false,
             overlay: Overlay::None,
+            presented_agent_permission: None,
             cmdline: None,
             pending_g: false,
             ctrl_w: false,
@@ -627,11 +2178,13 @@ impl App {
             sending: 0,
             read_only: false,
             hyperlinks: false,
+            startup_notice: None,
             cache: None,
             cache_dirty: false,
             cache_last: None,
             cache_gap: cache::WRITE_GAP,
             account_hint: None,
+            assistant_confirm: crate::settings::AssistantConfirm::Always,
         }
     }
 
@@ -985,6 +2538,22 @@ impl App {
         self.status = Some((msg.into(), Instant::now(), err));
     }
 
+    /// Keep a startup warning visible instead of allowing an assistant event to replace it.
+    pub fn set_startup_notice(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        let normalized: String = msg
+            .chars()
+            .take(512)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.startup_notice = Some(normalized);
+    }
+
+    pub(crate) fn startup_notice(&self) -> Option<&str> {
+        self.startup_notice.as_deref()
+    }
+
     /// Move the header's gradient on, as often as `HEADER_EVERY` ticks allow, while someone can see it: the terminal in
     /// front (a terminal that never says it is behind other windows counts as in front) and the person not away. While
     /// nobody can the gradient stands still, so an idle app that is not looked at sends the terminal nothing.
@@ -1010,6 +2579,23 @@ impl App {
         self.animate();
         while let Ok(ev) = self.rx.try_recv() {
             self.on_event(ev);
+        }
+        let agent_events = self
+            .agent
+            .as_mut()
+            .map_or_else(Vec::new, |agent| agent.link.poll(32));
+        for event in agent_events {
+            self.on_event(Ev::Agent(event));
+        }
+        let mcp_requests = self.agent.as_mut().map_or_else(Vec::new, |agent| {
+            let mut requests = Vec::new();
+            while let Ok(request) = agent.mcp_requests.try_recv() {
+                requests.push(request);
+            }
+            requests
+        });
+        for request in mcp_requests {
+            self.on_mcp_request(request);
         }
         // A hint from a backend's own push channel, if it has one (Trouter, for Teams web): make the one resource
         // it is about due at once, so the existing poll-and-merge path picks it up sooner rather than waiting out
@@ -1086,9 +2672,43 @@ impl App {
                 self.start_message_fetch(&id, Fetch::Newest { quiet: loaded });
             }
             // Messages that arrive while the terminal is in the background are not read yet.
-            if loaded && self.focused && online {
+            if loaded && self.focused && online && !self.assistant_tab_active() {
                 self.mark_current_read();
                 self.mark_current_read_on_the_service(&facts);
+            }
+        }
+        if online {
+            // A conversation an agent is watching is read on its own schedule, open or not, busy or away.
+            for id in self.watched_conversations() {
+                let due = self
+                    .states
+                    .get(&id)
+                    .is_none_or(|state| !state.is_fetching() && state.sched.due(WATCH_POLL));
+                if due {
+                    log::debug!(
+                        "assistant: reading {}, watched by {} call(s)",
+                        teams_client::id_tag(&id),
+                        self.watches
+                            .iter()
+                            .filter(|watch| watch.request.conversation == id)
+                            .count()
+                    );
+                    self.start_message_fetch(&id, Fetch::Newest { quiet: true });
+                }
+            }
+        }
+        self.service_watches();
+        if online {
+            for id in self.bound_agent_conversations() {
+                if self.current.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                let due = self.states.get(&id).is_none_or(|state| {
+                    !state.is_fetching() && state.sched.due(cadence::messages_poll(&facts))
+                });
+                if due {
+                    self.start_message_fetch(&id, Fetch::Newest { quiet: true });
+                }
             }
         }
         if online {
@@ -1254,8 +2874,19 @@ impl App {
                         // there is nothing of theirs that a silent switch could lose.
                         let move_on = self.current.is_none()
                             || (current_gone
-                                && self.editor.is_empty()
-                                && self.focus != Focus::Editor);
+                                && if self.assistant_tab_active() {
+                                    self.current
+                                        .as_ref()
+                                        .and_then(|id| self.boxes.get(id))
+                                        .is_none_or(|state| {
+                                            state.text.trim().is_empty()
+                                                && state.editing.is_none()
+                                                && state.replying.is_none()
+                                                && state.subject.is_none()
+                                        })
+                                } else {
+                                    self.editor.is_empty() && self.focus != Focus::Editor
+                                });
                         if move_on {
                             // The conversation with the latest activity, not the top of the list: that may be a
                             // favourite from long ago.
@@ -1332,6 +2963,31 @@ impl App {
             } => {
                 self.sending = self.sending.saturating_sub(1);
                 let me_id = self.me_id().to_string();
+                let assistant_active = self.assistant_tab_active();
+                let assistant_available = self.assistant_available();
+                let teams_active_for_chat =
+                    !assistant_active && self.current.as_deref() == Some(chat_id.as_str());
+                // A refusal restores text only if the originating Teams box has not been reused meanwhile.
+                let editor_available = if assistant_available {
+                    let active_box_available = teams_active_for_chat
+                        && self.editor.is_empty()
+                        && self.editing.is_none()
+                        && self.replying.is_none();
+                    let parked_box_available = self.boxes.get(&chat_id).is_none_or(|state| {
+                        state.text.is_empty() && state.editing.is_none() && state.replying.is_none()
+                    });
+                    if teams_active_for_chat {
+                        active_box_available
+                    } else {
+                        parked_box_available
+                    }
+                } else {
+                    self.current.as_deref() == Some(chat_id.as_str())
+                        && !assistant_active
+                        && self.editor.is_empty()
+                        && self.editing.is_none()
+                        && self.replying.is_none()
+                };
                 let Some(st) = self.states.get_mut(&chat_id) else {
                     return;
                 };
@@ -1345,22 +3001,29 @@ impl App {
                         // message may have been delivered, so it must not be offered for an easy resend.
                         let unconfirmed = e.delivery_unknown();
                         let reason = describe_running(&e);
-                        // The box is only offered back when nothing else has claimed it since: an edit or a reply
-                        // started meanwhile would otherwise be overwritten, or the failed text saved over another
-                        // message.
-                        let editor_available = self.current.as_deref() == Some(chat_id.as_str())
-                            && self.editor.is_empty()
-                            && self.editing.is_none()
-                            && self.replying.is_none();
                         let subject = st.take_pending_subject(&local_id);
-                        if let Some((md, reply_to)) =
+                        let restored = if let Some((md, reply_to)) =
                             st.fail_send(&local_id, &reason, unconfirmed, editor_available)
                         {
-                            self.editor.set_text(&md);
-                            self.replying = reply_to.map(|target| Replying { target });
-                            // A title typed meanwhile is the newer one.
-                            if self.subject.is_none() {
-                                self.subject = subject;
+                            Some((md, reply_to, subject))
+                        } else {
+                            None
+                        };
+                        if let Some((md, reply_to, subject)) = restored {
+                            if assistant_available && !teams_active_for_chat {
+                                let state = self.boxes.entry(chat_id.clone()).or_default();
+                                state.text = md;
+                                state.replying = reply_to.map(|target| Replying { target });
+                                if state.subject.is_none() {
+                                    state.subject = subject;
+                                }
+                            } else {
+                                self.editor.set_text(&md);
+                                self.replying = reply_to.map(|target| Replying { target });
+                                // A title typed meanwhile is the newer one.
+                                if self.subject.is_none() {
+                                    self.subject = subject;
+                                }
                             }
                         }
 
@@ -1405,6 +3068,38 @@ impl App {
                 Ok(bytes) => log::debug!("start-up cache: written ({bytes} bytes)"),
                 Err(why) => log::warn!("start-up cache: not written: {why}"),
             },
+            Ev::Agent(event) => self.on_agent_event(event),
+            Ev::AgentTool {
+                session,
+                result,
+                response,
+            } => self.on_agent_tool(session, result, response),
+            Ev::AgentWriteFinished {
+                session,
+                id,
+                action,
+                conversation,
+                fingerprints,
+                result,
+                response,
+                edited,
+            } => self.on_agent_write_finished(agent_write::FinishedAgentWrite {
+                session,
+                id,
+                action,
+                conversation,
+                fingerprints,
+                result,
+                response,
+                edited,
+            }),
+            Ev::AgentReactionCatalog {
+                session,
+                name,
+                arguments,
+                response,
+                result,
+            } => self.on_agent_reaction_catalog(session, name, arguments, response, result),
             Ev::MarkedRead { chat_id, result } => {
                 if let Err(e) = result {
                     // Not worth interrupting anyone for; the chat is tried again after a pause.
@@ -1487,6 +3182,811 @@ impl App {
         }
     }
 
+    fn on_agent_event(&mut self, event: AgentInbound) {
+        match event {
+            AgentInbound::Initialized(info) => self.set_status(
+                format!(
+                    "assistant connected{}",
+                    info.name.map_or_else(String::new, |name| {
+                        format!(": {}", teams_client::clean(&name))
+                    })
+                ),
+                false,
+            ),
+            AgentInbound::SessionOpened {
+                local_id,
+                remote_id,
+            } => {
+                let mcp_setup_error = self
+                    .agent
+                    .as_ref()
+                    .filter(|agent| agent.session == local_id)
+                    .and_then(|agent| agent.mcp_setup_error.clone());
+                let Some(slots) = self.agent_slots(local_id) else {
+                    return;
+                };
+                // A restored session comes back under the id it was asked for. Another id means the agent gave a new
+                // session instead, which has not had the briefing and has nothing to show.
+                let was_restoring = *slots.restoring;
+                let restored =
+                    was_restoring && slots.remote_id.as_deref() == Some(remote_id.as_str());
+                if was_restoring {
+                    slots.transcript.finish_replay();
+                    *slots.restoring = false;
+                }
+                if was_restoring && !restored {
+                    *slots.transcript = Transcript::default();
+                }
+                *slots.remote_id = Some(remote_id);
+                *slots.briefed = restored;
+                if was_restoring {
+                    // What came back had been said; what replaced it has not.
+                    *slots.used = restored;
+                }
+                *slots.ready = true;
+                self.save_agent_sessions();
+                // Either the agent gave a different session for the id (it cannot load), or it refused the load and
+                // this is the replacement: in both the person is told, because the screen is empty.
+                let replaced =
+                    self.replaced_sessions.remove(&local_id) || (was_restoring && !restored);
+                if let Some(error) = mcp_setup_error {
+                    self.set_status(error, true);
+                } else if replaced {
+                    self.set_status(
+                        "the earlier assistant session could not be loaded; this one is new",
+                        true,
+                    );
+                } else if restored {
+                    self.set_status("assistant session restored", false);
+                } else {
+                    self.set_status("assistant session ready", false);
+                }
+            }
+            AgentInbound::LoadFailed { local_id } => {
+                // The agent no longer has the session, or would not load it: start a new one in its place.
+                self.stop_restoring(local_id);
+                self.replaced_sessions.insert(local_id);
+                if let Some(slots) = self.agent_slots(local_id) {
+                    *slots.remote_id = None;
+                    *slots.used = false;
+                }
+                self.set_status(
+                    "the earlier assistant session could not be loaded; starting a new one",
+                    true,
+                );
+                if let Err(error) = self.request_agent_session(local_id, None) {
+                    self.set_status(format!("assistant session did not open: {error}"), true);
+                }
+            }
+            AgentInbound::Update { session, update } if self.agent_session_restoring(session) => {
+                // The agent is replaying what was said before: rebuild the transcript from it.
+                if let Some(slots) = self.agent_slots(session) {
+                    slots.transcript.replay(update);
+                }
+            }
+            AgentInbound::Update { session, update } => {
+                if let Some(agent) = self.agent.as_mut() {
+                    if session == agent.session && agent.prompt_open {
+                        agent.transcript.append(update);
+                    } else if let Some(state) = agent.additional_sessions.get_mut(&session)
+                        && state.prompt_open
+                    {
+                        state.transcript.append(update);
+                    }
+                }
+            }
+            AgentInbound::NeedsReply {
+                session,
+                request,
+                permission,
+            } => {
+                let queued = if let Some(agent) = self.agent.as_mut()
+                    && (agent.session == session
+                        || agent.additional_sessions.contains_key(&session))
+                {
+                    let pending = PendingPermission::new(session, request, permission);
+                    agent.permissions.push_back(pending);
+                    true
+                } else {
+                    false
+                };
+                if queued {
+                    self.present_next_agent_permission();
+                    self.set_status("assistant is waiting for permission", false);
+                }
+            }
+            AgentInbound::PromptFinished { session, stop } => {
+                // A turn that is over is not waiting for anything, whatever its tool call was told.
+                self.end_watches(Some(session), "the assistant's turn ended");
+                if stop == PromptStop::Cancelled {
+                    self.cancel_agent_writes(
+                        session,
+                        "assistant turn cancelled before dispatch; no Teams write was sent",
+                    );
+                }
+                if let Some(agent) = self.agent.as_mut()
+                    && agent.session == session
+                {
+                    agent.transcript.finish_turn(stop);
+                    agent.prompt_open = false;
+                    agent.cancel_requested = false;
+                } else if let Some(state) = self
+                    .agent
+                    .as_mut()
+                    .and_then(|agent| agent.additional_sessions.get_mut(&session))
+                {
+                    state.transcript.finish_turn(stop);
+                    state.prompt_open = false;
+                    state.cancel_requested = false;
+                }
+                let status = match stop {
+                    PromptStop::EndTurn => "assistant turn finished",
+                    PromptStop::MaxTokens => "assistant turn reached its token limit",
+                    PromptStop::MaxTurnRequests => "assistant turn reached its request limit",
+                    PromptStop::Refusal => "assistant declined the prompt",
+                    PromptStop::Cancelled => "assistant turn cancelled",
+                    PromptStop::Unknown => "assistant turn ended",
+                };
+                self.set_status(
+                    status,
+                    matches!(stop, PromptStop::Refusal | PromptStop::Unknown),
+                );
+            }
+            AgentInbound::Notice { session, title } => {
+                if session.is_none_or(|session| {
+                    self.agent.as_ref().is_some_and(|agent| {
+                        agent.session == session || agent.additional_sessions.contains_key(&session)
+                    })
+                }) {
+                    self.set_status(teams_client::clean(&title), true);
+                }
+            }
+            AgentInbound::Failed(error) => {
+                log::warn!("assistant link failed: {}", error.for_log());
+                self.set_status(format!("assistant: {error}"), true);
+            }
+            AgentInbound::Exited { code } => {
+                let sessions = self.agent.as_ref().map(|agent| {
+                    std::iter::once(agent.session)
+                        .chain(agent.session_order.iter().copied())
+                        .collect::<Vec<_>>()
+                });
+                if let Some(sessions) = sessions {
+                    for session in sessions {
+                        self.cancel_agent_writes(
+                            session,
+                            "assistant session ended before dispatch; no Teams write was sent",
+                        );
+                    }
+                }
+                if let Some(agent) = self.agent.as_mut() {
+                    agent.dead = true;
+                    agent.ready = false;
+                    agent.prompt_open = false;
+                    agent.cancel_requested = false;
+                    agent.permissions.clear();
+                    if let Some(mut endpoint) = agent.mcp_endpoint.take() {
+                        endpoint.shutdown();
+                    }
+                    for state in agent.additional_sessions.values_mut() {
+                        state.dead = true;
+                        state.ready = false;
+                        state.prompt_open = false;
+                        state.cancel_requested = false;
+                    }
+                    agent.additional_mcp_endpoints.clear();
+                }
+                if matches!(self.overlay, Overlay::AgentPermission(_)) {
+                    self.overlay = Overlay::None;
+                }
+                let failed = code != Some(0);
+                log::info!("assistant: exited (code {code:?})");
+                self.end_watches(None, "the assistant exited");
+                let status = code.map_or_else(
+                    || "assistant exited".to_owned(),
+                    |code| format!("assistant exited (code {code})"),
+                );
+                self.set_status(status, failed);
+            }
+        }
+    }
+
+    /// Take a `teams_wait_for_messages` call. It is not answered here: the request stays open and `service_watches`
+    /// answers it when another person posts in the conversation, or when the time is up.
+    fn start_watch(
+        &mut self,
+        session: SessionId,
+        arguments: &Value,
+        response: SyncSender<McpResponse>,
+    ) {
+        let refuse = |response: SyncSender<McpResponse>, why: &str| {
+            log::info!("assistant: session {session:?} watch refused: {why}");
+            send_tool_response(response, ToolResult::error(why));
+        };
+        if !self.agent_session_ready(session) {
+            refuse(response, "assistant ACP session is not ready");
+            return;
+        }
+        if !self.sign_in.is_online() {
+            refuse(response, "Teams is signed out; wait for sign-in to recover");
+            return;
+        }
+        let request = match tools::parse_watch(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                // The refusal texts are fixed wording about the arguments, never the arguments themselves.
+                log::info!(
+                    "assistant: session {session:?} watch refused: {}",
+                    error.text
+                );
+                send_tool_response(response, error);
+                return;
+            }
+        };
+        if self.watches.len() >= MAX_WATCHES {
+            refuse(
+                response,
+                "too many watches are waiting; let one finish first",
+            );
+            return;
+        }
+        let id = self.next_watch_id;
+        self.next_watch_id = self.next_watch_id.saturating_add(1);
+        let loaded = self
+            .states
+            .get(&request.conversation)
+            .filter(|state| state.loaded)
+            .map(|state| state.messages().len());
+        log::info!(
+            "assistant: session {session:?} watch #{id} on {} started: up to {} s, {}, own messages {}, \
+             conversation {}, {} watch(es) waiting",
+            teams_client::id_tag(&request.conversation),
+            request.timeout.as_secs(),
+            if request.since_ms.is_some() {
+                "continuing from a cursor"
+            } else {
+                "from now on"
+            },
+            if request.include_own {
+                "counted"
+            } else {
+                "ignored"
+            },
+            loaded.map_or_else(
+                || "not loaded yet".to_owned(),
+                |count| format!("loaded ({count} message(s))")
+            ),
+            self.watches.len() + 1
+        );
+        // Read it now, whoever is looking: a watch on a conversation nobody has open still has to be fed.
+        if !self.states.contains_key(&request.conversation) {
+            self.states
+                .insert(request.conversation.clone(), ChatState::new());
+            self.watch_states.insert(request.conversation.clone());
+        }
+        if let Some(state) = self.states.get_mut(&request.conversation) {
+            state.sched.refresh_soon();
+        }
+        self.watches.push(Watch {
+            id,
+            session,
+            since_ms: request.since_ms,
+            request,
+            last_beat: Instant::now(),
+            started: Instant::now(),
+            response,
+        });
+    }
+
+    /// Answer the watches that have something to say, or have run out of time. Called on every tick; nothing is done
+    /// while none is waiting.
+    fn service_watches(&mut self) {
+        if self.watches.is_empty() {
+            return;
+        }
+        let online = self.sign_in.is_online();
+        let me = self.me_id().to_owned();
+        let now = Instant::now();
+        let mut waiting = Vec::new();
+        for mut watch in std::mem::take(&mut self.watches) {
+            // Whoever asked has gone: the answer cannot be taken, but the request is still closed properly.
+            if self.agent_session_dead(watch.session) {
+                finish_watch(
+                    watch,
+                    ToolResult::error("the assistant session has ended"),
+                    "the agent session is gone",
+                );
+                continue;
+            }
+            if !online {
+                finish_watch(
+                    watch,
+                    ToolResult::error("Teams is signed out; wait for sign-in to recover"),
+                    "Teams is signed out",
+                );
+                continue;
+            }
+            let timed_out = now >= watch.started + watch.request.timeout;
+            let state = self.states.get(&watch.request.conversation);
+            let messages = state.filter(|state| state.loaded).map(ChatState::messages);
+            let Some(messages) = messages else {
+                // Nothing to compare with yet. A conversation that never loads is reported, not read as silence: a
+                // cursor made from nothing would hand the whole history over as new.
+                if timed_out {
+                    finish_watch(
+                        watch,
+                        ToolResult::error("the conversation could not be read; try again"),
+                        "the conversation never loaded",
+                    );
+                } else {
+                    Self::beat(
+                        &mut watch,
+                        now,
+                        None,
+                        state.map(|state| state.sched.since_last()),
+                    );
+                    waiting.push(watch);
+                }
+                continue;
+            };
+            let newest = tools::newest_created_ms(messages);
+            if watch.since_ms.is_none() {
+                log::debug!(
+                    "assistant: watch #{} baseline set from {} loaded message(s), {} ms after the call",
+                    watch.id,
+                    messages.len(),
+                    watch.started.elapsed().as_millis()
+                );
+            }
+            let since = *watch.since_ms.get_or_insert(newest.unwrap_or(0));
+            let new = tools::new_messages(messages, since, &me, watch.request.include_own);
+            if new.is_empty() && !timed_out {
+                Self::beat(
+                    &mut watch,
+                    now,
+                    Some(messages.len()),
+                    state.map(|state| state.sched.since_last()),
+                );
+                waiting.push(watch);
+                continue;
+            }
+            let result = tools::watch_result(
+                &watch.request.conversation,
+                &new,
+                since,
+                newest.unwrap_or(since),
+                watch.started.elapsed(),
+            );
+            let more = result.structured["more"].as_bool().unwrap_or(false);
+            let outcome = if new.is_empty() {
+                "timed out with nothing new".to_owned()
+            } else {
+                format!(
+                    "{} new message(s) of {} loaded{}",
+                    result.structured["messages"].as_array().map_or(0, Vec::len),
+                    messages.len(),
+                    if more { ", more to fetch" } else { "" }
+                )
+            };
+            finish_watch(watch, result, &outcome);
+        }
+        self.watches = waiting;
+        self.cleanup_watch_states();
+    }
+
+    /// Say now and then, quietly, that a watch is still waiting and what it is waiting on, so a long silence in the log is
+    /// not read as a hang. `loaded` is how many messages the conversation holds, `read` how long ago it was last read.
+    fn beat(watch: &mut Watch, now: Instant, loaded: Option<usize>, read: Option<Duration>) {
+        if now.duration_since(watch.last_beat) < WATCH_HEARTBEAT {
+            return;
+        }
+        watch.last_beat = now;
+        log::debug!(
+            "assistant: watch #{} on {} still waiting after {} s: conversation {}, last read {}",
+            watch.id,
+            teams_client::id_tag(&watch.request.conversation),
+            watch.started.elapsed().as_secs(),
+            loaded.map_or_else(
+                || "not loaded".to_owned(),
+                |count| format!("loaded ({count} message(s))")
+            ),
+            read.map_or_else(
+                || "never".to_owned(),
+                |read| format!("{} s ago", read.as_secs())
+            )
+        );
+    }
+
+    /// End the watches of `session` (or all of them), telling each agent why, because its turn is over.
+    fn end_watches(&mut self, session: Option<SessionId>, why: &str) {
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.watches)
+            .into_iter()
+            .partition(|watch| session.is_none_or(|session| watch.session == session));
+        self.watches = kept;
+        for watch in ended {
+            finish_watch(watch, ToolResult::error(why), why);
+        }
+        self.cleanup_watch_states();
+    }
+
+    /// Drop states made only for watches once their last watch ends, unless the app has since adopted the chat.
+    fn cleanup_watch_states(&mut self) {
+        let bound = self
+            .bound_agent_conversations()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let owned = self.watch_states.iter().cloned().collect::<Vec<_>>();
+        for id in owned {
+            if self
+                .watches
+                .iter()
+                .any(|watch| watch.request.conversation == id)
+            {
+                continue;
+            }
+            if self.current.as_deref() == Some(id.as_str()) || bound.contains(&id) {
+                self.watch_states.remove(&id);
+                continue;
+            }
+            self.states.remove(&id);
+            self.watch_states.remove(&id);
+        }
+    }
+
+    /// The conversations agents are watching, which are read on their own schedule.
+    fn watched_conversations(&self) -> Vec<String> {
+        let mut ids = self
+            .watches
+            .iter()
+            .map(|watch| watch.request.conversation.clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn on_mcp_request(&mut self, request: McpRequest) {
+        if request.protocol_version.is_some() {
+            log::debug!("assistant MCP request included per-request protocol version metadata");
+        }
+        let Some(agent) = self.agent.as_ref() else {
+            let _ = request.response.send(McpResponse::Error {
+                code: -32000,
+                message: "assistant session is unavailable".to_owned(),
+            });
+            return;
+        };
+        if request.session != agent.session
+            && !agent.additional_sessions.contains_key(&request.session)
+        {
+            let _ = request.response.send(McpResponse::Error {
+                code: -32000,
+                message: "MCP request is outside its ACP session".to_owned(),
+            });
+            return;
+        }
+        match request.method {
+            McpMethod::ListTools => {
+                let definitions =
+                    tools::definitions(tools::Capabilities::of(self.backend.as_ref()));
+                log::info!(
+                    "assistant: session {:?} listed {} Teams tool(s)",
+                    request.session,
+                    definitions.len()
+                );
+                let definitions = definitions
+                    .iter()
+                    .map(tools::ToolDefinition::to_mcp)
+                    .collect::<Vec<_>>();
+                let _ = request
+                    .response
+                    .send(McpResponse::Result(json!({ "tools": definitions })));
+            }
+            McpMethod::Call { name, arguments } => {
+                // The agent picks the name, so only one of ours is logged.
+                let known = tools::definitions(tools::Capabilities::of(self.backend.as_ref()))
+                    .iter()
+                    .any(|tool| tool.name == name);
+                log::info!(
+                    "assistant: session {:?} calls tool {}",
+                    request.session,
+                    if known { name.as_str() } else { "(unknown)" }
+                );
+                if name == "teams_wait_for_messages" {
+                    self.start_watch(request.session, &arguments, request.response);
+                    return;
+                }
+                if tools::is_write_tool(&name) {
+                    let ready = self.agent_session_ready(request.session);
+                    if !ready {
+                        send_tool_response(
+                            request.response,
+                            ToolResult::error("assistant ACP session is not ready"),
+                        );
+                        return;
+                    }
+                    if !self.sign_in.is_online() {
+                        send_tool_response(
+                            request.response,
+                            ToolResult::error("Teams is signed out; wait for sign-in to recover"),
+                        );
+                        return;
+                    }
+                    let input = match tools::parse_write(
+                        &name,
+                        &arguments,
+                        tools::Capabilities::of(self.backend.as_ref()),
+                    ) {
+                        Ok(input) => input,
+                        Err(error) => {
+                            send_tool_response(request.response, error);
+                            return;
+                        }
+                    };
+                    if matches!(&input.intent, tools::WriteIntent::React { .. }) {
+                        if let Err(error) = self.validate_agent_reaction_target(&input) {
+                            send_tool_response(request.response, error);
+                            return;
+                        }
+                        if let Some(catalog) =
+                            self.reactions.catalog_entries().map(<[EmojiInfo]>::to_vec)
+                        {
+                            match self.prepare_agent_write_input(input, Some(&catalog)) {
+                                Ok(prepared) => self.queue_agent_write(
+                                    request.session,
+                                    prepared,
+                                    request.response,
+                                ),
+                                Err(error) => send_tool_response(request.response, error),
+                            }
+                        } else {
+                            let session = request.session;
+                            self.spawn_action(
+                                |backend| backend.reaction_emoji(),
+                                move |result| Ev::AgentReactionCatalog {
+                                    session,
+                                    name,
+                                    arguments,
+                                    response: request.response,
+                                    result,
+                                },
+                            );
+                        }
+                    } else {
+                        match self.prepare_agent_write_input(input, None) {
+                            Ok(prepared) => {
+                                self.queue_agent_write(request.session, prepared, request.response)
+                            }
+                            Err(error) => send_tool_response(request.response, error),
+                        }
+                    }
+                    return;
+                }
+                let ready = self.agent_session_ready(request.session);
+                if !ready {
+                    send_tool_response(
+                        request.response,
+                        ToolResult::error("assistant ACP session is not ready"),
+                    );
+                    return;
+                }
+                if !self.sign_in.is_online() {
+                    send_tool_response(
+                        request.response,
+                        ToolResult::error("Teams is signed out; wait for sign-in to recover"),
+                    );
+                    return;
+                }
+                let conversation = arguments.get("conversation_id").and_then(Value::as_str);
+                let capabilities = tools::Capabilities::of(self.backend.as_ref());
+                let held = match name.as_str() {
+                    "teams_list_chats" if !self.chats.loaded() => self.chats.sched.held_for(),
+                    "teams_me" => self.me_sched.held_for(),
+                    "teams_list_teams" if capabilities.list_teams => self.teams.sched.held_for(),
+                    "teams_read_messages" => conversation
+                        .and_then(|id| self.states.get(id))
+                        .and_then(|state| state.sched.held_for()),
+                    "teams_search" if capabilities.search_messages => conversation
+                        .and_then(|id| self.states.get(id))
+                        .and_then(|state| state.sched.held_for()),
+                    _ => None,
+                };
+                if let Some(wait) = held {
+                    send_tool_response(
+                        request.response,
+                        ToolResult::error(&format!(
+                            "Teams asked vtteams to wait {} seconds before reading this resource",
+                            wait.as_secs().max(1)
+                        )),
+                    );
+                    return;
+                }
+                let messages = conversation
+                    .and_then(|id| self.states.get(id))
+                    .map(|state| state.messages().to_vec())
+                    .unwrap_or_default();
+                let loaded = LoadedData {
+                    chats: self.chats.loaded().then(|| self.chats.items().to_vec()),
+                    messages,
+                };
+                let scope = Scope {
+                    session: request.session,
+                    backend_instance: self.backend_instance,
+                    account: self.me_id().to_owned(),
+                };
+                let prepared = self.agent.as_mut().and_then(|agent| {
+                    if request.session == agent.session {
+                        Some(
+                            agent
+                                .tools
+                                .prepare(&name, &arguments, scope, capabilities, loaded),
+                        )
+                    } else {
+                        agent
+                            .additional_sessions
+                            .get_mut(&request.session)
+                            .map(|state| {
+                                state
+                                    .tools
+                                    .prepare(&name, &arguments, scope, capabilities, loaded)
+                            })
+                    }
+                });
+                let Some(prepared) = prepared else {
+                    send_tool_response(
+                        request.response,
+                        ToolResult::error("assistant session is unavailable"),
+                    );
+                    return;
+                };
+                let job = match prepared {
+                    Ok(job) => job,
+                    Err(result) => {
+                        send_tool_response(request.response, result);
+                        return;
+                    }
+                };
+                let session = request.session;
+                if job.uses_background_lane() {
+                    self.spawn_call(
+                        move |backend| Ok(ToolRegistry::run(job, backend)),
+                        move |result| Ev::AgentTool {
+                            session,
+                            result,
+                            response: request.response,
+                        },
+                    );
+                } else {
+                    self.spawn_action(
+                        move |backend| Ok(ToolRegistry::run(job, backend)),
+                        move |result| Ev::AgentTool {
+                            session,
+                            result,
+                            response: request.response,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_agent_tool(
+        &mut self,
+        session: SessionId,
+        result: Result<(ToolJob, ToolData), Error>,
+        response: SyncSender<McpResponse>,
+    ) {
+        let ready = self.agent_session_ready(session);
+        if !ready {
+            send_tool_response(
+                response,
+                ToolResult::error("assistant ACP session ended before the tool completed"),
+            );
+            return;
+        }
+        if !self.sign_in.is_online() {
+            send_tool_response(
+                response,
+                ToolResult::error("Teams is signed out; the delayed tool result was discarded"),
+            );
+            return;
+        }
+        let (job, data) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                send_tool_response(response, ToolResult::error(&describe_side(&error)));
+                return;
+            }
+        };
+        let hold = throttle_hold_for_tool(&job, &data);
+        if let Some(wait) = hold {
+            match (&data, job.conversation_id()) {
+                (ToolData::Messages(Err(_)) | ToolData::Search(Err(_)), Some(conversation)) => {
+                    self.states
+                        .entry(conversation.to_owned())
+                        .or_insert_with(ChatState::new)
+                        .sched
+                        .failed(Some(wait));
+                }
+                (ToolData::Chats(Err(_)), _) => self.chats.sched.failed(Some(wait)),
+                (ToolData::Me(Err(_)), _) => self.me_sched.failed(Some(wait)),
+                (ToolData::Teams(Err(_)), _) => self.teams.sched.failed(Some(wait)),
+                _ => {}
+            }
+        }
+        if let ToolData::Me(Ok(me)) = &data {
+            self.me = Some(me.clone());
+            self.me_sched.succeeded();
+        }
+        if let Some(conversation) = job.conversation_id()
+            && let Some(wait) = self
+                .states
+                .get(conversation)
+                .and_then(|state| state.sched.held_for())
+        {
+            send_tool_response(
+                response,
+                ToolResult::error(&format!(
+                    "Teams asked vtteams to wait {} seconds before returning this conversation result",
+                    wait.as_secs().max(1)
+                )),
+            );
+            return;
+        }
+        if matches!(&data, ToolData::Chats(Ok(_)))
+            && job.uses_background_lane()
+            && self.chats.sched.held()
+        {
+            let wait = self.chats.sched.held_for().unwrap_or_default();
+            send_tool_response(
+                response,
+                ToolResult::error(&format!(
+                    "Teams asked vtteams to wait {} seconds before returning the chat list",
+                    wait.as_secs().max(1)
+                )),
+            );
+            return;
+        }
+        if matches!(&data, ToolData::Me(Ok(_))) && self.me_sched.held() {
+            let wait = self.me_sched.held_for().unwrap_or_default();
+            send_tool_response(
+                response,
+                ToolResult::error(&format!(
+                    "Teams asked vtteams to wait {} seconds before returning the profile",
+                    wait.as_secs().max(1)
+                )),
+            );
+            return;
+        }
+        if matches!(&data, ToolData::Teams(Ok(_)))
+            && let Some(wait) = self.teams.sched.held_for()
+        {
+            send_tool_response(
+                response,
+                ToolResult::error(&format!(
+                    "Teams asked vtteams to wait {} seconds before returning the team list",
+                    wait.as_secs().max(1)
+                )),
+            );
+            return;
+        }
+        let result = self
+            .agent
+            .as_mut()
+            .and_then(|agent| {
+                if session == agent.session {
+                    Some(agent.tools.finish(job, data))
+                } else {
+                    agent
+                        .additional_sessions
+                        .get_mut(&session)
+                        .map(|state| state.tools.finish(job, data))
+                }
+            })
+            .unwrap_or_else(|| ToolResult::error("assistant session is unavailable"));
+        send_tool_response(response, result);
+    }
+
     fn on_messages(&mut self, chat_id: String, fetch: Fetch, result: Result<Page, Error>) {
         let me_id = self.me_id().to_string();
         let is_current = self.current.as_deref() == Some(chat_id.as_str());
@@ -1510,9 +4010,9 @@ impl App {
                     e.for_log()
                 );
                 st.fail_fetch(&e);
-                // An automatic autofill page is a background mechanism nobody asked for (see "Chats of mostly
-                // events"); a quiet poll or a page someone scrolled to still surfaces its own failure. A page fetched
-                // to reach a search hit says so itself (`drive_seek`).
+                // An automatic autofill page is a background mechanism nobody asked for; a quiet poll or a page
+                // someone scrolled to still surfaces its own failure. A page fetched to reach a search hit says so
+                // itself (`drive_seek`).
                 if is_current && !matches!(fetch, Fetch::Older { automatic: true } | Fetch::Seek) {
                     self.set_status(describe_running(&e), true);
                 }
@@ -1640,26 +4140,37 @@ impl App {
         if self.current.as_deref() == Some(id) {
             return;
         }
-        // The text in the box is the message being edited, not a draft: put the real draft back first.
-        self.cancel_edit(false);
-        self.cancel_reply();
-        self.cancel_subject();
+        self.watch_states.remove(id);
+        // Editing an assistant's draft is for the chat it was started in.
+        self.cancel_agent_write_edit();
+        // A prompt is to the assistant of the chat it was started in: another chat gets a message box again.
+        self.show_teams_tab();
         // What was found in the chat being left, and any hunt for a message in it, is of no use in the next one.
         self.leave_chat_search();
-        if let Some(old) = self.current.take() {
-            let text = self.editor.text();
-            if text.trim().is_empty() {
-                self.drafts.remove(&old);
-            } else {
-                self.drafts.insert(old, text);
+        if self.assistant_available() {
+            self.park_current_teams_box();
+            self.current = Some(id.to_string());
+            self.load_current_teams_box();
+        } else {
+            // The text in the box is the message being edited, not a draft: put the real draft back first.
+            self.cancel_edit(false);
+            self.cancel_reply();
+            self.cancel_subject();
+            if let Some(old) = self.current.take() {
+                let text = self.editor.text();
+                if text.trim().is_empty() {
+                    self.drafts.remove(&old);
+                } else {
+                    self.drafts.insert(old, text);
+                }
+            }
+            self.current = Some(id.to_string());
+            match self.drafts.get(id) {
+                Some(d) => self.editor.set_text(d),
+                None => self.editor.clear(),
             }
         }
-        self.current = Some(id.to_string());
         self.selected_at = Instant::now();
-        match self.drafts.get(id) {
-            Some(d) => self.editor.set_text(d),
-            None => self.editor.clear(),
-        }
         let marker = self
             .chats
             .items()
@@ -1676,6 +4187,13 @@ impl App {
         st.reveal = true;
         if st.loaded && st.follow {
             st.sel = st.messages().len().saturating_sub(1);
+        }
+        // The assistant this chat had when vtteams last ran is brought back now, so its turns are among the messages
+        // without anyone asking for it: loading it replays the conversation.
+        if let Some(session) = self.bound_session_of(id)
+            && !self.agent_hidden.contains(id)
+        {
+            self.load_restored_session(session);
         }
     }
 
@@ -1746,12 +4264,65 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The assistant turns of the session bound to chat `id`, laid out for `width` columns to be shown among that chat's
+    /// messages, and what they were made from (zero when there are none). The text is the agent's own, replayed or
+    /// streamed into its transcript; only the times come from here.
+    fn overlay_for_chat(
+        &self,
+        id: &str,
+        width: usize,
+        spinner: usize,
+    ) -> (Vec<crate::transcript::OverlayBlock>, u64) {
+        let Some(agent) = self.agent.as_ref() else {
+            return (Vec::new(), 0);
+        };
+        let Some(state) = self
+            .bound_session_of(id)
+            .filter(|_| !self.agent_hidden.contains(id))
+            .and_then(|session| agent.additional_sessions.get(&session))
+        else {
+            return (Vec::new(), 0);
+        };
+        let rows = state.transcript.rows();
+        if rows.is_empty() {
+            return (Vec::new(), 0);
+        }
+        // A prompt is dated by its turn, a reply by when it began if this run saw it (else by its turn).
+        let time_of = |turn: u64, kind: crate::agent::transcript::RowKind| {
+            let began = state.transcript.turn_time(turn);
+            match kind {
+                crate::agent::transcript::RowKind::User => began,
+                _ => state.transcript.reply_time(turn).or(began),
+            }
+        };
+        // Nothing an agent writes is fetched: a picture it names is only listed.
+        let never = |_: &str| false;
+        let ctx = Ctx {
+            images: self.images.store(),
+            mode: ImgMode::Off,
+            spinner: crate::theme::SPINNER[spinner],
+            fetchable: &never,
+            keymap: self.keymap,
+        };
+        let key = crate::agent_layout::overlay_key(rows, &time_of, spinner);
+        let blocks = crate::agent_layout::overlay_blocks(
+            rows,
+            &time_of,
+            chrono::Utc::now(),
+            width,
+            spinner,
+            &ctx,
+        );
+        (blocks, key)
+    }
+
     pub fn layout_transcript(&mut self, width: usize, height: usize) {
         let Some(id) = self.current.clone() else {
             return;
         };
         let me_id = self.me_id().to_string();
         let spinner_idx = (self.tick / 2) % crate::theme::SPINNER.len();
+        let (overlay, overlay_key) = self.overlay_for_chat(&id, width, spinner_idx);
         let mode = self.img_mode;
         let known_names = self.build_known_names(&id);
         let unlisted = self.unlisted_people(&id);
@@ -1781,7 +4352,18 @@ impl App {
             names: &known_names,
             unlisted: &unlisted,
         };
-        st.layout(width, height, spinner, &ctx, &me_id, &people);
+        st.layout(
+            width,
+            height,
+            spinner,
+            &ctx,
+            &me_id,
+            &people,
+            crate::transcript::Interleaved {
+                blocks: &overlay,
+                key: overlay_key,
+            },
+        );
 
         // Fetch only images near the viewport (a screen either side), and keep memory bounded by dropping decoded
         // images far from it; scrolling back re-fetches them.
@@ -1825,16 +4407,25 @@ impl App {
         // The question before a first post is answered by the very next key being a send; any other key drops it.
         self.post_armed = self.post_asked.take();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
-            self.quit = true;
+            if let Overlay::AgentWrite(write) = self.overlay.clone() {
+                self.answer_agent_write(write.id, false);
+            } else {
+                self.quit = true;
+            }
             return;
         }
         match self.overlay.clone() {
             Overlay::Help(scroll) => {
                 let height = self.view.geometry.panel.bottom();
-                let rows = crate::ui::help_rows(self.keymap, height);
-                let most = crate::ui::help_lines(self.keymap)
-                    .len()
-                    .saturating_sub(rows);
+                let rows =
+                    crate::ui::help_rows_for(self.keymap, height, self.assistant_available());
+                let most = crate::ui::help_lines_for_assistant(
+                    self.keymap,
+                    self.enter_sends,
+                    self.assistant_available(),
+                )
+                .len()
+                .saturating_sub(rows);
                 let page = rows.max(1);
                 let next = match key.code {
                     KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
@@ -1899,10 +4490,66 @@ impl App {
                 self.on_sign_in_key(key, since);
                 return;
             }
+            Overlay::AgentPermission(pending) => {
+                self.on_agent_permission_key(key, pending);
+                return;
+            }
+            Overlay::AgentSettings => {
+                self.on_agent_settings_key(key);
+                return;
+            }
+            Overlay::AgentWrite(write) => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.confirm_agent_write(write, false);
+                    }
+                    KeyCode::Enter => {
+                        self.confirm_agent_write(write.clone(), write.allow_selected);
+                    }
+                    // The same key as for editing a message: change the text before it is sent.
+                    KeyCode::Char('e' | 'E') if write.editable => {
+                        self.begin_agent_write_edit(write.id);
+                    }
+                    // Allow is the left button and Reject the right one; Tab goes to the other.
+                    KeyCode::Left => self.move_agent_write(true),
+                    KeyCode::Right => self.move_agent_write(false),
+                    KeyCode::Tab | KeyCode::BackTab => self.move_agent_write(!write.allow_selected),
+                    KeyCode::Char('a' | 'y') => self.move_agent_write(true),
+                    KeyCode::Char('r' | 'n') => self.move_agent_write(false),
+                    KeyCode::Up | KeyCode::PageUp => {
+                        self.scroll_agent_write(-(write.scroll.max(1) as isize));
+                    }
+                    KeyCode::Down | KeyCode::PageDown => {
+                        self.scroll_agent_write(
+                            self.view
+                                .geometry
+                                .agent_write_plan
+                                .as_ref()
+                                .map_or(1, |plan| plan.payload.height.max(1))
+                                as isize,
+                        );
+                    }
+                    KeyCode::Home => self.scroll_agent_write(isize::MIN),
+                    KeyCode::End => self.scroll_agent_write(isize::MAX),
+                    _ => {}
+                }
+                return;
+            }
             Overlay::None => {}
         }
         if self.cmdline.is_some() {
             self.on_cmdline_key(key);
+            return;
+        }
+        if self.assistant_tab_active() && self.agent_prompt_open() && key.code == KeyCode::Esc {
+            self.cancel_agent_prompt();
+            return;
+        }
+        if self.assistant_available()
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('g')
+        {
+            self.toggle_prompt_mode();
             return;
         }
         // Alt-1 and Alt-2 pick the tab of the left pane (standard keymap), even from the message box or a filter.
@@ -1952,6 +4599,9 @@ impl App {
         }
         // F2 is the emoji selector in every keymap and pane (Ctrl-E as well in the standard keymap).
         if key.code == KeyCode::F(2) {
+            if self.assistant_tab_active() {
+                self.focus = Focus::Editor;
+            }
             self.open_emoji_selector();
             return;
         }
@@ -1992,6 +4642,18 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn send(&mut self) {
+        // Enter on an assistant's draft being edited reviews the draft; it is not a message to the chat.
+        if self.write_edit.is_some() {
+            self.finish_agent_write_edit();
+            return;
+        }
+        if self.assistant_tab_active() {
+            self.set_status(
+                "this box is a prompt to the assistant; Ctrl-G makes it a message again",
+                true,
+            );
+            return;
+        }
         // A channel whose service cannot post: nothing is sent and the box keeps what was typed. The one place a send
         // starts from, so every key that sends is covered.
         let in_channel = self.current_channel().is_some();
@@ -2065,7 +4727,14 @@ impl App {
             st.keep_pending_subject(&local_id, subject.clone());
         }
         self.editor.clear();
-        self.drafts.remove(&id);
+        if self.assistant_available() {
+            let state = self.boxes.entry(id.clone()).or_default();
+            state.text.clear();
+            state.replying = None;
+            state.subject = None;
+        } else {
+            self.drafts.remove(&id);
+        }
         self.sending += 1;
         let (cid, lid) = (id.clone(), local_id);
         let sent_to = cid.clone();
@@ -2096,6 +4765,12 @@ impl App {
             );
         }
         self.say_ambiguous_mentions(&ambiguous);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_agent(Duration::from_secs(2));
     }
 }
 

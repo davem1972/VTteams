@@ -28,6 +28,10 @@ pub struct Geometry {
     /// The conversation pane without the divider.
     pub conversation_body: Rect,
     pub title: Rect,
+    /// The modal ACP permission layout, shared by drawing and mouse hit-testing.
+    pub agent_permission_plan: Option<crate::agent::permit::Plan>,
+    /// The assistant Teams-write confirmation layout, shared by drawing and mouse hit-testing.
+    pub agent_write_plan: Option<crate::agent::permit::WritePlan>,
     /// The transcript's text area.
     pub transcript: Rect,
     pub scrollbar: Rect,
@@ -55,12 +59,11 @@ impl Geometry {
 pub const MAX_BANNER_ROWS: usize = 2;
 /// The transcript keeps at least this many rows whatever the banner or the editor ask for.
 const MIN_TRANSCRIPT_ROWS: u16 = 3;
-
 /// Lay the screen out. `chats_focused` decides which pane a narrow terminal shows. The editor grows with its content,
 /// so `editor_rows` is asked how many rows the editor needs for text `width` columns wide. `banner_rows` is given the
 /// width of the conversation pane and the most rows the banner may have (at most [`MAX_BANNER_ROWS`], and what is left
 /// once the title, the editor and the transcript's minimum have their rows, so a short terminal has none) and says how
-/// many it takes.
+/// many it takes. The box is the same size whether it is a message or a prompt to the assistant.
 pub fn layout(
     area: Rect,
     chats_focused: bool,
@@ -112,18 +115,21 @@ pub fn layout(
         let text_width = (conversation_body.width.saturating_sub(2) as usize)
             .saturating_sub(1)
             .max(1);
-        let max_editor = (conversation_body.height / 3).max(3);
+        let (min_editor, max_editor) = (3, (conversation_body.height / 3).max(3));
+
         let editor_h = (u16::try_from(editor_rows(text_width))
             .unwrap_or(u16::MAX)
             .saturating_add(2))
-        .clamp(3, max_editor);
-        // What the title, the editor and the transcript's minimum leave over is all the banner can have.
+        .clamp(min_editor, max_editor);
+        // What the title, editor and transcript minimum leave over is shared, with priority for the existing banner.
         let room = conversation_body
             .height
             .saturating_sub(2 + editor_h + MIN_TRANSCRIPT_ROWS);
-        let most = usize::from(room).min(MAX_BANNER_ROWS);
-        let banner_h = u16::try_from(banner_rows(conversation_body.width as usize, most).min(most))
-            .unwrap_or(0);
+        let most_banner = usize::from(room).min(MAX_BANNER_ROWS);
+        let banner_h = u16::try_from(
+            banner_rows(conversation_body.width as usize, most_banner).min(most_banner),
+        )
+        .unwrap_or(0);
         let [title, trans, banner, editor] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(MIN_TRANSCRIPT_ROWS),

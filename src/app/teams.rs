@@ -890,7 +890,7 @@ impl App {
             KeyCode::Char(c) if super::input::types_text(key.modifiers) => {
                 self.filtering = true;
                 self.filter.clear();
-                self.filter.push(c);
+                self.push_filter_char(c);
                 self.teams_keep_cursor();
             }
             _ => {}

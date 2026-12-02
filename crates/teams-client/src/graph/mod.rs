@@ -647,6 +647,10 @@ impl Backend for GraphBackend {
         })
     }
 
+    fn can_quote_reply(&self) -> bool {
+        false
+    }
+
     fn react(&self, chat_id: &str, message_id: &str, emoji: &str, on: bool) -> Result<()> {
         const OPERATION: &str = "react to message";
         // Message ids are the time the service stored them, in milliseconds.
@@ -759,6 +763,17 @@ mod tests {
             Arc::new(MemoryStore::new()),
         )
         .with_base(server.origin())
+    }
+
+    #[test]
+    fn graph_does_not_claim_quoted_reply_support() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        assert!(!b.can_quote_reply());
+        assert!(
+            server.seen().is_empty(),
+            "capability check makes no request"
+        );
     }
 
     #[test]

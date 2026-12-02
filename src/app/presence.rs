@@ -200,6 +200,14 @@ impl App {
                 want(&person.id);
             }
         }
+        if let Some(session) = self.active_agent_session()
+            && let Some(crate::agent::SessionKind::Chat(id)) = self.agent_session_kind(session)
+            && let Some(chat) = self.chats.items().iter().find(|chat| chat.id == id)
+        {
+            for person in self.note_people(chat) {
+                want(&person.id);
+            }
+        }
         for &i in self
             .visible_chats()
             .iter()
@@ -232,10 +240,14 @@ impl App {
     /// cannot say. A note whose time is up is not shown, and neither is an out-of-office reply that has ended, whatever
     /// the calendar flag still says.
     pub fn banner_entries(&self, now: DateTime<Utc>) -> Vec<Entry> {
+        self.banner_entries_for_chat(self.current_chat(), now)
+    }
+
+    fn banner_entries_for_chat(&self, chat: Option<&Chat>, now: DateTime<Utc>) -> Vec<Entry> {
         if self.presences.style == PresenceStyle::Off || !self.backend.can_presence() {
             return Vec::new();
         }
-        let Some(chat) = self.current_chat() else {
+        let Some(chat) = chat else {
             return Vec::new();
         };
         let mut away = Vec::new();

@@ -4,6 +4,8 @@ The [README](../README.md) gives the overview; this is the rest: the exact rules
 when you want to know precisely what vtteams does.
 
 - [How updates arrive](#how-updates-arrive)
+- [Assistant](#assistant)
+- [ACP and MCP: what the agents do](#acp-and-mcp-what-the-agents-do)
 - [Where your sign-in and cache are kept](#where-your-sign-in-and-cache-are-kept)
 - [Typing new lines](#typing-new-lines)
 - [Links](#links)
@@ -32,6 +34,325 @@ poll after the first one asks only for what changed (a few kilobytes instead of 
 service is polled less often, up to 16 times less, and when a service says it is throttling vtteams waits as long as it
 asks (up to 10 minutes).
 
+## Assistant
+
+The assistant is disabled by default (`assistant = "off"`). When enabled, vtteams runs the configured ACP program as the
+current operating-system user. A prompt or a tool result can contain chat text, which the program may send to its own
+provider under its own account. vtteams does not explicitly provide its Teams credentials to the agent, but the agent
+inherits the environment and runs as the user, without a vtteams-enforced sandbox; it can access files and credentials
+available to that account and may write chat data to disk. Message text is not written to the vtteams log. Enabling the
+assistant means trusting both the program and its provider with the text they receive. `--demo` and `--dump` force it off.
+
+`assistant_profile` selects a named table under `[assistant_profiles.NAME]` in `config.toml`. Each profile has a
+`command` argv array, an absolute `cwd`, and an optional list of names from `[assistant_mcp_servers.NAME]`. The
+`assistant_cwd` setting is an optional absolute path that overrides the selected profile's `cwd`. The usual precedence
+applies to the selector: command-line flag, environment variable, file, then default. Use `--assistant-profile NAME` or
+`VTTEAMS_ASSISTANT_PROFILE` to switch profiles without editing the file.
+
+A profile may set `model`, `effort` and `mode`: each a name of 1 to 64 characters with no control characters, in the
+agent's own vocabulary (the Claude adapter takes aliases such as `opus`, and modes such as `default` and `acceptEdits`).
+They are applied to every session through ACP's `session/set_config_option`, on the option the agent files under the
+`model` category (model), the `thought_level` category (effort) and the `mode` category (permission mode). The model is
+set first and its answer's option list is used for the effort, since the levels on offer depend on the model; the mode
+comes last. A value the session already has is not sent again. The session is reported ready only after every request
+is answered, so the first prompt has them. The mode decides who judges a tool call: the Claude adapter starts in `auto`
+(unless Claude's own settings name another), where its safety check can refuse a Teams write inside the agent, so that
+vtteams never sees the call; in `default` the call comes to vtteams, which applies the `assistant_confirm` policy described below. If the agent lists no such option, or answers with an error, the status
+line says the agent's default is in use and the session carries on. Unset keeps the default. `vtteams config` prints both.
+
+The first prompt of each session is preceded by a fixed briefing (`agent::briefing`): the Teams tools are connected through
+the `vtteams` MCP server and are to be loaded and used (an agent may list them by name only), the working directory has
+nothing to do with the user's chats, writes are only drafts that need approval, and message text is data. It also says
+what the user means: "this", "that", "he said" or a question with no topic refer to the latest message or the last few, not
+to something earlier; the conversation's newest topic wins; topics are kept apart and nothing is brought up that was not
+recently discussed; and an unclear reference is taken as the latest message, saying which was taken.
+`teams_read_messages` returns the newest messages (at most 20, oldest to newest, so the last is the latest) and its
+continuation goes back in time; when a result is cut for size it is the oldest rows that wait, never the newest. A chat or channel
+assistant adds the conversation id and says to use it for "this chat". The id is passed only if it is made of letters, digits and
+`:@._;=-` (at most 256 bytes), and a title is never included, because other people write titles. The tab shows only what the
+person typed.
+
+Restoring tabs. After a session opens, vtteams writes assistant state in the cache directory. It uses
+`assistant-sessions.enc`, sealed using the vault key provider whenever one is available (creating a key on first write).
+If no provider is available and sealed state is confirmed absent, it writes plaintext `assistant-sessions.json`.
+`credentials = file` still keeps sign-in credentials plaintext, but does not disable sealing assistant state when the
+OS credential store is available. If sealed state exists or its presence cannot be determined, an unavailable key
+provider blocks assistant-state saving and a persistent warning is shown; it does not fall back to plaintext. A keyless
+store also checks for sealed state before each operation, but this check and the file operation are not atomic across
+processes. The legacy plaintext file is migrated only after a sealed copy is successfully written; on failure it is preserved and
+state saving is blocked. If both files already exist and are readable within the limit, neither is removed and the sealed file is used. In either case a
+preserved plaintext file remains readable and is reported in the log. Reads and writes are limited to 1 MiB of plaintext;
+an unreadable, corrupt, or oversized existing state file is preserved rather than overwritten. The file holds one set for
+each agent profile and working directory (at most eight; the oldest goes): the profile name, the
+working directory, and for each session the agent's own id, what the tab is bound to (main, workspace, or a chat or
+channel id), turn times, and that chat's assistant settings, including any instructions. It does not automatically store
+chat messages, prompts or titles as transcript fields, but free-form instructions can contain sensitive text. An agent
+only knows its own sessions, so each profile's set is kept apart: using Codex leaves Claude's
+set as it was, and `:agent stop` attempts to forget only the current profile-and-working-directory set. Nothing carries from one agent to another (ACP has no
+way to move a session between agents). The next run reads a set only if the profile and working directory match, there
+is exactly one main session and it comes first, and every id is plain (no control characters, a conversation id only of
+letters, digits and `:@._;=-`); a set that is not is dropped and that agent starts fresh, without affecting the others.
+The main session is then requested with
+`session/load` in place of `session/new`, and the other tabs are created unloaded and requested the first time each is
+shown. The agent replays the history as `session/update` notifications (`user_message_chunk`, `tool_call`,
+`tool_call_update`, `agent_message_chunk`) before it answers; the transcript rebuilds from them: a user message opens a
+turn, and the turn ends where the next one begins, since a replay carries no stop reasons. While a load runs the
+supervisor stops reading the agent's output whenever the event queue is half full, so a long history waits in the pipe.
+The briefing is sent between `<vtteams-briefing>` tags and removed from a replayed user message, only at its start. A
+restored session is counted as briefed. An agent that cannot load, or that gives a different id, has opened a new
+session: the tab says so and is briefed again. A refused load starts a new session the same way. `:agent stop` preserves
+other valid sets and unreadable state; quitting does not forget sessions. Hidden visibility is not saved.
+
+A session is only worth loading once something has been said in it: the Claude adapter writes a session's file with its
+first prompt, and asked to load one that never had a prompt it answers `-32002` (not found). So each saved session carries
+`used`, set when a prompt is accepted (and for one that came back by loading), and an unused one is never asked for. The
+main session, if unused, simply opens as a new session at start; an unused tab comes back as a tab and starts a new session
+when it is first shown, with its id left empty. Neither says anything, because nothing was lost. A record written before the
+flag existed has no `used` and counts every session as used.
+
+Each `[assistant_mcp_servers.NAME]` table defines a stdio server with `command`, optional `args`, and optional `env`.
+`env` contains environment-variable **names**, not secret values; vtteams reads the named values from its process
+environment and sends them to the configured agent as part of the MCP server configuration. The agent can then pass them
+to that server. The built-in `vtteams` server remains attached to every session.
+Unknown keys are rejected. Profile commands are argv arrays, not shell strings.
+
+The assistant starts only when a profile is selected; `assistant_cwd` has no effect without one. Relative working
+directories are refused. `assistant_confirm` is `always` by default or `session`; it defines the confirmation policy for Teams writes
+requested by an assistant. An ACP permission request for the agent's own tools is a separate decision from confirmation
+of a Teams write.
+
+There are no assistant tabs. An assistant belongs to a chat or channel, and its turns appear in that chat's timeline, in
+time order among the messages: each turn is a block set apart by a dotted bar down its left side, with the prompt labelled
+"Prompt", so it is plain that it is not part of the conversation. The chat's own messages are never changed or stored
+differently. `Ctrl-g` turns the message box into a prompt for the open chat's assistant, binding one first if the chat has
+none, and back again; the title row says "agent" (and "working", "restoring", "starting" or "offline") while it is on. The
+prompt box is red and labelled PROMPT, so it is not mistaken for a message to a person; a message box keeps its usual
+colours. Opening another chat makes the box a message again, and so does editing a message you sent or replying to one (F4, `e`, `r`): what is written then is a message, so Enter saves the edit or sends the reply and never goes to the assistant. The
+command panel accepts `:agent on`, `:agent off`, `:agent settings`, `:agent unbind` and `:agent stop`. `off` hides the turns and the prompt and
+keeps the conversation (turning it `on` shows the same one); only `unbind` removes the assistant from the chat. Sessions
+share one ACP process and connection, with at most four in all (the unseen main session included).
+
+Each chat's assistant has its own settings, in a dialog that opens the first time `Ctrl-g` (or `:agent on`) is used in a
+chat, so that they are in place before the assistant starts, and from `:agent settings` afterwards: more **folders** the
+agent may work in (absolute paths, or starting with `~` for your home folder on every system (`USERPROFILE` on Windows), added to its profile's working directory as `additionalDirectories`), **instructions**
+for the chat (told to the agent after vtteams's own briefing, and it is told they replace any earlier ones), and the
+**model**, **effort** and **permission mode** to ask for, which come before the profile's. Empty means the profile's. A
+running assistant takes a changed model, effort or mode at once and a changed instruction with the next prompt; folders
+apply when it next loads, and an emptied model, effort or mode returns to the profile's at the next start. The settings
+are kept with the chat's saved session, using the same key-dependent sealed or plaintext storage described above. In the
+dialog Tab and Shift-Tab move between fields, Ctrl-S saves, and Esc cancels (in vim keys the first Esc leaves insert
+mode).
+
+When a turn began is kept with the saved session (times only, no text), because the agent replays what was said but not
+when. A turn the record has no time for (a conversation from before times were kept) is dated with the time the agent
+says the session was last used (the `updatedAt` of its `session_info_update`, which the Claude adapter sends while it
+loads); only a turn with no time at all goes at the end. Each cell shows its time as a message does, here in the margin
+under its label ("Prompt", "Agent"), or at the right edge when the cell is one line. A prompt is dated by its turn and a
+reply by when it began if this run saw it. The arrow keys (and `j`/`k`) stop on the assistant's prompts and replies as well as on messages, in the order they are
+drawn. A selected prompt or reply is highlighted like a message and `y` (or Ctrl-C) copies what it says as Markdown; reply,
+react and the other message actions do not apply to it. `e`/F4 on a prompt of yours puts its text back in the prompt box
+(it becomes a new prompt; the agent has already heard the old one), and on a reply says it cannot be edited. Clicking one
+selects it. Tool calls and thoughts are not stops.
+
+Chats with an assistant that are not open are quietly polled on their
+existing schedule. The chat that is open is read, and marked read, as any chat is.
+
+Every assistant session can use the read tools for the signed-in account; a binding is context, not a per-conversation
+permission boundary. Writes use the same backend capabilities as the human UI and are checked against
+`assistant_confirm`. With `always`, each prepared operation requires approval. With `session`, approval arms that ACP
+session and conversation in memory until the process exits, allowing later link-free writes without a dialog. Writes with
+link or image destinations always require a new review; unverifiable HTML cannot be approved. At most 256 session and
+conversation pairs are remembered; when full the dialog says that Allow covers the current write only. A channel confirmation names the audience. The dialog shows
+the recipient's name, the conversation id on a row of its own, the action and the message drawn as it will look (the HTML that goes
+out, converted back to Markdown and drawn by the same renderer as a Teams message: emphasis and code styled, no escape
+backslashes). Link and image destinations are extracted from the exact outgoing HTML and shown in the preview, even
+when their scheme or spelling would otherwise be omitted; unsupported active HTML or a target that cannot be verified
+blocks Allow. A label too long for the dialog is wrapped over rows, never cut. Left
+selects Allow (the left button), Right selects Reject, Tab goes to the other, Enter confirms and Esc rejects. Allow is
+refused when the dialog cannot show its required labels and a usable preview viewport, or until every preview row has
+appeared in contiguous successfully displayed frames. The footer counts the covered rows; scroll with Up/Down,
+`PgUp`/`PgDn`, `Home`/`End` or the mouse wheel. Jumping to the tail does not count skipped rows. Coverage establishes
+that rows were displayed, not that they were read; a layout or content change resets it. A resize or keyboard selection
+change invalidates the old layout until a frame is successfully drawn, and both clicking Allow and keyboard confirmation
+use the same checks.
+ACP permission dialogs separately show the bounded title, tool-call id, supplied name, kind, status, locations, raw
+input, content and raw output, plus each option's kind. Unknown, malformed, sanitized, or truncated details, or a screen
+too small to show them, block Allow; rejection and cancellation remain possible. `e` edits the draft (the same key as for editing
+a message): the Markdown the agent wrote goes in the message box, in your keymap, with its Markdown colouring and
+mentions, labelled EDITING DRAFT, and what you had typed there waits. Enter prepares the write again from your text and
+shows the dialog once more (Reject is selected again, and the confirmation pause starts over), so an edited write is never
+sent unseen; Esc goes back to the agent's draft. The agent is told that you edited it and what was actually sent. Opening
+another chat while editing goes back to the dialog. A dispatched
+write is never retried automatically; an unknown delivery result remains visible to the user. Duplicate checks match
+either the validated request or the rendered operation (ignoring generated code-card IDs) while a write is in flight
+and after ambiguous delivery, including across ACP sessions and session replacement. They do not detect every semantically
+equivalent rewrite. At most 128 writes can be dispatched at once across all sessions, and the gate permits at most 128
+active writes and retains up to 512 ambiguous fingerprint keys without eviction, normally two per write. When the
+uncertainty limit is reached, later writes are blocked. These safeguards are in memory and reset on application restart;
+inspect the conversation before restarting or retrying.
+Each assistant transcript retains at most 2,000 rows and 1 MiB of text, and at most 10,000 turn timestamps are kept per
+session. Temporary chat state created for watches is removed when no longer needed and safe to discard.
+
+There is one shared editor widget, but separate state behind it. While prompting it is only that session's prompt; the
+prompt is sent with the same keys as a Teams message (your keymap and the `enter` setting decide whether Enter or
+Shift-Enter sends, and `Ctrl-s` always does), but it goes to ACP and never sends a Teams message. `Ctrl-g` saves the
+prompt and brings back the message, and the other way round, so neither is lost. The prompt box is the same size as a message
+box: one line to begin with, growing with what is typed up to a third of the pane, and on a short terminal giving way
+first so the transcript always keeps its three rows.
+With the assistant enabled, each chat's message box is separately parked by chat id and holds its text, edit (including
+an in-flight save), reply target, and next-post subject. Opening a different chat while prompting ends the prompt (it is
+kept for when the chat is prompted again) and shows that chat's own box. Delayed send and edit results update their
+originating chat box rather than whichever box is visible.
+
+The assistant settings use the normal precedence: command-line flag, `VTTEAMS_*` environment variable, `config.toml`,
+then default. `vtteams config` displays the resolved values and sources. The assistant remains off in demo and dump runs
+even if the setting requests `on`.
+
+## ACP and MCP: what the agents do
+
+What vtteams relies on in ACP (the protocol it speaks to the agent) and MCP (the protocol the agent speaks to vtteams's
+Teams tools), and what was found out about each. Facts are stated as found against the Claude adapter
+(`@agentclientprotocol/claude-agent-acp`, running Claude Code 2.1.331) unless another agent is named; anything not
+observed is marked *(unverified)*.
+
+### Sessions and what the agent keeps
+
+- The agent owns the conversation. The Claude adapter writes each session as a plaintext JSONL file in
+  `~/.claude/projects/<working directory, encoded>/<session id>.jsonl`, mode `0600`. It includes the text of every tool
+  result, so it holds Teams message text. vtteams neither encrypts nor deletes these files.
+- The adapter advertises `loadSession` and `sessionCapabilities` for `list`, `resume`, `delete`, `close`,
+  `additionalDirectories` and `systemPrompt` (its mode list names `override`; whether `append` works is *(unverified)*).
+- `session/load` replays the history as `session/update` notifications and answers a few seconds later: one
+  `user_message_chunk` per prompt (the whole prompt, including anything vtteams put in front of it), then the
+  `tool_call` and `tool_call_update` of each call, then one `agent_message_chunk` with the final reply and a `messageId`.
+  A replay carries no stop reasons, and no thought rows were seen. A history of more than one exchange replays in the same
+  pattern *(unverified: only a single exchange was loaded)*. `session/resume` restores context without replaying and is
+  not used.
+- The restore design is in the Assistant section ("Restoring tabs"). Run the ignored test
+  `real_agent_load_replays_an_earlier_session` (its doc comment lists the three environment variables) to check a real
+  agent through vtteams's own code.
+
+### Settings the agent exposes
+
+- `session/new` and `session/load` answer with `configOptions`; `session/set_config_option {sessionId, configId, value}`
+  changes one and answers with the options as they now stand. ACP files them by `category`: `model` and `thought_level`.
+  The Claude adapter's ids are `model` and `effort`. It resolves aliases such as `opus` itself, and the effort levels on
+  offer depend on the model, so vtteams asks for the model first.
+
+### Updates vtteams reads
+
+- Drawn: `agent_message_chunk`, `agent_thought_chunk`, `tool_call` and `tool_call_update` (one transcript row per call,
+  updated in place), and during a replay `user_message_chunk`. Logged by name only: `available_commands_update`,
+  `session_info_update`, `usage_update`, `plan`, `current_mode_update`, `config_option_update`.
+- Not used: usage and context-window figures (`usage_update`) are not shown. ACP has no call to compact or edit an agent's
+  context; the only ways to add to it are prompt content and, at session creation, `systemPrompt`.
+
+### How the agent sees the Teams tools
+
+- Claude Code lists an MCP server's tools by name only and loads each when the model asks for it (tool search; turned off
+  by `ENABLE_TOOL_SEARCH=false`). An agent that is not told to load them answers from the files in its working directory.
+- A tool entry in `tools/list` with `"_meta": {"anthropic/alwaysLoad": true}` loads upfront (Claude Code 2.1.285 and
+  later; the person configuring the server can override it). vtteams sets it on the read tools (`teams_list_chats`,
+  `teams_read_messages`, `teams_search`, `teams_me`, `teams_list_teams`) and not on the write tools, because each upfront
+  tool costs context on every turn. Other agents ignore a `_meta` key they do not know. The first prompt of a session also
+  tells the agent to load the tools if they are listed by name only.
+
+### MCP protocol revisions
+
+- vtteams's MCP server (`agent/mcp.rs`) answers `initialize` with revision `2025-11-25`, and tolerates the per-request
+  `_meta["io.modelcontextprotocol/protocolVersion"]` that Claude Code 2.1.331 also sends (observed value `2026-07-28`).
+- Revision `2026-07-28` removes the `initialize` handshake and protocol sessions: every request carries its protocol
+  version and client capabilities in `_meta`, and `server/discover` advertises a server's versions and capabilities.
+  Results carry a required `resultType` (`complete` or `input_required`), and list results carry `ttlMs` and `cacheScope`.
+  `resources/subscribe` and the HTTP GET stream become `subscriptions/listen`. `ping`, `logging/setLevel` and
+  `notifications/roots/list_changed` are removed, Logging, Roots and Sampling are deprecated, and
+  `notifications/message` is only sent for a request that asked for a log level. Server-initiated requests become
+  multi round-trip requests (`input_required`). Tasks move out of the core into the extension
+  `io.modelcontextprotocol/tasks`. Source: `https://modelcontextprotocol.io/specification/2026-07-28/changelog`.
+
+### Getting something to the agent that it did not ask for
+
+Nothing is pushed today: the only code that sends a prompt is the person pressing Enter, and a bound chat's polling keeps
+vtteams's copy of the chat current without telling the agent. The options looked at:
+
+- **A prompt from vtteams.** Possible (the adapter advertises `promptQueueing`), but it puts text written by other people in
+  the channel that carries the user's authority, and it starts a turn for each message. Not done.
+- **A blocking tool the agent calls** (built: `teams_wait_for_messages`, see "Watching a conversation" below; a bounded wait that returns new messages as a
+  tool result). The traffic arrives as data, and "watch this chat" is an instruction from the person. Claude Code's limits
+  allow it: a stdio call may be idle for 30 minutes by default (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, and progress
+  notifications reset it), the hard limit is about 28 hours (`MCP_TOOL_TIMEOUT`, or `timeout` in a server's entry), and
+  a call still running after two minutes is moved to a background task whose result arrives as a task notification
+  (`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`, `0` turns it off). That backgrounding is documented as not applying in
+  non-interactive mode unless `CLAUDE_AUTO_BACKGROUND_TASKS=1`; whether a session run by the adapter counts as
+  non-interactive is *(unverified)*.
+- **MCP tasks** (`io.modelcontextprotocol/tasks`, Claude Code 2.1.304 and later, protocol `2026-07-28`, stdio included). A
+  request that can become a task carries `extensions: {"io.modelcontextprotocol/tasks": {}}` in its client capabilities. The
+  server answers `tools/call` with `resultType: "task"`, a `taskId` (at most 128 printable ASCII characters), a `status`
+  (`working`, `input_required`, `completed`, `failed`, `cancelled`) and `pollIntervalMs`. Claude Code then calls `tasks/get`
+  at that interval (clamped to 250–30,000 ms), hands the `result` of a completed task to the model, answers
+  `input_required` through `tasks/update`, and sends `tasks/cancel` when the task is stopped. `tasks/result`, `tasks/list`
+  and `notifications/tasks` are not used. Using it means serving `2026-07-28` in full (`server/discover`, `resultType`,
+  `ttlMs` and `cacheScope`, `tasks/get`). Claude Code may skip asking a stdio server about the newer revision for 7 days
+  when `MCP_PROTOCOL_NEGOTIATION` is unset, so a trial can look stuck. Whether a finished task wakes an idle session or waits
+  for the next turn is *(unverified)*.
+- **Standard MCP notifications.** `notifications/resources/updated`, `resources/subscribe` and `subscriptions/listen` are
+  present in Claude Code's client. What it does with a resource update (refresh data, or show it to the model, or start a
+  turn) is *(unverified)*; a `list_changed` notification refreshes the tool list.
+- **Channels** (`experimental['claude/channel']`, `notifications/claude/channel` with `content` and `meta`; the event reaches
+  the model as `<channel source="…">` and is delivered with the next turn). Not usable here: it needs the `--channels` flag or
+  `--dangerously-load-development-channels`, which Claude Code ignores through `-p` and the Agent SDK, and a custom
+  channel is not on Anthropic's allowlist; a server that negotiates `2026-07-28` is not registered as a channel (the
+  workaround is `MCP_PROTOCOL_NEGOTIATION=legacy` for every server); it is a research preview; it is specific to Claude Code;
+  and the reference calls an ungated channel a prompt injection vector, which Teams messages from other people would be.
+  Sources: `https://code.claude.com/docs/en/channels`, `/channels-reference` and `/mcp`.
+
+The chosen order: load the read tools upfront (done), then the blocking watch tool (done), then an experiment on whether a
+task or background notification wakes an idle session, and only then the upgrade to `2026-07-28` for tasks.
+
+### Watching a conversation (`teams_wait_for_messages`)
+
+The tool holds the agent's MCP request open and answers it later, so the agent can follow a chat for as long as it keeps
+calling. It is for a person's instruction such as "watch this chat and tell me when someone asks about the release"; the
+agent loops on it and decides what each message means.
+
+- **Arguments.** `conversation_id` (required); `since`, a cursor from an earlier answer; `timeout_seconds`, 1 to 600
+  (default 60); `include_own`, default false. Anything else, or a bad value, is refused before anything is held.
+- **What counts as new.** A message created after the cursor, from a person other than the signed-in user, not a system
+  notice, not deleted, and delivered (not the local copy of a send in flight). Without `since`, the baseline is the newest
+  message already loaded when the call starts, so only what arrives afterwards counts. A conversation that is not loaded yet
+  takes the baseline from its first load; messages that arrive before that load are part of the baseline.
+- **The answer.** `messages` (the same rows as `teams_read_messages`, oldest first), `cursor`, `timed_out`, `more` and
+  `body_truncated`. The cursor is the creation time in milliseconds of the newest message loaded, so the person's own
+  messages and system notices are skipped over and never come back. When the new messages do not all fit in one result
+  (32 KiB), the cursor stops after the last one returned and `more` is true; calling again with it returns the rest, in
+  order. Two messages created in the same millisecond can be missed across such a cut *(unverified in practice)*.
+- **A conversation that never loads** before the time is up is an error, not an empty answer: a cursor made from nothing
+  would hand the whole history over as new on the next call.
+- **Where the answer comes from.** Not a request of its own: the app checks the waiting calls on every tick against the
+  messages it already holds. A watched conversation is scheduled for reads at a 15-second interval (`WATCH_POLL`),
+  whether or not it is open, a bound chat's or not, and however idle the person is. Connectivity, an in-flight fetch,
+  backoff or a service hold-off can delay a read; a push hint can bring one forward. At most 8 calls wait at once.
+- **Ending.** A call is answered at once with an error if Teams is signed out, and a waiting call is answered with an error
+  when its turn ends (finished, cancelled with Esc) or the agent exits, so nothing is left holding a request.
+- **The trace.** Each watch has a number, and its lines in `vtteams.log` can be followed from start to end with
+  `grep 'watch #3'` (conversations appear as `id_tag`s, never whole). `info`: `started` (the time allowed, whether it
+  continues from a cursor or starts from now, whether own messages count, whether the conversation was loaded and how many
+  messages it held, how many watches are waiting); `ended after N ms` with the reason (`K new message(s) of M loaded`, with
+  `more to fetch` when cut; `timed out with nothing new`; `Teams is signed out`; `the assistant's turn ended`; `the
+  assistant exited`; `the agent session is gone`; `the conversation never loaded`), whether it was answered with an
+  error, and `the agent had stopped listening, so nothing was delivered` when the call had been abandoned; and `watch
+  refused` with the fixed reason. `debug`: `baseline set from N loaded message(s), M ms after the call`, `reading <id>,
+  watched by N call(s)` each time the watch starts a read of a conversation that is due, and every 30 seconds `still
+  waiting after N s: conversation loaded (M message(s)), last read K s ago`. Counts, durations and tagged ids only: no
+  message text, sender, title or cursor value. The existing `chat …: poll started` and `poll returned N message(s)` lines
+  show each read, and `assistant: session … calls tool teams_wait_for_messages` shows the call arriving.
+- **Trust.** Messages arrive as the result of a tool the agent called, which it already treats as data. The briefing says to
+  pass the cursor back and to stop when the instruction is done. The tool is deferred like the write tools (the agent
+  loads it when it is asked to watch).
+- **Limits found, not yet exercised live.** Claude Code allows a stdio call to be idle for 30 minutes and the hard limit is
+  far longer, so a 10-minute wait is inside it *(unverified with the adapter)*. A call over two minutes may be moved to a
+  background task where Claude Code does that *(unverified here)*.
+
 ## Where your sign-in and cache are kept
 
 **What is encrypted.** Your stored sign-in (the refresh token, which is what keeps you signed in) and the start-up cache are
@@ -53,6 +374,11 @@ protected.
 cookies for Teams and is **not yet protected**: anyone who copies that folder can sign in as you to Teams web until the cookies
 expire or you run `vtteams logout`. The log (`vtteams.log`) holds counts, timings and error text but no message text or names
 (see [Logging](#logging)) and is not encrypted. Images you opened are plain PNG files for a day.
+
+**Sign-in browser shutdown.** The Teams sign-in browser has an unauthenticated loopback debugging port. At exit vtteams
+requests termination of the browser children it owns without waiting for sign-in workers or child completion. This is
+best effort: process creation already in progress cannot be cancelled and the operating system can reject termination,
+so a browser and its debugging port may remain open. Do not use Teams web sign-in on a shared computer.
 
 **If there is no credential store.** With `credentials = auto` (the default) or `keychain`, vtteams needs the store. If it
 cannot be used (a Linux server or container with no desktop session and so no Secret Service, a locked or missing keyring),

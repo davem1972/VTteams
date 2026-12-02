@@ -18,6 +18,8 @@ pub(super) struct Reactions {
     /// What can be written into a message: those, then the shortcode table's other emoji.
     insertable: Vec<emoji::Entry>,
     catalog: Catalog,
+    /// The exact backend list used to validate assistant-requested reactions.
+    catalog_entries: Option<Vec<EmojiInfo>>,
     /// Someone choosing a reaction (not only writing a message) is waiting for the list, so that its failing is worth
     /// saying.
     reacting: bool,
@@ -30,6 +32,7 @@ impl Reactions {
             entries: emoji::classic(),
             insertable: emoji::catalog().to_vec(),
             catalog: Catalog::Unknown,
+            catalog_entries: None,
             reacting: false,
             pending: HashSet::new(),
         }
@@ -59,15 +62,21 @@ impl Reactions {
 
     pub(super) fn receive_catalog(&mut self, entries: Vec<EmojiInfo>) {
         self.insertable = emoji::insertable(entries.clone());
-        self.entries = emoji::reactions(entries);
+        self.entries = emoji::reactions(entries.clone());
+        self.catalog_entries = Some(entries);
         self.catalog = Catalog::Loaded;
         self.reacting = false;
+    }
+
+    pub(super) fn catalog_entries(&self) -> Option<&[EmojiInfo]> {
+        self.catalog_entries.as_deref()
     }
 
     /// The list could not be had. True when someone was choosing a reaction, who is to be told that only the classic six
     /// are offered (a message can still be written from the shortcode table, so that is not worth a word).
     pub(super) fn fail_catalog(&mut self) -> bool {
         self.catalog = Catalog::Unknown;
+        self.catalog_entries = None;
         std::mem::take(&mut self.reacting)
     }
 

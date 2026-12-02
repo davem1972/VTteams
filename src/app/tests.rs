@@ -7,10 +7,3783 @@ use crate::render::ImageStore;
 use ratatui::crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use teams_client::Reaction;
+
+#[derive(Debug)]
+struct ObservingAgentLink {
+    inner: crate::agent::scripted::ScriptedLink,
+    outbound: Arc<std::sync::Mutex<Vec<crate::agent::Outbound>>>,
+    reject_prompts: bool,
+}
+
+impl crate::agent::AgentLink for ObservingAgentLink {
+    fn request(&mut self, request: crate::agent::Outbound) -> Result<(), crate::agent::AgentError> {
+        if self.reject_prompts && matches!(&request, crate::agent::Outbound::Prompt { .. }) {
+            return Err(crate::agent::AgentError::Busy);
+        }
+        self.outbound.lock().unwrap().push(request.clone());
+        self.inner.request(request)
+    }
+
+    fn poll(&mut self, max: usize) -> Vec<crate::agent::Inbound> {
+        self.inner.poll(max)
+    }
+
+    fn shutdown(&mut self, budget: Duration) {
+        self.inner.shutdown(budget);
+    }
+}
+
+fn app_with_agent(
+    inner: crate::agent::scripted::ScriptedLink,
+    reject_prompts: bool,
+) -> (App, Arc<std::sync::Mutex<Vec<crate::agent::Outbound>>>) {
+    let outbound = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let link = ObservingAgentLink {
+        inner,
+        outbound: outbound.clone(),
+        reject_prompts,
+    };
+    let cwd = if cfg!(windows) {
+        std::path::PathBuf::from("C:/agent-fixture")
+    } else {
+        std::path::PathBuf::from("/agent-fixture")
+    };
+    let launch = crate::agent::Launch {
+        program: cwd.join("agent"),
+        args: Vec::new(),
+        cwd: cwd.clone(),
+    };
+    let (app, _) = App::for_test_with_agent(
+        Arc::new(DemoBackend::instant()),
+        Box::new(link),
+        launch,
+        cwd,
+    );
+    (app, outbound)
+}
+
+fn ready_agent(app: &mut App) {
+    app.start_agent();
+    app.show_agent_tab();
+    app.on_tick();
+    assert!(app.agent_ready(), "scripted session opened");
+}
+
+struct AgentWriteSpy {
+    inner: DemoBackend,
+    sent: Arc<std::sync::Mutex<Vec<String>>>,
+    send_failure_status: Option<u16>,
+    code_style: teams_client::CodeBlockStyle,
+}
+
+impl Backend for AgentWriteSpy {
+    fn label(&self) -> String {
+        self.inner.label()
+    }
+    fn me(&self) -> Result<Me, Error> {
+        self.inner.me()
+    }
+    fn chats(&self) -> Result<Vec<Chat>, Error> {
+        self.inner.chats()
+    }
+    fn find_people(&self, query: &str) -> Result<Vec<Contact>, Error> {
+        self.inner.find_people(query)
+    }
+    fn open_chat(&self, who: &Contact) -> Result<Chat, Error> {
+        self.inner.open_chat(who)
+    }
+    fn messages(&self, chat_id: &str, older: Option<&str>) -> Result<Page, Error> {
+        self.inner.messages(chat_id, older)
+    }
+    fn send(
+        &self,
+        chat_id: &str,
+        html: &str,
+        mentions: &[teams_client::OutMention],
+        reply_to: Option<&teams_client::ReplyTarget>,
+    ) -> Result<Msg, Error> {
+        self.sent.lock().unwrap().push(html.to_owned());
+        if let Some(status) = self.send_failure_status {
+            return Err(Error::Status {
+                operation: "send message",
+                status,
+                message: if status >= 500 {
+                    "delivery is unknown".to_owned()
+                } else {
+                    "the service refused the send".to_owned()
+                },
+            });
+        }
+        self.inner.send(chat_id, html, mentions, reply_to)
+    }
+    fn can_edit(&self) -> bool {
+        self.inner.can_edit()
+    }
+    fn edit(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        html: &str,
+        mentions: &[teams_client::OutMention],
+    ) -> Result<(), Error> {
+        self.inner.edit(chat_id, message_id, html, mentions)
+    }
+    fn can_quote_reply(&self) -> bool {
+        true
+    }
+    fn code_block_style(&self) -> teams_client::CodeBlockStyle {
+        self.code_style
+    }
+    fn can_post_to_channels(&self) -> bool {
+        self.inner.can_post_to_channels()
+    }
+    fn can_list_teams(&self) -> bool {
+        self.inner.can_list_teams()
+    }
+    fn teams(&self) -> Result<Vec<teams_client::Team>, Error> {
+        self.inner.teams()
+    }
+    fn reaction_emoji(&self) -> Result<Vec<teams_client::EmojiInfo>, Error> {
+        self.inner.reaction_emoji()
+    }
+    fn serves_image(&self, url: &str) -> bool {
+        self.inner.serves_image(url)
+    }
+    fn image(&self, url: &str) -> Result<RgbImage, Error> {
+        self.inner.image(url)
+    }
+}
+
+fn agent_write_app(
+    policy: crate::settings::AssistantConfirm,
+    fail_as_unknown: bool,
+) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+    agent_write_app_with_send_failure(policy, fail_as_unknown.then_some(500))
+}
+
+fn agent_write_app_with_send_failure(
+    policy: crate::settings::AssistantConfirm,
+    send_failure_status: Option<u16>,
+) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+    agent_write_app_with_style(
+        policy,
+        send_failure_status,
+        teams_client::CodeBlockStyle::Codeblock,
+    )
+}
+
+fn agent_write_app_with_style(
+    policy: crate::settings::AssistantConfirm,
+    send_failure_status: Option<u16>,
+    code_style: teams_client::CodeBlockStyle,
+) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = Arc::new(AgentWriteSpy {
+        inner: DemoBackend::instant(),
+        sent: sent.clone(),
+        send_failure_status,
+        code_style,
+    });
+    let cwd = if cfg!(windows) {
+        std::path::PathBuf::from("C:/agent-write-fixture")
+    } else {
+        std::path::PathBuf::from("/agent-write-fixture")
+    };
+    let launch = crate::agent::Launch {
+        program: cwd.join("agent"),
+        args: Vec::new(),
+        cwd: cwd.clone(),
+    };
+    let (mut app, _) = App::for_test_with_agent(
+        backend,
+        Box::new(crate::agent::scripted::ScriptedLink::new()),
+        launch,
+        cwd,
+    );
+    app.set_assistant_confirm(policy);
+    app.start();
+    pump(&mut app, |app| app.chats.loaded() && app.me.is_some());
+    ready_agent(&mut app);
+    (app, sent)
+}
+
+fn prepared_agent_send(
+    app: &App,
+    conversation: &str,
+    body: &str,
+) -> crate::agent::tools::PreparedWrite {
+    app.prepare_agent_write(
+        "teams_send",
+        &serde_json::json!({
+            "conversation_id": conversation,
+            "body": body
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+fn mcp_tool_result_is_error(response: crate::agent::mcp::McpResponse) -> bool {
+    match response {
+        crate::agent::mcp::McpResponse::Result(value) => {
+            value["isError"].as_bool().unwrap_or(false)
+        }
+        crate::agent::mcp::McpResponse::Error { code, message } => {
+            panic!("unexpected MCP error {code}: {message}")
+        }
+    }
+}
+
+fn age_agent_write_modal(app: &mut App) -> crate::agent::permit::WritePermit {
+    let Overlay::AgentWrite(mut write) = app.overlay.clone() else {
+        panic!("prepared write is awaiting approval");
+    };
+    write.since = Instant::now() - Duration::from_secs(1);
+    app.overlay = Overlay::AgentWrite(write.clone());
+    write
+}
+
+fn mcp_frame(stream: &mut interprocess::local_socket::Stream, value: &serde_json::Value) {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    stream.write_all(&bytes).unwrap();
+}
+
+fn mcp_response(
+    stream: &mut interprocess::local_socket::Stream,
+    mut app: Option<&mut App>,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut frame = Vec::new();
+    let mut byte = [0u8; 1];
+    while Instant::now() < deadline {
+        if let Some(app) = app.as_deref_mut() {
+            app.on_tick();
+        }
+        match stream.read(&mut byte) {
+            // An empty nonblocking Windows named pipe reads as end of stream, so there it only means "nothing yet".
+            #[cfg(unix)]
+            Ok(0) => panic!("MCP endpoint disconnected before replying"),
+            #[cfg(windows)]
+            Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(_) if byte[0] == b'\n' => {
+                return serde_json::from_slice(&frame).unwrap();
+            }
+            Ok(_) => frame.push(byte[0]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("MCP response read failed: {error}"),
+        }
+    }
+    panic!("MCP response did not arrive");
+}
+
+fn app_mcp_stream(app: &App) -> interprocess::local_socket::Stream {
+    use interprocess::local_socket::traits::Stream as _;
+
+    let endpoint = app
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.mcp_endpoint.as_ref())
+        .expect("test app has an MCP endpoint")
+        .declaration(std::path::PathBuf::new())
+        .env
+        .into_iter()
+        .find(|(name, _)| name == std::ffi::OsStr::new("VTTEAMS_MCP_ENDPOINT"))
+        .and_then(|(_, value)| value.into_string().ok())
+        .expect("endpoint environment value is text");
+    let stream = crate::agent::mcp::connect_endpoint(&endpoint).unwrap();
+    // The test keeps the app running between reads, so a read must not wait. Named pipes have no read timeout, but
+    // they can be nonblocking.
+    #[cfg(unix)]
+    stream
+        .set_recv_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    #[cfg(windows)]
+    stream.set_nonblocking(true).unwrap();
+    stream
+}
+
+#[derive(Clone)]
+struct McpSharedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for McpSharedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FailOnceWriter(Arc<std::sync::atomic::AtomicBool>);
+
+impl Write for FailOnceWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the display write failed"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn append_mcp_frame(bytes: &mut Vec<u8>, value: &serde_json::Value) {
+    bytes.extend(serde_json::to_vec(value).unwrap());
+    bytes.push(b'\n');
+}
+
+#[test]
+fn mcp_bridge_discovers_tools_rejects_pre_ready_calls_and_returns_a_real_tool_result() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    let mut stream = app_mcp_stream(&app);
+
+    mcp_frame(
+        &mut stream,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "app-fixture", "version": "test" }
+            }
+        }),
+    );
+    let initialized = mcp_response(&mut stream, None);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    mcp_frame(
+        &mut stream,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    mcp_frame(
+        &mut stream,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "teams_me", "arguments": {} }
+        }),
+    );
+    let not_ready = mcp_response(&mut stream, Some(&mut app));
+    assert_eq!(not_ready["result"]["isError"], true);
+
+    ready_agent(&mut app);
+    mcp_frame(
+        &mut stream,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list"
+        }),
+    );
+    let discovery = mcp_response(&mut stream, Some(&mut app));
+    assert!(
+        discovery["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "teams_me")
+    );
+
+    mcp_frame(
+        &mut stream,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "teams_me", "arguments": {} }
+        }),
+    );
+    let tool_result = mcp_response(&mut stream, Some(&mut app));
+    assert_eq!(tool_result["id"], 4);
+    assert_eq!(tool_result["result"]["isError"], false);
+    assert!(
+        tool_result["result"]["structuredContent"]["display_name"]
+            .as_str()
+            .is_some()
+    );
+}
+
+#[test]
+fn mcp_stdio_bridge_returns_a_real_tool_result_from_the_selected_backend() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    ready_agent(&mut app);
+    let stream = app_mcp_stream(&app);
+    // The bridge reads on its own thread and, on Windows, needs a blocking stream (an empty nonblocking pipe reads as
+    // end of stream).
+    #[cfg(windows)]
+    {
+        use interprocess::local_socket::traits::Stream as _;
+        stream.set_nonblocking(false).unwrap();
+    }
+    let mut input = Vec::new();
+    append_mcp_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "bridge-fixture", "version": "test" }
+            }
+        }),
+    );
+    append_mcp_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+    append_mcp_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    );
+    append_mcp_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "teams_me", "arguments": {} }
+        }),
+    );
+
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let thread_output = Arc::clone(&output);
+    let (done, completed) = std::sync::mpsc::channel();
+    let bridge = std::thread::spawn(move || {
+        let result = crate::agent::mcp::bridge_streams(
+            stream,
+            std::io::Cursor::new(input),
+            McpSharedWriter(thread_output),
+        );
+        let _ = done.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let result = loop {
+        app.on_tick();
+        if let Ok(result) = completed.try_recv() {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "stdio MCP bridge did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    bridge.join().unwrap();
+    result.unwrap();
+
+    let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let replies = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 3);
+    assert!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "teams_me")
+    );
+    assert_eq!(replies[2]["id"], 3);
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert!(
+        replies[2]["result"]["structuredContent"]["display_name"]
+            .as_str()
+            .is_some()
+    );
+}
+
+#[test]
+fn assistant_write_requires_reviewable_allow_and_sends_the_exact_previewed_payload_once() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "hello **platform**");
+    let exact_payload = prepared.payload.clone();
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(screen.contains("Confirm Teams write"), "{screen}");
+    // The message is reviewed as Markdown, the form it was written in, not as the HTML that goes out.
+    assert!(screen.contains("Message to send (Markdown)"), "{screen}");
+    assert!(
+        !screen.contains("Session mode:"),
+        "always mode does not arm later writes: {screen}"
+    );
+    // Drawn as Teams will draw it: the emphasis is applied, not shown as asterisks.
+    assert!(screen.contains("hello platform"), "{screen}");
+    assert!(
+        !screen.contains("**") && !screen.contains("<p>"),
+        "{screen}"
+    );
+    assert!(screen.contains("Reject"), "{screen}");
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "preparation is not dispatch"
+    );
+    assert!(result.try_recv().is_err(), "no MCP result before approval");
+    let Overlay::AgentWrite(default) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    assert!(!default.allow_selected, "Reject is the default choice");
+    app.confirm_agent_write(default, true);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "immediate confirmation is ignored"
+    );
+    assert!(result.try_recv().is_err());
+
+    let too_small = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 20, 8);
+    app.confirm_agent_write(too_small, true);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "unreviewable writes stay local"
+    );
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(result.try_recv().is_err());
+
+    let reviewable = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    assert!(
+        app.write_preview_line_count(&reviewable, &plan) <= usize::from(plan.payload.height),
+        "a short preview fits without scrolling"
+    );
+    let reviewable = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(reviewable, true);
+    app.on_tick();
+    let mcp_result = match result.try_recv().unwrap() {
+        crate::agent::mcp::McpResponse::Result(value) => value,
+        crate::agent::mcp::McpResponse::Error { code, message } => {
+            panic!("unexpected MCP error {code}: {message}")
+        }
+    };
+    assert_eq!(mcp_result["isError"], false);
+    assert_eq!(sent.lock().unwrap().as_slice(), [exact_payload]);
+}
+
+#[test]
+fn assistant_write_allow_requires_complete_preview_coverage_for_keyboard_and_mouse() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let body = (0..40)
+        .map(|n| format!("Paragraph {n}: this complete message must be reviewed before sending."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prepared = prepared_agent_send(&app, "demo-platform", &body);
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+
+    let screen = crate::ui::render_to_string(&mut app, 100, 20);
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    let total = app.write_preview_line_count(&write, &plan);
+    assert!(plan.payload.height > 0);
+    assert!(
+        total > usize::from(plan.payload.height),
+        "the preview extends below the viewport: {screen}"
+    );
+    assert!(
+        screen.contains("below"),
+        "the footer counts the hidden tail: {screen}"
+    );
+    let _ = age_agent_write_modal(&mut app);
+
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    crate::ui::render_to_string(&mut app, 100, 20);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(sent.lock().unwrap().is_empty(), "keyboard Allow is refused");
+    assert!(result.try_recv().is_err());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(message, _, error)| *error && message.contains("review every row")),
+        "{:?}",
+        app.status
+    );
+
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: plan.allow.x,
+        row: plan.allow.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "mouse Allow is refused too"
+    );
+    assert!(result.try_recv().is_err());
+
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    assert!(
+        write.layout_stale,
+        "the changed offset has not been drawn yet"
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "keyboard Allow waits for redraw"
+    );
+    assert!(result.try_recv().is_err());
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: plan.allow.x,
+        row: plan.allow.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "mouse Allow waits for redraw too"
+    );
+    assert!(result.try_recv().is_err());
+
+    let screen = crate::ui::render_to_string(&mut app, 100, 20);
+    assert!(
+        screen.contains("tail visible"),
+        "the end is now visible: {screen}"
+    );
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    assert!(!write.layout_stale, "the changed offset has been drawn");
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    assert!(
+        usize::from(write.scroll) >= plan.payload_scroll_limit(total),
+        "End reaches the current preview tail"
+    );
+    assert!(
+        !write.preview_coverage_complete(&plan, total),
+        "jumping to End does not cover the unseen middle"
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "End cannot approve by keyboard"
+    );
+    assert!(result.try_recv().is_err());
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: plan.allow.x,
+        row: plan.allow.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "End cannot approve by mouse"
+    );
+    assert!(result.try_recv().is_err());
+
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    crate::ui::render_to_string(&mut app, 100, 20);
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    assert!(write.preview_coverage_rows(&plan, total) > 0);
+    loop {
+        let Overlay::AgentWrite(write) = app.overlay.clone() else {
+            panic!("write modal remains open");
+        };
+        let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+        if write.preview_coverage_complete(&plan, total) {
+            break;
+        }
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        crate::ui::render_to_string(&mut app, 100, 20);
+    }
+    let _ = age_agent_write_modal(&mut app);
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: plan.allow.x,
+        row: plan.allow.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.on_tick();
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "fully reviewed write is sent once"
+    );
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+}
+
+#[test]
+fn assistant_write_resize_invalidates_old_coverage_and_requires_sequential_review() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let body = (0..40)
+        .map(|n| format!("Paragraph {n}: resize must not hide the message tail."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prepared = prepared_agent_send(&app, "demo-platform", &body);
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let _ = age_agent_write_modal(&mut app);
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+
+    app.on_resize(None);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "End cannot approve by mouse"
+    );
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(message, _, error)| *error && message.contains("redraw")),
+        "{:?}",
+        app.status
+    );
+
+    crate::ui::render_to_string(&mut app, 100, 18);
+    let Overlay::AgentWrite(resized) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    assert!(!resized.layout_stale, "the new layout has been drawn");
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    let total = app.write_preview_line_count(&resized, &plan);
+    assert_eq!(
+        resized.preview_coverage_rows(&plan, total),
+        0,
+        "the old frame's coverage cannot be reused after resizing"
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "a resized preview requires complete review"
+    );
+
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    crate::ui::render_to_string(&mut app, 100, 18);
+    loop {
+        let Overlay::AgentWrite(write) = app.overlay.clone() else {
+            panic!("write modal remains open");
+        };
+        let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+        if write.preview_coverage_complete(&plan, total) {
+            break;
+        }
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        crate::ui::render_to_string(&mut app, 100, 18);
+    }
+    let _ = age_agent_write_modal(&mut app);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+}
+
+#[test]
+fn a_write_to_a_chat_with_a_long_id_is_shown_whole_and_can_be_allowed() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "I am not a bot");
+    let (response, _result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let Overlay::AgentWrite(mut write) = app.overlay.clone() else {
+        panic!("write modal is open");
+    };
+    // A real chat id is longer than the dialog's width with its label.
+    let id = "19:b179e430-451e-4f12-a9a6-fc10c92cb327_fe8b816b-107f-4b9d-a36f-d84338803b7e@unq.gbl.spaces";
+    write.details[0] = format!("Conversation id: {id}");
+    app.overlay = Overlay::AgentWrite(write);
+
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("d84338803b7e@unq.gbl.spaces"),
+        "the end of the id: {screen}"
+    );
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal is open");
+    };
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    assert!(crate::agent::permit::labels_fit(&plan, &write), "{screen}");
+    // Enter on Allow is not refused as "too small" (it waits out the confirmation gap instead).
+    let aged = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let mut aged = aged;
+    aged.details[0] = format!("Conversation id: {id}");
+    app.confirm_agent_write(aged, true);
+    assert!(
+        app.status
+            .as_ref()
+            .is_none_or(|(text, ..)| !text.contains("too small")),
+        "{:?}",
+        app.status
+    );
+}
+
+#[test]
+fn in_the_write_dialog_left_is_allow_right_is_reject_and_tab_goes_to_the_other() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "hello");
+    let (response, _result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let selected = |app: &App| match &app.overlay {
+        Overlay::AgentWrite(write) => write.allow_selected,
+        _ => panic!("write modal is open"),
+    };
+    assert!(!selected(&app), "Reject is the default");
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    assert!(
+        selected(&app),
+        "Left is the Allow button, drawn on the left"
+    );
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert!(!selected(&app), "Right is the Reject button");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(selected(&app));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(!selected(&app));
+    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(selected(&app));
+}
+
+#[test]
+fn e_in_the_write_dialog_edits_the_draft_in_the_message_box_and_the_edited_text_is_what_is_sent() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    app.show_teams_tab();
+    app.editor.set_text("half-typed message");
+    let prepared = prepared_agent_send(&app, "demo-platform", "draft from the agent");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    assert!(
+        screen.contains("e edit"),
+        "the dialog says it can be edited: {screen}"
+    );
+
+    // `e` puts the agent's Markdown in the message box, labelled; what was typed waits.
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(app.editing_agent_write());
+    assert_eq!(app.editor.text(), "draft from the agent");
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    assert!(screen.contains("EDITING DRAFT"), "{screen}");
+
+    // Esc goes back to the dialog with the agent's text and gives the box back.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(!app.editing_agent_write());
+    assert_eq!(app.editor.text(), "half-typed message");
+
+    // Edit it for real: Ctrl-S (Enter in the box) prepares it again and shows the dialog; nothing is sent yet.
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    app.editor.set_text("my own words");
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let Overlay::AgentWrite(shown) = app.overlay.clone() else {
+        panic!("the edited write is shown to be allowed again");
+    };
+    assert!(shown.preview.contains("my own words"), "{shown:?}");
+    assert!(!shown.allow_selected, "Reject is the default again");
+    assert_eq!(
+        app.editor.text(),
+        "half-typed message",
+        "the box has its own text back"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "nothing was sent by editing"
+    );
+    assert!(
+        result.try_recv().is_err(),
+        "and the agent has no answer yet"
+    );
+
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+    let sent_now = sent.lock().unwrap().clone();
+    assert_eq!(sent_now.len(), 1, "{sent_now:?}");
+    assert!(sent_now[0].contains("my own words") && !sent_now[0].contains("draft from the agent"));
+    // The agent is told that what it wrote is not what went.
+    let answer = match result.try_recv().unwrap() {
+        crate::agent::mcp::McpResponse::Result(value) => value.to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        answer.contains("edited your draft") && answer.contains("my own words"),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_write_is_previewed_as_the_message_will_look_without_escape_backslashes() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let body = "Ugh, error() and malloc never play nicely.\n\n1. Hoist the \\$vector checks above the allocation.\n2. Throwing \\<STORE>/\\<MAXSTACK> may be fine; see `ZSTORE` and *before* the free.";
+    let prepared = prepared_agent_send(&app, "demo-platform", body);
+    let (response, _result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    assert!(screen.contains("<STORE>/<MAXSTACK>"), "{screen}");
+    assert!(screen.contains("$vector"), "{screen}");
+    assert!(
+        screen.contains("ZSTORE") && !screen.contains('`'),
+        "code is drawn, not fenced in ticks: {screen}"
+    );
+    assert!(
+        !screen.contains("\\<") && !screen.contains("\\$"),
+        "no escape backslash is left in the preview: {screen}"
+    );
+    assert!(!screen.contains("*before*"), "{screen}");
+}
+
+#[test]
+fn assistant_session_mode_dialog_discloses_that_later_writes_skip_confirmation() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "first write");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("Session mode: Allow arms this conversation;"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("later link-free writes skip confirmation."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Links") && screen.contains("always ask again."),
+        "{screen}"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "disclosing session arming does not dispatch the write"
+    );
+    assert!(result.try_recv().is_err(), "approval is still required");
+}
+
+#[test]
+fn assistant_session_confirmation_is_scoped_and_rejection_does_not_arm_it() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+
+    let rejected = prepared_agent_send(&app, "demo-platform", "reject me");
+    let (response, rejected_result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, rejected, response);
+    let rejected = age_agent_write_modal(&mut app);
+    app.answer_agent_write(rejected.id, false);
+    assert!(mcp_tool_result_is_error(
+        rejected_result.try_recv().unwrap()
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+
+    let first = prepared_agent_send(&app, "demo-platform", "approve me");
+    let (response, first_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, first, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    let _ = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let first = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(first, true);
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(first_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    let next = prepared_agent_send(&app, "demo-platform", "same session, same conversation");
+    let (response, next_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, next, response);
+    assert!(
+        matches!(app.overlay, Overlay::None),
+        "session arm skips the modal"
+    );
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(next_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+
+    let other_conversation = prepared_agent_send(&app, "demo-grace", "confirm the other chat");
+    let (response, other_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, other_conversation, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    let other_conversation = age_agent_write_modal(&mut app);
+    app.answer_agent_write(other_conversation.id, false);
+    assert!(mcp_tool_result_is_error(other_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+
+    app.set_assistant_confirm(crate::settings::AssistantConfirm::Always);
+    let always = prepared_agent_send(&app, "demo-platform", "always confirm");
+    let (response, always_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, always, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    let always = age_agent_write_modal(&mut app);
+    app.answer_agent_write(always.id, false);
+    assert!(mcp_tool_result_is_error(always_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn selected_profile_mcp_servers_attach_to_main_and_additional_sessions() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    let extra = crate::agent::McpServer {
+        name: "docs".into(),
+        command: std::path::PathBuf::from("/fixture/docs-server"),
+        args: vec!["--stdio".into()],
+        env: vec![("DOCS_TOKEN".into(), "synthetic".into())],
+    };
+    app.set_assistant_mcp_servers(vec![extra.clone()]);
+    ready_agent(&mut app);
+    assert!(app.add_agent_session(SessionKind::Workspace).is_some());
+
+    let requests = outbound.lock().unwrap();
+    let sessions = requests
+        .iter()
+        .filter_map(|request| match request {
+            crate::agent::Outbound::NewSession(session) => Some(session),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert_eq!(
+            session
+                .mcp_servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["vtteams", "docs"]
+        );
+        assert_eq!(session.mcp_servers[1], extra);
+    }
+    drop(requests);
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn assistant_exit_cancels_an_unapproved_write_without_dispatching_it() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "cancel on exit");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+
+    app.on_agent_event(crate::agent::Inbound::Exited { code: Some(0) });
+
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(mcp_tool_result_is_error(result.try_recv().unwrap()));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn assistant_write_resolves_mentions_for_the_requested_chat_and_shows_channel_audience() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    app.select_chat("demo-grace");
+    let prepared =
+        prepared_agent_send(&app, "demo-platform", "Please review this, @Linus Torvalds");
+    let crate::agent::tools::WriteOperation::Send { mentions, .. } = &prepared.operation else {
+        panic!("prepared operation is a chat send");
+    };
+    assert!(
+        mentions.iter().any(|mention| mention.user_id == "u-linus"),
+        "the requested conversation's roster resolved Linus: {:?}",
+        mentions
+            .iter()
+            .map(|mention| &mention.user_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !mentions.iter().any(|mention| mention.user_id == "u-grace"),
+        "the visible chat's roster did not retarget mention resolution"
+    );
+
+    app.show_tab(crate::view::Tab::Teams);
+    pump(&mut app, |app| app.teams.loaded());
+    let channel = app
+        .prepare_agent_write(
+            "teams_post",
+            &serde_json::json!({
+                "conversation_id": "demo-chan-releases",
+                "body": "Release update",
+                "subject": "4.3"
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        channel.audience.as_deref(),
+        Some("Everyone in Engineering › Releases will see this.")
+    );
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, channel, response);
+    let write = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 9);
+    app.confirm_agent_write(write, true);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        result.try_recv().is_err(),
+        "hidden audience/fields cannot be approved"
+    );
+    let screen = crate::ui::render_to_string(&mut app, 100, 14);
+    assert!(
+        screen.contains("Everyone in Engineering › Releases will see this."),
+        "{screen}"
+    );
+}
+
+#[test]
+fn an_inflight_write_blocks_retries_across_session_replacement_until_a_definite_result() {
+    let (mut app, sent) = agent_write_app_with_style(
+        crate::settings::AssistantConfirm::Always,
+        None,
+        teams_client::CodeBlockStyle::EditorCard,
+    );
+    let body = "one send\n\n```rust\nlet n = 1;\n```";
+    let prepared = prepared_agent_send(&app, "demo-platform", body);
+    let original_html = prepared.payload.clone();
+    let session = app.agent.as_ref().unwrap().session;
+    let (response, first_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("write awaits approval"),
+    };
+    app.answer_agent_write(id, true);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(app.active_agent_writes.len(), 1);
+
+    let cwd = if cfg!(windows) {
+        std::path::PathBuf::from("C:/agent-write-replacement")
+    } else {
+        std::path::PathBuf::from("/agent-write-replacement")
+    };
+    app.set_agent_link(
+        Box::new(crate::agent::scripted::ScriptedLink::new()),
+        crate::agent::Launch {
+            program: cwd.join("agent"),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+        },
+        cwd,
+        None,
+    );
+    app.agent.as_mut().unwrap().ready = true;
+    let new_session = app.agent.as_ref().unwrap().session;
+    let retry = prepared_agent_send(&app, "demo-platform", body);
+    assert_ne!(retry.payload, original_html);
+    let (response, retry_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(new_session, retry.clone(), response);
+    assert!(mcp_tool_result_is_error(retry_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(first_result.try_recv().unwrap()));
+    assert!(app.active_agent_writes.is_empty());
+    let (response, _) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(new_session, retry, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+}
+
+#[test]
+fn a_previously_queued_duplicate_cannot_dispatch_while_another_session_is_inflight() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let first_session = app.agent.as_ref().unwrap().session;
+    let second_session = app
+        .add_agent_session(crate::agent::SessionKind::Workspace)
+        .unwrap();
+    app.agent
+        .as_mut()
+        .unwrap()
+        .additional_sessions
+        .get_mut(&second_session)
+        .unwrap()
+        .ready = true;
+    let prepared = prepared_agent_send(&app, "demo-platform", "same request");
+    let source = prepared.source_with_body("same request".into()).unwrap();
+    let mut retry = prepared.clone();
+    retry.payload = "<p>changed mention resolution</p>".into();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut retry.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = retry.payload.clone();
+    let retry = retry.with_source(source);
+    assert_ne!(prepared.fingerprint(), retry.fingerprint());
+    assert_eq!(prepared.fingerprints()[1], retry.fingerprints()[1]);
+
+    let (first_response, first_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(first_session, prepared, first_response);
+    let first_id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("first write awaits approval"),
+    };
+    let (second_response, second_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(second_session, retry, second_response);
+    let second_id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("second write awaits approval"),
+    };
+    app.answer_agent_write(first_id, true);
+    app.answer_agent_write(second_id, true);
+    assert!(mcp_tool_result_is_error(second_result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .confirm
+            .is_armed(second_session, "demo-platform"),
+        "the blocked duplicate cannot arm the second session"
+    );
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(first_result.try_recv().unwrap()));
+    assert!(app.active_agent_writes.is_empty());
+}
+
+#[test]
+fn the_app_wide_inflight_limit_blocks_a_write_queued_before_saturation() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let prepared = prepared_agent_send(&app, "demo-platform", "queued before saturation");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("write awaits approval"),
+    };
+    for index in 0..crate::agent::confirm::MAX_ACTIVE_WRITES {
+        app.active_agent_writes.insert(
+            (session, index as u64 + 10),
+            (
+                format!("conversation-{index}"),
+                vec![format!("write-{index}")],
+            ),
+        );
+    }
+    app.answer_agent_write(id, true);
+    assert!(mcp_tool_result_is_error(result.try_recv().unwrap()));
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .confirm
+            .is_armed(session, "demo-platform")
+    );
+}
+
+#[test]
+fn ambiguous_assistant_write_result_survives_session_replacement_and_blocks_an_exact_retry() {
+    let (mut app, sent) = agent_write_app_with_style(
+        crate::settings::AssistantConfirm::Always,
+        Some(500),
+        teams_client::CodeBlockStyle::EditorCard,
+    );
+    let body = "do not retry blindly\n\n```rust\nlet n = 1;\n```";
+    let prepared = prepared_agent_send(&app, "demo-platform", body);
+    let original_html = prepared.payload.clone();
+    let original_fingerprint = prepared.fingerprint().to_owned();
+    let (response, first_result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let _ = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+
+    let cwd = if cfg!(windows) {
+        std::path::PathBuf::from("C:/agent-write-replacement")
+    } else {
+        std::path::PathBuf::from("/agent-write-replacement")
+    };
+    app.set_agent_link(
+        Box::new(crate::agent::scripted::ScriptedLink::new()),
+        crate::agent::Launch {
+            program: cwd.join("agent"),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+        },
+        cwd,
+        None,
+    );
+    app.on_tick();
+    let first_result = match first_result.try_recv().unwrap() {
+        crate::agent::mcp::McpResponse::Result(value) => value,
+        crate::agent::mcp::McpResponse::Error { code, message } => {
+            panic!("unexpected MCP error {code}: {message}")
+        }
+    };
+    assert_eq!(first_result["isError"], true);
+    assert!(
+        first_result["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("delivery not confirmed")),
+        "{first_result}"
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    ready_agent(&mut app);
+    let retry = prepared_agent_send(&app, "demo-platform", body);
+    assert_ne!(retry.payload, original_html, "code cards use fresh IDs");
+    assert_eq!(retry.fingerprint(), original_fingerprint);
+    let (response, retry_result) = std::sync::mpsc::sync_channel(1);
+    let new_session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(new_session, retry, response);
+    let retry_result = match retry_result.try_recv().unwrap() {
+        crate::agent::mcp::McpResponse::Result(value) => value,
+        crate::agent::mcp::McpResponse::Error { code, message } => {
+            panic!("unexpected MCP error {code}: {message}")
+        }
+    };
+    assert_eq!(retry_result["isError"], true);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn write_approval_waits_for_drawn_selection_and_successful_frame() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let prepared = prepared_agent_send(&app, "demo-platform", "review this");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let _ = age_agent_write_modal(&mut app);
+    let mut display = crate::output::Display::fixed(Vec::new(), 100, 30).unwrap();
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(result.try_recv().is_err());
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    display.make_size_fail(true);
+    assert!(
+        display
+            .frame(&mut app, crate::output::CursorShape::Block)
+            .is_err()
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(sent.lock().unwrap().is_empty());
+    display.make_size_fail(false);
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+}
+
+#[test]
+fn assistant_write_preview_coverage_advances_only_after_output_succeeds() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "review this");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let output_failed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut display =
+        crate::output::Display::fixed(FailOnceWriter(output_failed), 100, 30).unwrap();
+
+    assert!(
+        display
+            .frame(&mut app, crate::output::CursorShape::Block)
+            .is_err(),
+        "the first terminal write fails"
+    );
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    let total = app.write_preview_line_count(&write, &plan);
+    assert_eq!(
+        write.preview_coverage_rows(&plan, total),
+        0,
+        "a frame that was not written contributes no reviewed rows"
+    );
+
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal remains open");
+    };
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    let total = app.write_preview_line_count(&write, &plan);
+    assert!(write.preview_coverage_complete(&plan, total));
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+}
+
+#[test]
+fn assistant_write_approval_fails_closed_when_the_text_viewport_is_too_narrow() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let prepared = prepared_agent_send(&app, "demo-platform", "must fit the actual text viewport");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    crate::ui::render_to_string(&mut app, 17, 24);
+    let write = age_agent_write_modal(&mut app);
+    let plan = app.view.geometry.agent_write_plan.clone().unwrap();
+    assert!(
+        plan.payload_text().width < 16,
+        "approval checks the text viewport after its interior margins: {plan:?}"
+    );
+    app.confirm_agent_write(write, true);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(result.try_recv().is_err());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(message, _, error)| *error && message.contains("too small to review")),
+        "{:?}",
+        app.status
+    );
+}
+
+#[test]
+fn armed_session_requires_review_for_links_and_unverified_payloads() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let gate = &mut app.agent.as_mut().unwrap().confirm;
+    let (id, _) = gate
+        .register(session, "demo-platform".into(), "arm".into(), true)
+        .unwrap();
+    assert!(gate.approve(id, true));
+    assert!(gate.cancel(id));
+
+    let prepared = prepared_agent_send(&app, "demo-platform", "[site](https://example.test)");
+    let (response, link_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    assert!(screen.contains("https://example.test"), "{screen}");
+    assert!(sent.lock().unwrap().is_empty());
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!mcp_tool_result_is_error(link_result.try_recv().unwrap()));
+
+    let mut prepared = prepared_agent_send(&app, "demo-platform", "unverified");
+    let payload = "<img srcset=\"https://example.test/image 1x\">".to_owned();
+    prepared.payload = payload.clone();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut prepared.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = payload;
+    let (response, unverified_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    crate::ui::render_to_string(&mut app, 120, 40);
+    let write = age_agent_write_modal(&mut app);
+    let id = write.id;
+    app.confirm_agent_write(write, true);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(unverified_result.try_recv().is_err());
+    app.answer_agent_write(id, false);
+
+    let prepared = prepared_agent_send(&app, "demo-platform", "no links");
+    let (response, plain_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert!(!mcp_tool_result_is_error(plain_result.try_recv().unwrap()));
+}
+
+#[test]
+fn assistant_write_preview_shows_exact_payload_link_targets() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let targets = [
+        "HTTPS://Upper.example.test/path",
+        "ftp://files.example.test/notes",
+        "javascript:alert(1)",
+        "//cdn.example.test/resource",
+    ];
+    let source = "https://source.example.test/not-outgoing";
+    let mut prepared = prepared_agent_send(&app, "demo-platform", &format!("[link]({source})"));
+    let payload = targets
+        .iter()
+        .map(|target| format!("<a href=\"{target}\">link</a>"))
+        .collect::<String>();
+    prepared.payload = payload.clone();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut prepared.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = payload;
+    let (response, _) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    for target in targets {
+        assert!(
+            screen.contains(target),
+            "missing payload target {target}: {screen}"
+        );
+    }
+    assert!(
+        !screen.contains(source),
+        "source must not replace payload: {screen}"
+    );
+}
+
+#[test]
+fn an_unverified_outgoing_link_attribute_cannot_be_approved() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let mut prepared = prepared_agent_send(&app, "demo-platform", "link");
+    let payload = "<img srcset=\"https://example.test/image 1x\">".to_owned();
+    prepared.payload = payload.clone();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut prepared.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = payload;
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    crate::ui::render_to_string(&mut app, 120, 40);
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(text, _, error)| *error && text.contains("could not verify"))
+    );
+    assert!(result.try_recv().is_err());
+}
+
+#[test]
+fn session_approval_capacity_change_requires_a_redrawn_notice() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let prepared = prepared_agent_send(&app, "demo-platform", "review this write");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let initial = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(initial.contains("arms this conversation"), "{initial}");
+    let _ = age_agent_write_modal(&mut app);
+
+    let gate = &mut app.agent.as_mut().unwrap().confirm;
+    for index in 0..256 {
+        let (id, _) = gate
+            .register(session, format!("other-{index}"), "action".into(), true)
+            .unwrap();
+        assert!(gate.approve(id, true));
+        assert!(gate.cancel(id));
+    }
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal")
+    };
+    app.confirm_agent_write(write, true);
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal")
+    };
+    assert!(write.layout_stale);
+    assert!(write.session_approval_unavailable);
+    assert!(
+        write
+            .details
+            .iter()
+            .any(|detail| detail.contains("this write only"))
+    );
+    assert!(
+        !write
+            .details
+            .iter()
+            .any(|detail| detail.contains("arms this conversation"))
+    );
+    app.confirm_agent_write(write, true);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(result.try_recv().is_err());
+
+    let updated = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(updated.contains("this write only"), "{updated}");
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("write modal")
+    };
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .confirm
+            .is_armed(session, "demo-platform")
+    );
+}
+
+#[test]
+fn a_queued_duplicate_is_rechecked_after_another_session_has_ambiguous_delivery() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let first_session = app.agent.as_ref().unwrap().session;
+    let second_session = app
+        .add_agent_session(crate::agent::SessionKind::Workspace)
+        .unwrap();
+    app.agent
+        .as_mut()
+        .unwrap()
+        .additional_sessions
+        .get_mut(&second_session)
+        .unwrap()
+        .ready = true;
+
+    let prepared = prepared_agent_send(&app, "demo-platform", "same immutable write");
+    let source = prepared
+        .source_with_body("same immutable write".into())
+        .unwrap();
+    let mut retry = prepared.clone();
+    retry.payload = "<p>changed resolution</p>".into();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut retry.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = retry.payload.clone();
+    let retry = retry.with_source(source);
+    assert_ne!(prepared.fingerprint(), retry.fingerprint());
+    assert_eq!(prepared.fingerprints()[1], retry.fingerprints()[1]);
+    let (first_response, first_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(first_session, prepared.clone(), first_response);
+    let first_id = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .pending_writes
+        .iter()
+        .find_map(|(id, pending)| (pending.session == first_session).then_some(*id))
+        .unwrap();
+    let (second_response, second_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(second_session, retry, second_response);
+    let second_id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("second session's duplicate awaits approval"),
+    };
+
+    let first = {
+        let agent = app.agent.as_mut().unwrap();
+        assert!(agent.confirm.approve(first_id, false));
+        assert!(agent.confirm.dispatch(first_id));
+        agent.pending_writes.remove(&first_id).unwrap()
+    };
+    let conversation = first.prepared.conversation.clone();
+    let fingerprint = first.prepared.fingerprint().to_owned();
+    let action = first.prepared.action.clone();
+    app.on_agent_write_finished(super::agent_write::FinishedAgentWrite {
+        session: first_session,
+        id: first_id,
+        action,
+        conversation: conversation.clone(),
+        fingerprints: first.prepared.fingerprints(),
+        result: Err(Error::Transport {
+            operation: "send message",
+            source: Box::new(std::io::Error::other("ambiguous")),
+        }),
+        response: first.response,
+        edited: None,
+    });
+    assert!(mcp_tool_result_is_error(first_result.try_recv().unwrap()));
+
+    app.answer_agent_write(second_id, true);
+    assert!(mcp_tool_result_is_error(second_result.try_recv().unwrap()));
+    assert!(
+        app.uncertain_agent_writes
+            .contains(&(conversation, fingerprint))
+    );
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .confirm
+            .is_armed(second_session, "demo-platform"),
+        "a blocked duplicate cannot arm the second session"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn app_ambiguous_write_registry_saturates_without_evicting_fingerprints() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let capacity = crate::agent::confirm::MAX_UNCERTAIN_WRITES;
+    let session = app.agent.as_ref().unwrap().session;
+    let prepared = prepared_agent_send(&app, "demo-platform", "queued before saturation");
+    let (pending_response, pending_result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, pending_response);
+    let pending_id = match &app.overlay {
+        Overlay::AgentWrite(write) => write.id,
+        _ => panic!("write awaits approval before saturation"),
+    };
+    for index in 0..capacity {
+        app.uncertain_agent_writes.insert((
+            format!("conversation-{index}"),
+            format!("fingerprint-{index}"),
+        ));
+    }
+    let original = ("conversation-0".to_owned(), "fingerprint-0".to_owned());
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.on_agent_write_finished(super::agent_write::FinishedAgentWrite {
+        session,
+        id: u64::MAX,
+        action: "send".into(),
+        conversation: "overflow-conversation".into(),
+        fingerprints: vec!["overflow-fingerprint".into()],
+        result: Err(Error::Transport {
+            operation: "send message",
+            source: Box::new(std::io::Error::other("ambiguous")),
+        }),
+        response,
+        edited: None,
+    });
+    assert!(app.uncertain_agent_writes_saturated);
+    assert_eq!(app.uncertain_agent_writes.len(), capacity);
+    assert!(app.uncertain_agent_writes.contains(&original));
+    assert!(mcp_tool_result_is_error(result.try_recv().unwrap()));
+
+    app.answer_agent_write(pending_id, true);
+    assert!(mcp_tool_result_is_error(pending_result.try_recv().unwrap()));
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .confirm
+            .is_armed(session, "demo-platform"),
+        "saturation blocks before approval can arm the session"
+    );
+
+    let prepared = prepared_agent_send(&app, "demo-platform", "no dispatch after saturation");
+    let (response, rejected) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    assert!(mcp_tool_result_is_error(rejected.try_recv().unwrap()));
+    assert!(sent.lock().unwrap().is_empty());
+}
 
 fn key(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+#[test]
+fn assistant_prompt_enqueue_failure_keeps_composer_and_adds_no_user_row() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), true);
+    ready_agent(&mut app);
+    app.show_agent_tab();
+    app.editor.set_text("keep this prompt");
+    app.submit_agent_prompt();
+
+    assert_eq!(app.editor.text(), "keep this prompt");
+    assert!(app.agent_transcript().unwrap().rows().is_empty());
+    assert!(!app.agent_prompt_open());
+}
+
+/// Turn the assistant on in the first chat the demo has and wait for it to be ready: the box is then a prompt.
+fn bind_a_chat(app: &mut App) -> String {
+    app.start();
+    pump(app, |app| app.chats.loaded() && app.me.is_some());
+    let id = app.chats.items()[0].id.clone();
+    app.select_chat(&id);
+    app.agent_on();
+    app.on_tick();
+    id
+}
+
+#[test]
+fn a_chat_with_an_assistant_says_so_in_its_title_and_the_box_says_what_it_sends_to() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.start();
+    pump(&mut app, |app| app.chats.loaded() && app.me.is_some());
+    let chat = app.chats.items()[0].id.clone();
+    app.select_chat(&chat);
+    let screen = crate::ui::render_to_string(&mut app, 160, 30);
+    assert!(
+        !screen.contains("agent"),
+        "no assistant, nothing said: {screen}"
+    );
+
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    let screen = crate::ui::render_to_string(&mut app, 160, 30);
+    assert!(app.assistant_tab_active());
+    assert!(screen.contains("PROMPT"), "{screen}");
+    assert!(
+        screen.contains("direct   agent"),
+        "the title has it: {screen}"
+    );
+
+    app.toggle_prompt_mode();
+    let screen = crate::ui::render_to_string(&mut app, 160, 30);
+    assert!(!app.assistant_tab_active());
+    assert!(!screen.contains("PROMPT"), "{screen}");
+    assert!(
+        app.agent_on_here(),
+        "still there, the box is a message again"
+    );
+}
+#[test]
+fn a_reply_is_rendered_as_markdown_and_a_long_wait_shows_what_the_agent_is_doing() {
+    use crate::agent::{Inbound, SessionUpdate, ToolStatus};
+    let reply = format!(
+        "The last build was **111.0**.\n\n{}\n\nend marker",
+        (1..=60)
+            .map(|n| format!("- row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let (mut app, _) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_response(reply),
+        false,
+    );
+    ready_agent(&mut app);
+    bind_a_chat(&mut app);
+    app.editor.set_text("what was the last build?");
+    app.submit_agent_prompt();
+    let session = app.active_agent_session_id().unwrap();
+    app.on_agent_event(Inbound::Update {
+        session,
+        update: SessionUpdate::ToolCall {
+            id: "t1".into(),
+            title: Some("Read Teams messages".into()),
+            status: Some(ToolStatus::InProgress),
+        },
+    });
+
+    // No words yet: the heading says the agent is working, and the tool is listed.
+    let waiting = crate::ui::render_to_string(&mut app, 120, 30);
+    assert!(waiting.contains("working"), "{waiting}");
+    assert!(waiting.contains("Read Teams messages"), "{waiting}");
+
+    for _ in 0..20 {
+        if !app.agent_prompt_open() {
+            break;
+        }
+        app.on_tick();
+    }
+    assert!(!app.agent_prompt_open());
+    let done = crate::ui::render_to_string(&mut app, 120, 30);
+    assert!(
+        !done.contains("**"),
+        "emphasis is rendered, not shown: {done}"
+    );
+    assert!(!done.contains("working"), "{done}");
+    assert!(
+        done.contains("end marker"),
+        "the chat follows a long reply to its end: {done}"
+    );
+}
+
+/// An app with a ready assistant and one chat loaded, to watch.
+fn watch_app() -> (App, String) {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.start();
+    pump(&mut app, |app| app.chats.loaded() && app.me.is_some());
+    let chat = app.chats.items()[0].id.clone();
+    app.select_chat(&chat);
+    pump(&mut app, |app| {
+        app.states.get(&chat).is_some_and(|state| state.loaded)
+    });
+    ready_agent(&mut app);
+    (app, chat)
+}
+
+/// Make the agent call `teams_wait_for_messages`; the answer, when there is one, arrives on the receiver.
+fn watch_call(
+    app: &mut App,
+    arguments: serde_json::Value,
+) -> std::sync::mpsc::Receiver<crate::agent::mcp::McpResponse> {
+    let (response, received) = std::sync::mpsc::sync_channel(1);
+    let session = app.main_agent_session_id().unwrap();
+    app.on_mcp_request(crate::agent::mcp::McpRequest {
+        session,
+        protocol_version: None,
+        method: crate::agent::mcp::McpMethod::Call {
+            name: "teams_wait_for_messages".into(),
+            arguments,
+        },
+        response,
+    });
+    received
+}
+
+fn tool_answer(
+    received: &std::sync::mpsc::Receiver<crate::agent::mcp::McpResponse>,
+) -> Option<serde_json::Value> {
+    match received.try_recv().ok()? {
+        crate::agent::mcp::McpResponse::Result(value) => Some(value),
+        crate::agent::mcp::McpResponse::Error { code, message } => {
+            panic!("unexpected MCP error {code}: {message}")
+        }
+    }
+}
+
+/// A message that arrives in `chat` from `from`, `seconds` after the newest one already there.
+fn arrives(app: &mut App, chat: &str, id: &str, from: &str, seconds: i64) {
+    let me = app.me_id().to_owned();
+    let state = app.states.get_mut(chat).unwrap();
+    let mut message = state.messages().last().unwrap().clone();
+    message.id = id.into();
+    message.created += chrono::Duration::seconds(seconds);
+    message.modified = message.created;
+    message.from_id = Some(from.into());
+    message.from_name = "Someone".into();
+    message.system = false;
+    message.deleted = false;
+    message.body = format!("text of {id}");
+    message.html = false;
+    message.attachments.clear();
+    message.reactions.clear();
+    message.delivery = teams_client::Delivery::Sent;
+    state.receive_page(
+        super::chat::Fetch::Newest { quiet: true },
+        teams_client::Page {
+            messages: vec![message],
+            older: None,
+        },
+        &me,
+    );
+}
+
+#[test]
+fn a_watch_waits_for_another_person_and_answers_with_what_arrived() {
+    let (mut app, chat) = watch_app();
+    let me = app.me_id().to_owned();
+    let received = watch_call(&mut app, serde_json::json!({ "conversation_id": chat }));
+    app.on_tick();
+    assert!(
+        tool_answer(&received).is_none(),
+        "nothing new yet: it waits"
+    );
+
+    // The person's own message is not news to the agent.
+    arrives(&mut app, &chat, "mine", &me, 5);
+    app.on_tick();
+    assert!(
+        tool_answer(&received).is_none(),
+        "their own message does not end the wait"
+    );
+
+    arrives(&mut app, &chat, "theirs", "someone-else", 9);
+    app.on_tick();
+    let answer = tool_answer(&received).expect("another person posted");
+    assert_eq!(answer["isError"], false);
+    let result = &answer["structuredContent"];
+    assert_eq!(result["timed_out"], false);
+    let ids = result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["theirs"]);
+    let cursor = result["cursor"].as_str().unwrap().to_owned();
+
+    // Called again with the cursor, it does not hand the same message over twice, and waits for the next.
+    let next = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": chat, "since": cursor }),
+    );
+    app.on_tick();
+    assert!(tool_answer(&next).is_none());
+    arrives(&mut app, &chat, "later", "someone-else", 12);
+    app.on_tick();
+    let answer = tool_answer(&next).unwrap();
+    assert_eq!(answer["structuredContent"]["messages"][0]["id"], "later");
+}
+
+#[test]
+fn a_watch_that_finds_nothing_says_so_with_a_cursor_that_keeps_the_place() {
+    let (mut app, chat) = watch_app();
+    let received = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": chat, "timeout_seconds": 5 }),
+    );
+    app.on_tick();
+    assert!(tool_answer(&received).is_none());
+    app.watches[0].started = Instant::now() - Duration::from_secs(6);
+    app.on_tick();
+    let answer = tool_answer(&received).expect("the time is up");
+    assert_eq!(answer["isError"], false);
+    assert_eq!(answer["structuredContent"]["timed_out"], true);
+    assert_eq!(
+        answer["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let cursor = answer["structuredContent"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The place is kept: a message that arrived after the baseline is found by the next call, not lost.
+    arrives(&mut app, &chat, "between", "someone-else", 30);
+    let next = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": chat, "since": cursor }),
+    );
+    app.on_tick();
+    let answer = tool_answer(&next).expect("it was already there");
+    assert_eq!(answer["structuredContent"]["messages"][0]["id"], "between");
+}
+
+#[test]
+fn a_watch_on_a_conversation_nobody_has_open_is_still_read() {
+    let (mut app, watched) = watch_app();
+    // Open a different chat, so the watched one is not the one being polled.
+    let other = app
+        .chats
+        .items()
+        .iter()
+        .map(|chat| chat.id.clone())
+        .find(|id| *id != watched)
+        .expect("the demo has more than one chat");
+    app.show_teams_tab();
+    app.select_chat(&other);
+    let _received = watch_call(&mut app, serde_json::json!({ "conversation_id": watched }));
+    let old = Instant::now() - Duration::from_secs(3_600);
+    app.states.get_mut(&watched).unwrap().sched.set_last(old);
+    app.on_tick();
+    assert!(
+        app.states[&watched].sched.last() > old,
+        "the watched conversation was read though it is not open"
+    );
+}
+
+#[test]
+fn a_watch_ends_when_its_turn_does_and_bad_calls_are_refused() {
+    let (mut app, chat) = watch_app();
+    let received = watch_call(&mut app, serde_json::json!({ "conversation_id": chat }));
+    app.on_tick();
+    assert!(tool_answer(&received).is_none());
+    let session = app.main_agent_session_id().unwrap();
+    app.on_agent_event(crate::agent::Inbound::PromptFinished {
+        session,
+        stop: crate::agent::PromptStop::Cancelled,
+    });
+    let answer = tool_answer(&received).expect("told that the turn ended");
+    assert_eq!(answer["isError"], true);
+    assert!(app.watches.is_empty());
+
+    for arguments in [
+        serde_json::json!({}),
+        serde_json::json!({ "conversation_id": chat, "timeout_seconds": 100_000 }),
+        serde_json::json!({ "conversation_id": chat, "since": "soon" }),
+    ] {
+        let refused = watch_call(&mut app, arguments);
+        assert_eq!(tool_answer(&refused).unwrap()["isError"], true);
+    }
+    assert!(
+        app.watches.is_empty(),
+        "a refused call leaves nothing waiting"
+    );
+}
+
+#[test]
+fn watch_created_chat_states_are_capped_and_removed_when_their_watches_end() {
+    let (mut app, _) = watch_app();
+    let original_states = app.states.len();
+    let mut responses = Vec::new();
+    for index in 0..super::MAX_WATCHES {
+        let conversation = format!("watch-only-{index}");
+        responses.push(watch_call(
+            &mut app,
+            serde_json::json!({ "conversation_id": conversation }),
+        ));
+    }
+    assert_eq!(app.watches.len(), super::MAX_WATCHES);
+    assert_eq!(app.watch_states.len(), super::MAX_WATCHES);
+    assert_eq!(app.states.len(), original_states + super::MAX_WATCHES);
+
+    let rejected = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": "watch-over-capacity" }),
+    );
+    assert_eq!(tool_answer(&rejected).unwrap()["isError"], true);
+    assert!(!app.states.contains_key("watch-over-capacity"));
+    assert_eq!(app.watch_states.len(), super::MAX_WATCHES);
+
+    app.end_watches(None, "test cleanup");
+    assert!(app.watches.is_empty());
+    assert!(app.watch_states.is_empty());
+    assert_eq!(app.states.len(), original_states);
+    assert!(
+        responses
+            .iter()
+            .all(|response| tool_answer(response).is_some())
+    );
+}
+
+#[test]
+fn a_watch_state_adopted_as_the_open_chat_survives_watch_cleanup() {
+    let (mut app, _) = watch_app();
+    let conversation = "adopted-watch".to_owned();
+    let response = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": conversation }),
+    );
+    assert!(app.watch_states.contains(&conversation));
+
+    app.select_chat(&conversation);
+    assert!(!app.watch_states.contains(&conversation));
+    app.end_watches(None, "test cleanup");
+    assert!(tool_answer(&response).is_some());
+    assert!(app.states.contains_key(&conversation));
+    assert_eq!(app.current.as_deref(), Some(conversation.as_str()));
+}
+
+#[test]
+fn a_watch_state_adopted_by_a_bound_assistant_session_survives_cleanup() {
+    let (mut app, _) = watch_app();
+    let conversation = "bound-watch".to_owned();
+    let response = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": conversation }),
+    );
+    assert!(app.watch_states.contains(&conversation));
+    assert!(
+        app.add_agent_session(crate::agent::SessionKind::Chat(conversation.clone()))
+            .is_some()
+    );
+    assert!(
+        app.bound_agent_conversations()
+            .iter()
+            .any(|id| id == &conversation)
+    );
+
+    app.end_watches(None, "test cleanup");
+    assert!(tool_answer(&response).is_some());
+    assert!(app.states.contains_key(&conversation));
+    assert!(!app.watch_states.contains(&conversation));
+}
+
+/// Log lines of the vtteams crate, kept for tests that read them. The `log` facade takes one logger per process, so this
+/// is installed once; a test looks for lines that only it could have produced.
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if record.target().starts_with("vtteams") {
+            LOGGED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn capture_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = log::set_logger(&Capture);
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+}
+
+fn logged() -> String {
+    LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .join("\n")
+}
+
+#[test]
+fn the_watch_trace_follows_a_call_from_start_to_end_and_holds_no_content() {
+    capture_logs();
+    let (mut app, chat) = watch_app();
+    // Watch a chat that is not the open one, so the reads come from the watch.
+    let other = app
+        .chats
+        .items()
+        .iter()
+        .map(|chat| chat.id.clone())
+        .find(|id| *id != chat)
+        .expect("the demo has more than one chat");
+    app.show_teams_tab();
+    app.select_chat(&other);
+    // 29 seconds: a wait no other test makes, so these lines are this test's.
+    let received = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": chat, "timeout_seconds": 29 }),
+    );
+    app.on_tick();
+    // Long enough waiting for the log to say it is still waiting.
+    app.watches[0].last_beat = Instant::now() - Duration::from_secs(40);
+    app.on_tick();
+    arrives(&mut app, &chat, "planted-id-9", "someone-else", 9);
+    app.on_tick();
+    assert!(tool_answer(&received).is_some());
+
+    // A second call whose agent goes away before the answer.
+    let abandoned = watch_call(
+        &mut app,
+        serde_json::json!({ "conversation_id": chat, "timeout_seconds": 29 }),
+    );
+    drop(abandoned);
+    app.watches[0].started = Instant::now() - Duration::from_secs(30);
+    app.on_tick();
+
+    let log = logged();
+    for expected in [
+        "started: up to 29 s",
+        "from now on",
+        "own messages ignored",
+        "conversation loaded (",
+        "reading ",
+        "watched by 1 call(s)",
+        "baseline set from",
+        "still waiting after",
+        "ended after",
+        "1 new message(s) of",
+        "timed out with nothing new",
+        "the agent had stopped listening",
+    ] {
+        assert!(
+            log.contains(expected),
+            "{expected:?} is missing from:\n{log}"
+        );
+    }
+    // No content: neither the message, who sent it, nor the whole conversation id.
+    for secret in [
+        "text of planted-id-9",
+        "planted-id-9",
+        "Someone",
+        chat.as_str(),
+    ] {
+        assert!(!log.contains(secret), "{secret:?} is in the log:\n{log}");
+    }
+}
+
+/// Whether Enter with `modifiers` sent what had been typed (the box is empty afterwards) rather than adding a line, in a
+/// Teams message box or in an assistant prompt, under a keymap and `enter` setting.
+fn enter_sends(assistant: bool, keymap: Keymap, sends: bool, modifiers: KeyModifiers) -> bool {
+    let mut app = if assistant {
+        let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+        app.set_keymap(keymap);
+        app.set_enter_sends(sends);
+        app.start();
+        pump(&mut app, |app| app.chats.loaded() && app.me.is_some());
+        let chat = app.chats.items()[0].id.clone();
+        app.select_chat(&chat);
+        ready_agent(&mut app);
+        app
+    } else {
+        let (mut app, _) = standard_app();
+        app.set_keymap(keymap);
+        app.set_enter_sends(sends);
+        app.focus = Focus::Editor;
+        app.editor.set_mode(crate::editor::Mode::Insert);
+        app
+    };
+    type_text(&mut app, "one");
+    press(&mut app, KeyCode::Enter, modifiers);
+    app.editor.is_empty()
+}
+
+#[test]
+fn enter_in_an_assistant_prompt_does_what_it_does_in_a_teams_message_box() {
+    for (keymap, sends) in [
+        (Keymap::Standard, true),
+        (Keymap::Standard, false),
+        (Keymap::Vim, true),
+        (Keymap::Vim, false),
+    ] {
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            assert_eq!(
+                enter_sends(true, keymap, sends, modifiers),
+                enter_sends(false, keymap, sends, modifiers),
+                "{keymap:?}, enter sends: {sends}, {modifiers:?}"
+            );
+        }
+    }
+    // And the rule itself, so agreeing with the box cannot mean both are wrong.
+    assert!(enter_sends(
+        true,
+        Keymap::Standard,
+        true,
+        KeyModifiers::NONE
+    ));
+    assert!(!enter_sends(
+        true,
+        Keymap::Standard,
+        true,
+        KeyModifiers::SHIFT
+    ));
+    assert!(!enter_sends(
+        true,
+        Keymap::Standard,
+        false,
+        KeyModifiers::NONE
+    ));
+    assert!(enter_sends(
+        true,
+        Keymap::Standard,
+        false,
+        KeyModifiers::SHIFT
+    ));
+    assert!(!enter_sends(true, Keymap::Vim, true, KeyModifiers::NONE));
+    assert!(enter_sends(true, Keymap::Vim, true, KeyModifiers::SHIFT));
+}
+
+#[test]
+fn an_empty_assistant_prompt_names_the_keys_that_really_send_it() {
+    let hint = |keymap: Keymap, sends: bool, mode: crate::editor::Mode| {
+        let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+        app.set_keymap(keymap);
+        app.set_enter_sends(sends);
+        app.start();
+        pump(&mut app, |app| app.chats.loaded() && app.me.is_some());
+        let chat = app.chats.items()[0].id.clone();
+        app.select_chat(&chat);
+        ready_agent(&mut app);
+        app.editor.set_mode(mode);
+        crate::ui::render_to_string(&mut app, 120, 30)
+    };
+    use crate::editor::Mode;
+    let screen = hint(Keymap::Standard, true, Mode::Insert);
+    assert!(
+        screen.contains("⏎ sends it, shift+⏎ adds a line"),
+        "{screen}"
+    );
+    let screen = hint(Keymap::Standard, false, Mode::Insert);
+    assert!(
+        screen.contains("⏎ adds a line, ^s or shift+⏎ sends it"),
+        "{screen}"
+    );
+    let screen = hint(Keymap::Vim, true, Mode::Insert);
+    assert!(
+        screen.contains("shift+⏎ or ^s sends it, ⏎ adds a line"),
+        "{screen}"
+    );
+    let screen = hint(Keymap::Vim, true, Mode::Normal);
+    assert!(
+        screen.contains("Press i to type a prompt; ⏎ sends it"),
+        "{screen}"
+    );
+    for screen in [
+        hint(Keymap::Standard, true, Mode::Insert),
+        hint(Keymap::Vim, true, Mode::Insert),
+    ] {
+        assert!(
+            !screen.contains("Enter sends it to the assistant"),
+            "{screen}"
+        );
+    }
+}
+
+/// What an agent replays for one earlier exchange: the prompt as sent (with vtteams's briefing in front), a tool, a reply.
+fn earlier_exchange() -> Vec<crate::agent::SessionUpdate> {
+    use crate::agent::{SessionKind, SessionUpdate, ToolStatus};
+    vec![
+        SessionUpdate::UserMessageChunk {
+            message_id: None,
+            text: format!(
+                "{}what was the last build?",
+                crate::agent::briefing::briefing(&SessionKind::Main, "")
+            ),
+        },
+        SessionUpdate::ToolCall {
+            id: "t1".into(),
+            title: Some("Read Teams messages".into()),
+            status: Some(ToolStatus::Completed),
+        },
+        SessionUpdate::AgentMessageChunk {
+            message_id: Some("m1".into()),
+            text: "The last build was **111.0**.".into(),
+        },
+    ]
+}
+
+fn session_requests(
+    outbound: &Arc<std::sync::Mutex<Vec<crate::agent::Outbound>>>,
+) -> Vec<Option<String>> {
+    outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            crate::agent::Outbound::NewSession(session) => Some(session.restore.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Say something in the assistant tab that is showing and let the agent finish answering: this is what makes a session
+/// one the agent keeps, and so one that a later run can load.
+fn say(app: &mut App, text: &str) {
+    app.editor.set_text(text);
+    app.submit_agent_prompt();
+    for _ in 0..20 {
+        if !app.agent_prompt_open() {
+            return;
+        }
+        app.on_tick();
+    }
+    panic!("the agent did not finish answering");
+}
+
+fn agent_rows(app: &App) -> Vec<(crate::agent::transcript::RowKind, String)> {
+    app.agent_transcript()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| (row.kind, row.text.clone()))
+        .collect()
+}
+
+#[test]
+fn a_run_saves_its_sessions_and_the_next_run_loads_them_back_into_the_tabs() {
+    use crate::agent::transcript::RowKind;
+    let store = Arc::new(teams_client::MemoryStore::new());
+
+    // The first run: a main session and a workspace tab, each with an id the agent chose.
+    let (mut first, first_outbound) =
+        app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    first.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut first);
+    say(&mut first, "what was the last build?");
+    bind_a_chat(&mut first);
+    say(&mut first, "and the one before?");
+    assert_eq!(session_requests(&first_outbound), [None, None], "both new");
+    let saved = teams_client::CredentialStore::load(store.as_ref())
+        .unwrap()
+        .unwrap();
+    let saved = String::from_utf8(saved).unwrap();
+    assert!(
+        saved.contains("scripted-1") && saved.contains("scripted-2"),
+        "{saved}"
+    );
+    assert!(saved.contains("chat"), "{saved}");
+    assert!(!saved.contains("last build"), "no text is kept: {saved}");
+
+    // The next run: the main session is loaded at once; the agent replays what was said.
+    let (mut next, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_history(earlier_exchange()),
+        false,
+    );
+    next.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut next);
+    assert_eq!(
+        session_requests(&outbound),
+        [Some("scripted-1".to_owned())],
+        "only the main session is loaded at start"
+    );
+    assert_eq!(
+        agent_rows(&next),
+        [
+            (RowKind::User, "what was the last build?".to_owned()),
+            (RowKind::Tool, "Read Teams messages".to_owned()),
+            (
+                RowKind::Assistant,
+                "The last build was **111.0**.".to_owned()
+            ),
+        ],
+        "the briefing is not shown"
+    );
+    // The chat's assistant is there, unloaded, and loads when it is first shown.
+    assert_eq!(
+        next.bound_agent_conversations().len(),
+        1,
+        "the bound chat is remembered"
+    );
+    bind_a_chat(&mut next);
+    assert_eq!(
+        session_requests(&outbound),
+        [Some("scripted-1".to_owned()), Some("scripted-2".to_owned())]
+    );
+    next.on_tick();
+    assert_eq!(agent_rows(&next).len(), 3, "its history came back too");
+    let screen = crate::ui::render_to_string(&mut next, 140, 40);
+    assert!(
+        screen.contains("111.0") && !screen.contains("**"),
+        "the replayed turn is among the chat's messages, as Markdown: {screen}"
+    );
+    assert!(!screen.contains("vtteams-briefing"), "{screen}");
+
+    // Restored sessions have had their briefing already, so a new prompt does not repeat it.
+    next.editor.set_text("and before that?");
+    next.submit_agent_prompt();
+    let last_prompt = outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|request| match request {
+            crate::agent::Outbound::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_prompt, "and before that?");
+}
+
+#[test]
+fn opening_a_chat_that_had_an_assistant_brings_its_turns_back_without_a_key_press() {
+    let store = Arc::new(teams_client::MemoryStore::new());
+    let (mut first, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    first.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut first);
+    let chat = bind_a_chat(&mut first);
+    say(&mut first, "what was the last build?");
+
+    let (mut next, _outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_history(earlier_exchange()),
+        false,
+    );
+    next.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut next);
+    next.start();
+    pump(&mut next, |app| app.chats.loaded() && app.me.is_some());
+    // Opening the chat (the first one is open once the list loads) is what loads its assistant.
+    next.select_chat(&chat);
+    pump(&mut next, |app| {
+        app.state().is_some_and(|state| state.loaded) && app.agent_on_here()
+    });
+    next.on_tick();
+    let screen = crate::ui::render_to_string(&mut next, 140, 40);
+    assert!(screen.contains("111.0"), "{screen}");
+    assert!(
+        !next.assistant_tab_active(),
+        "still a message box: {screen}"
+    );
+}
+
+#[test]
+fn a_session_nobody_used_is_not_loaded_and_nobody_is_told_it_could_not_be() {
+    let store = Arc::new(teams_client::MemoryStore::new());
+    // A run in which nothing was said: the agent keeps nothing, and the tabs are just tabs.
+    let (mut first, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    first.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut first);
+    bind_a_chat(&mut first);
+
+    // An agent that refuses every load, as the real one does for a session it never kept.
+    let (mut next, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_load_failure(),
+        false,
+    );
+    next.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut next);
+    assert_eq!(
+        session_requests(&outbound),
+        [None],
+        "nothing is asked for that the agent never had"
+    );
+    let status = next
+        .status
+        .as_ref()
+        .map_or("", |(message, ..)| message.as_str());
+    assert!(!status.contains("could not be loaded"), "{status}");
+    assert!(next.agent_ready());
+
+    // The chat's assistant is still there; showing it starts a new session, again without a word about a failure.
+    assert_eq!(next.bound_agent_conversations().len(), 1);
+    bind_a_chat(&mut next);
+    next.on_tick();
+    assert_eq!(session_requests(&outbound), [None, None]);
+    let status = next
+        .status
+        .as_ref()
+        .map_or("", |(message, ..)| message.as_str());
+    assert!(!status.contains("could not be loaded"), "{status}");
+
+    // Saying something makes a session worth loading, and it is recorded as used.
+    say(&mut next, "hello");
+    let saved = teams_client::CredentialStore::load(store.as_ref())
+        .unwrap()
+        .unwrap();
+    let saved = String::from_utf8(saved).unwrap();
+    assert!(saved.contains("\"used\":true"), "{saved}");
+    assert!(
+        saved.contains("\"used\":false"),
+        "the other stays unused: {saved}"
+    );
+}
+
+#[test]
+fn a_session_the_agent_no_longer_has_is_replaced_by_a_new_one_and_the_person_is_told() {
+    let store = Arc::new(teams_client::MemoryStore::new());
+    let (mut first, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    first.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut first);
+    // Used, so the agent kept it and a later run asks for it.
+    say(&mut first, "hello");
+
+    let (mut next, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_load_failure(),
+        false,
+    );
+    next.set_assistant_state(store.clone(), "claude".into());
+    next.start_agent();
+    next.show_agent_tab();
+    // The refusal comes first, then the replacement session opens: two rounds with the agent.
+    for _ in 0..5 {
+        next.on_tick();
+    }
+    assert!(next.agent_ready(), "the replacement session opened");
+    assert_eq!(
+        session_requests(&outbound),
+        [Some("scripted-1".to_owned()), None],
+        "the load was refused, so a new session was asked for"
+    );
+    assert!(agent_rows(&next).is_empty());
+    assert!(
+        next.status
+            .as_ref()
+            .map_or("", |(message, ..)| message.as_str())
+            .contains("could not be loaded"),
+        "{}",
+        next.status
+            .as_ref()
+            .map_or("", |(message, ..)| message.as_str())
+    );
+    // The next prompt is the first of a new session, so it carries the briefing again.
+    next.editor.set_text("hello");
+    next.submit_agent_prompt();
+    let prompt = outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|request| match request {
+            crate::agent::Outbound::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(prompt.contains("teams_read_messages"), "{prompt}");
+    // And what is saved is the new session's id.
+    let saved = teams_client::CredentialStore::load(store.as_ref())
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(saved).unwrap().contains("scripted-1"));
+}
+
+#[test]
+fn each_agent_profile_keeps_its_own_saved_sessions_and_stopping_forgets_only_its_own() {
+    let store = Arc::new(teams_client::MemoryStore::new());
+    let (mut first, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    first.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut first);
+    say(&mut first, "what was the last build?");
+
+    // Another agent does not get the first one's sessions, and does not take them away.
+    let (mut other, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    other.set_assistant_state(store.clone(), "codex".into());
+    ready_agent(&mut other);
+    assert_eq!(
+        session_requests(&outbound),
+        [None],
+        "a different agent's sessions are not its own"
+    );
+
+    // Going back to the first agent finds its session.
+    let (mut back, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    back.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut back);
+    assert_eq!(
+        session_requests(&outbound),
+        [Some("scripted-1".to_owned())],
+        "the first agent's session is still there after another agent was used"
+    );
+
+    // Stopping the assistant ends that agent's conversations and leaves the other agent's.
+    back.stop_agent();
+    let saved = teams_client::CredentialStore::load(store.as_ref())
+        .unwrap()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .unwrap_or_default();
+    assert!(
+        saved.contains("codex") && !saved.contains("claude"),
+        "{saved}"
+    );
+    let (mut again, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    again.set_assistant_state(store.clone(), "claude".into());
+    ready_agent(&mut again);
+    assert_eq!(session_requests(&outbound), [None], "stopped, so fresh");
+}
+#[test]
+fn the_first_prompt_of_a_session_carries_the_briefing_and_later_ones_do_not() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    ready_agent(&mut app);
+    app.show_agent_tab();
+    app.editor.set_text("what was the last build?");
+    app.submit_agent_prompt();
+    for _ in 0..20 {
+        if !app.agent_prompt_open() {
+            break;
+        }
+        app.on_tick();
+    }
+    assert!(!app.agent_prompt_open(), "the first turn finished");
+    app.editor.set_text("and the one before?");
+    app.submit_agent_prompt();
+
+    let prompts = outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            crate::agent::Outbound::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("teams_read_messages"), "{}", prompts[0]);
+    assert!(
+        prompts[0].ends_with("\n\nwhat was the last build?"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(prompts[1], "and the one before?");
+
+    let shown = app
+        .agent_transcript()
+        .unwrap()
+        .rows()
+        .iter()
+        .filter(|row| row.kind == crate::agent::transcript::RowKind::User)
+        .map(|row| row.text.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(shown, ["what was the last build?", "and the one before?"]);
+}
+
+#[test]
+fn assistant_enter_prompts_and_permission_returns_the_advertised_option() {
+    let mut permission = crate::agent::scripted::allow_or_reject_permission("Read source?");
+    permission.details = vec![
+        "Kind: read".into(),
+        "Location 1: /workspace/src/main.rs (line 7)".into(),
+        "Input: {\"path\":\"src/main.rs\"}".into(),
+    ];
+    let (mut app, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_permission(permission),
+        false,
+    );
+    ready_agent(&mut app);
+    app.show_agent_tab();
+    app.editor.set_text("inspect this");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.editor.is_empty(), "accepted prompt clears the composer");
+    assert!(app.agent_prompt_open());
+    assert_eq!(
+        app.agent_transcript()
+            .unwrap()
+            .rows()
+            .iter()
+            .filter(|row| row.kind == crate::agent::transcript::RowKind::User)
+            .count(),
+        1
+    );
+    let sends = app.sending;
+    app.send();
+    assert_eq!(
+        app.sending, sends,
+        "assistant input cannot dispatch a Teams send"
+    );
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(message, _, _)| message.contains("prompt to the assistant"))
+    );
+
+    app.on_tick();
+    assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+    let screen = crate::ui::render_to_string(&mut app, 100, 40);
+    assert!(
+        screen.contains("Read source?") && screen.contains("Kind: read"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("/workspace/src/main.rs (line 7)") && screen.contains("[allow once]"),
+        "{screen}"
+    );
+    let mut display = crate::output::Display::fixed(Vec::new(), 100, 40).unwrap();
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    app.select_agent_permission(0);
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    app.answer_agent_permission(false);
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "allow-once"
+    )));
+    app.on_tick();
+    assert!(!app.agent_prompt_open());
+    assert_eq!(
+        app.agent_transcript()
+            .unwrap()
+            .rows()
+            .iter()
+            .filter(|row| row.kind == crate::agent::transcript::RowKind::User)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn assistant_permission_does_not_allow_incomplete_or_clipped_reviews_but_can_cancel() {
+    for (reviewable, title, details, width, height) in [
+        (
+            false,
+            "Run the requested operation?".to_owned(),
+            vec!["Input: {\"path\":\"partial\"}".to_owned()],
+            100,
+            40,
+        ),
+        (
+            true,
+            "Run the requested operation? ".repeat(20),
+            Vec::new(),
+            32,
+            8,
+        ),
+        (
+            true,
+            "Run the requested operation?".to_owned(),
+            vec![format!("Location: {}", "workspace/path/".repeat(40))],
+            32,
+            8,
+        ),
+    ] {
+        let mut permission = crate::agent::scripted::allow_or_reject_permission(title);
+        permission.details = details;
+        permission.reviewable = reviewable;
+        let (mut app, outbound) = app_with_agent(
+            crate::agent::scripted::ScriptedLink::new().with_permission(permission),
+            false,
+        );
+        ready_agent(&mut app);
+        app.show_agent_tab();
+        app.editor.set_text("inspect this");
+        app.submit_agent_prompt();
+        app.on_tick();
+        assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+        let rendered = crate::ui::render_to_string(&mut app, width, height);
+        assert!(rendered.contains("Blocked"), "{rendered}");
+        let mut display = crate::output::Display::fixed(Vec::new(), width, height).unwrap();
+        display
+            .frame(&mut app, crate::output::CursorShape::Block)
+            .unwrap();
+
+        app.select_agent_permission(0);
+        app.answer_agent_permission(false);
+        assert!(
+            !outbound.lock().unwrap().iter().any(|request| matches!(
+                request,
+                crate::agent::Outbound::Reply {
+                    result: crate::agent::PermissionResult::Selected { .. },
+                    ..
+                }
+            )),
+            "an incomplete review must not return an allow choice"
+        );
+        assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+
+        app.answer_agent_permission(true);
+        assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+            request,
+            crate::agent::Outbound::Reply {
+                result: crate::agent::PermissionResult::Cancelled,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn assistant_permission_approval_requires_the_exact_request_from_the_last_frame() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    let first = crate::agent::scripted::allow_or_reject_permission("First operation?");
+    app.overlay = Overlay::AgentPermission(crate::agent::permit::PendingPermission::new(
+        crate::agent::SessionId::new(1),
+        crate::agent::RequestHandle::new(1, 1),
+        first,
+    ));
+    let mut display = crate::output::Display::fixed(Vec::new(), 100, 40).unwrap();
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+
+    let replacement = crate::agent::scripted::allow_or_reject_permission("Replacement operation?");
+    app.overlay = Overlay::AgentPermission(crate::agent::permit::PendingPermission::new(
+        crate::agent::SessionId::new(1),
+        crate::agent::RequestHandle::new(1, 2),
+        replacement,
+    ));
+    app.select_agent_permission(0);
+    app.answer_agent_permission(false);
+    assert!(
+        !outbound.lock().unwrap().iter().any(|request| matches!(
+            request,
+            crate::agent::Outbound::Reply {
+                result: crate::agent::PermissionResult::Selected { option_id },
+                ..
+            } if option_id == "allow-once"
+        )),
+        "a replacement request cannot inherit approval from the previous frame"
+    );
+    assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+
+    display.make_size_fail(true);
+    assert!(
+        display
+            .frame(&mut app, crate::output::CursorShape::Block)
+            .is_err(),
+        "a failed frame cannot refresh the approval proof"
+    );
+    app.answer_agent_permission(false);
+    assert!(!outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { .. },
+            ..
+        }
+    )));
+
+    display.make_size_fail(false);
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    app.answer_agent_permission(false);
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "allow-once"
+    )));
+}
+
+#[test]
+fn assistant_permission_keyboard_approval_requires_the_visible_selection() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.overlay = Overlay::AgentPermission(crate::agent::permit::PendingPermission::new(
+        crate::agent::SessionId::new(1),
+        crate::agent::RequestHandle::new(1, 1),
+        crate::agent::scripted::allow_or_reject_permission("Run this operation?"),
+    ));
+    let mut display = crate::output::Display::fixed(Vec::new(), 100, 40).unwrap();
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+
+    app.select_agent_permission(0);
+    app.answer_agent_permission(false);
+    assert!(
+        !outbound.lock().unwrap().iter().any(|request| matches!(
+            request,
+            crate::agent::Outbound::Reply {
+                result: crate::agent::PermissionResult::Selected { .. },
+                ..
+            }
+        )),
+        "keyboard confirmation cannot approve a selection that was never drawn"
+    );
+    assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    app.answer_agent_permission(false);
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "allow-once"
+    )));
+}
+
+#[test]
+fn assistant_permission_mouse_click_can_confirm_a_visible_option_directly() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.overlay = Overlay::AgentPermission(crate::agent::permit::PendingPermission::new(
+        crate::agent::SessionId::new(1),
+        crate::agent::RequestHandle::new(1, 1),
+        crate::agent::scripted::allow_or_reject_permission("Run this operation?"),
+    ));
+    let mut display = crate::output::Display::fixed(Vec::new(), 100, 40).unwrap();
+    display
+        .frame(&mut app, crate::output::CursorShape::Block)
+        .unwrap();
+    let allow = app
+        .view
+        .geometry
+        .agent_permission_plan
+        .as_ref()
+        .unwrap()
+        .options[0];
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: allow.x,
+        row: allow.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "allow-once"
+    )));
+}
+
+#[test]
+fn escape_requests_cancellation_of_an_active_assistant_turn() {
+    let (mut app, outbound) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    ready_agent(&mut app);
+    app.show_agent_tab();
+    app.editor.set_text("cancel this");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    assert!(
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, crate::agent::Outbound::Cancel { .. }))
+    );
+    app.on_tick();
+    assert!(!app.agent_prompt_open());
+}
+
+#[test]
+fn escape_on_assistant_permission_returns_a_cancelled_outcome() {
+    let permission = crate::agent::scripted::allow_or_reject_permission("Run action?");
+    let (mut app, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new().with_permission(permission),
+        false,
+    );
+    ready_agent(&mut app);
+    app.show_agent_tab();
+    app.editor.set_text("inspect this");
+    app.submit_agent_prompt();
+    app.on_tick();
+    assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Cancelled,
+            ..
+        }
+    )));
+    app.on_tick();
+    assert!(!app.agent_prompt_open());
+}
+
+fn permission_with_three_options() -> crate::agent::PermissionRequest {
+    crate::agent::PermissionRequest {
+        title: "Run action?".into(),
+        details: Vec::new(),
+        reviewable: true,
+        options: vec![
+            crate::agent::PermissionOption {
+                id: "visible-allow".into(),
+                name: "Allow once".into(),
+                kind: crate::agent::PermissionOptionKind::AllowOnce,
+            },
+            crate::agent::PermissionOption {
+                id: "visible-reject".into(),
+                name: "Reject once".into(),
+                kind: crate::agent::PermissionOptionKind::RejectOnce,
+            },
+            crate::agent::PermissionOption {
+                id: "hidden-allow".into(),
+                name: "Allow always".into(),
+                kind: crate::agent::PermissionOptionKind::AllowAlways,
+            },
+        ],
+    }
+}
+
+fn permission_app() -> (App, Arc<std::sync::Mutex<Vec<crate::agent::Outbound>>>) {
+    let (mut app, outbound) = app_with_agent(
+        crate::agent::scripted::ScriptedLink::new()
+            .with_permission(permission_with_three_options()),
+        false,
+    );
+    ready_agent(&mut app);
+    app.editor.set_text("inspect this");
+    app.submit_agent_prompt();
+    app.on_tick();
+    assert!(matches!(app.overlay, Overlay::AgentPermission(_)));
+    (app, outbound)
+}
+
+#[test]
+fn clicking_cancel_on_a_short_permission_dialog_cancels() {
+    let (mut app, outbound) = permission_app();
+    crate::ui::render_to_string(&mut app, 40, 6);
+    let plan = app
+        .view
+        .geometry
+        .agent_permission_plan
+        .clone()
+        .expect("permission plan was prepared");
+    assert_eq!(plan.options.len(), 2);
+    assert_eq!(plan.cancel.y, plan.options[1].bottom());
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: plan.cancel.x,
+        row: plan.cancel.y,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Cancelled,
+            ..
+        }
+    )));
+    assert!(!outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn permission_keyboard_cannot_answer_with_an_invisible_option() {
+    let (mut app, outbound) = permission_app();
+    crate::ui::render_to_string(&mut app, 40, 6);
+    assert_eq!(
+        app.view
+            .geometry
+            .agent_permission_plan
+            .as_ref()
+            .unwrap()
+            .options
+            .len(),
+        2
+    );
+
+    app.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !outbound.lock().unwrap().iter().any(|request| matches!(
+            request,
+            crate::agent::Outbound::Reply {
+                result: crate::agent::PermissionResult::Selected { option_id },
+                ..
+            } if option_id == "hidden-allow"
+        )),
+        "the hidden option must not be returned"
+    );
+
+    app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "visible-reject"
+    )));
+    assert!(!outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Selected { option_id },
+            ..
+        } if option_id == "hidden-allow"
+    )));
+}
+
+#[test]
+fn a_tiny_permission_dialog_cannot_answer_a_hidden_option_but_can_cancel() {
+    let (mut app, outbound) = permission_app();
+    crate::ui::render_to_string(&mut app, 40, 3);
+    assert!(
+        app.view
+            .geometry
+            .agent_permission_plan
+            .as_ref()
+            .unwrap()
+            .options
+            .is_empty()
+    );
+
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !outbound.lock().unwrap().iter().any(|request| matches!(
+            request,
+            crate::agent::Outbound::Reply {
+                result: crate::agent::PermissionResult::Selected { .. },
+                ..
+            }
+        )),
+        "an option cannot be approved when none is visible"
+    );
+
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(outbound.lock().unwrap().iter().any(|request| matches!(
+        request,
+        crate::agent::Outbound::Reply {
+            result: crate::agent::PermissionResult::Cancelled,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn switching_assistant_tabs_preserves_the_teams_draft_and_assistant_composer() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.current = Some("teams-chat-one".into());
+    let chat = app.current.clone();
+    app.editor.set_text("Teams draft");
+    app.show_agent_tab();
+    app.editor.set_text("assistant draft");
+    app.show_teams_tab();
+    assert_eq!(app.editor.text(), "Teams draft");
+    app.show_agent_tab();
+    assert_eq!(app.editor.text(), "assistant draft");
+    app.show_teams_tab();
+    assert_eq!(app.editor.text(), "Teams draft");
+    assert_eq!(
+        chat.as_ref()
+            .and_then(|chat| app.boxes.get(chat))
+            .map(|state| state.text.as_str()),
+        None,
+        "the active Teams box is loaded out of boxes"
+    );
+    assert!(
+        app.drafts.is_empty(),
+        "the assistant path does not use drafts"
+    );
+}
+
+#[test]
+fn selecting_a_chat_on_the_assistant_tab_does_not_overwrite_its_composer() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    app.current = Some("teams-chat-one".into());
+    app.editor.set_text("Teams draft");
+    app.show_agent_tab();
+    app.editor.set_text("assistant draft");
+    app.select_chat("teams-chat-two");
+
+    // Another chat has no prompt: the box is a message again, and the prompt is kept where it was.
+    assert!(!app.assistant_tab_active());
+    assert!(app.editor.is_empty(), "the new chat has no parked draft");
+    assert_eq!(app.agent.as_ref().unwrap().composer, "assistant draft");
+    assert_eq!(
+        app.boxes
+            .get("teams-chat-one")
+            .map(|state| state.text.as_str()),
+        Some("Teams draft")
+    );
+    assert!(
+        app.drafts.is_empty(),
+        "the assistant path does not use drafts"
+    );
+}
+
+#[test]
+fn the_turns_of_a_bound_chat_are_shown_among_its_messages_and_set_apart() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let bound_chat = app.chats.items()[0].id.clone();
+    app.select_chat(&bound_chat);
+    app.show_bound_agent_tab();
+    pump(&mut app, |app| {
+        app.agent_ready()
+            && app
+                .states
+                .get(&bound_chat)
+                .is_some_and(|state| state.loaded)
+    });
+    say(&mut app, "what was the last build?");
+
+    // Back on the chat itself, the exchange is there after the messages that were already in it.
+    app.show_teams_tab();
+    app.select_chat(&bound_chat);
+    let screen = crate::ui::render_to_string(&mut app, 140, 60);
+    let lines: Vec<&str> = screen.lines().collect();
+    let prompt = lines
+        .iter()
+        .position(|line| line.contains("what was the last build?"))
+        .unwrap_or_else(|| panic!("the prompt is in the chat: {screen}"));
+    assert!(lines[prompt].contains("Prompt"), "{}", lines[prompt]);
+    assert!(
+        lines[prompt].contains('┆'),
+        "set apart by its own bar: {}",
+        lines[prompt]
+    );
+    let transcript = &app.states[&bound_chat].transcript;
+    assert!(
+        transcript.starts.len() == app.states[&bound_chat].messages().len(),
+        "only messages are indexed"
+    );
+
+    // A chat nobody bound shows nothing of it.
+    let other = app.chats.items()[1].id.clone();
+    app.select_chat(&other);
+    let screen = crate::ui::render_to_string(&mut app, 140, 60);
+    assert!(!screen.contains("what was the last build?"), "{screen}");
+}
+#[test]
+fn the_prompt_and_the_message_are_two_boxes_and_another_chat_gets_a_message_again() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let bound_chat = app
+        .chats
+        .items()
+        .iter()
+        .find(|chat| app.is_unread(chat))
+        .expect("demo has an unread chat")
+        .id
+        .clone();
+    let other_chat = app
+        .chats
+        .items()
+        .iter()
+        .find(|chat| chat.id != bound_chat)
+        .unwrap()
+        .id
+        .clone();
+    app.show_teams_tab();
+    app.select_chat(&bound_chat);
+    app.editor.set_text("Teams draft stays parked");
+
+    // The box is a prompt, and the message in progress is put by.
+    app.agent_on();
+    assert!(app.assistant_tab_active() && app.agent_on_here());
+    pump(&mut app, |app| {
+        app.agent_ready()
+            && app
+                .states
+                .get(&bound_chat)
+                .is_some_and(|state| state.loaded)
+    });
+    assert_eq!(app.editor.text(), "");
+    app.editor.set_text("a prompt in progress");
+    app.toggle_prompt_mode();
+    assert!(!app.assistant_tab_active());
+    assert_eq!(app.editor.text(), "Teams draft stays parked");
+    app.toggle_prompt_mode();
+    assert_eq!(app.editor.text(), "a prompt in progress");
+
+    // Another chat has no assistant: the box is a message again, and each draft is where it was left.
+    app.select_chat(&other_chat);
+    assert!(!app.assistant_tab_active());
+    assert!(!app.agent_on_here());
+    assert_eq!(app.boxes[&bound_chat].text, "Teams draft stays parked");
+    let old_fetch = Instant::now() - Duration::from_secs(600);
+    app.states
+        .get_mut(&bound_chat)
+        .unwrap()
+        .sched
+        .set_last(old_fetch);
+    app.on_tick();
+    assert_eq!(app.current.as_deref(), Some(other_chat.as_str()));
+    assert!(
+        app.states[&bound_chat].sched.last() > old_fetch,
+        "a chat with an assistant is quietly polled while another is open"
+    );
+
+    // Back in the chat the message is there, and Ctrl-G brings the prompt back too.
+    app.select_chat(&bound_chat);
+    assert_eq!(app.editor.text(), "Teams draft stays parked");
+    app.toggle_prompt_mode();
+    assert_eq!(app.editor.text(), "a prompt in progress");
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn off_hides_the_assistant_and_keeps_it_and_only_unbind_removes_it() {
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    ready_agent(&mut app);
+    let chat = bind_a_chat(&mut app);
+    say(&mut app, "what was the last build?");
+    let shown = |app: &mut App| {
+        app.show_teams_tab();
+        crate::ui::render_to_string(app, 140, 60).contains("what was the last build?")
+    };
+    assert!(shown(&mut app));
+
+    // Off: nothing of it is shown and the box is a message, but its conversation is kept.
+    app.agent_off();
+    assert!(!app.assistant_tab_active());
+    assert!(!app.agent_on_here());
+    assert!(!shown(&mut app));
+    assert_eq!(app.bound_agent_conversations(), std::slice::from_ref(&chat));
+    // On again: the same conversation is back, and nothing was lost.
+    app.agent_on();
+    assert!(app.agent_on_here());
+    assert!(shown(&mut app));
+
+    // Unbinding is the one thing that removes it.
+    app.agent_unbind();
+    assert!(!app.agent_on_here());
+    assert!(app.bound_agent_conversations().is_empty());
+    assert!(!shown(&mut app));
+}
+#[test]
+fn an_additional_bound_session_routes_confirmed_writes_and_replacement_cancels_its_pending_write() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    app.show_bound_agent_tab();
+    let session = app.active_agent_session_id().unwrap();
+    app.on_tick();
+    assert!(app.agent_ready());
+
+    let prepared = prepared_agent_send(&app, "demo-platform", "write from a bound session");
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    let _ = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
+    let write = age_agent_write_modal(&mut app);
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(result.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    let pending = prepared_agent_send(&app, "demo-platform", "cancel when replaced");
+    let (response, cancelled) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, pending, response);
+    assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
+    let cwd = if cfg!(windows) {
+        std::path::PathBuf::from("C:/agent-write-extra-replacement")
+    } else {
+        std::path::PathBuf::from("/agent-write-extra-replacement")
+    };
+    app.set_agent_link(
+        Box::new(crate::agent::scripted::ScriptedLink::new()),
+        crate::agent::Launch {
+            program: cwd.join("agent"),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+        },
+        cwd,
+        None,
+    );
+    assert!(mcp_tool_result_is_error(cancelled.try_recv().unwrap()));
+    assert!(matches!(app.overlay, Overlay::None));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn subject_commands_on_an_assistant_tab_update_the_parked_channel_box() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    app.show_teams_tab();
+    app.show_tab(crate::view::Tab::Teams);
+    pump(&mut app, |app| app.teams.loaded());
+    app.open_channel("demo-chan-releases", false);
+    pump(&mut app, |app| {
+        app.state().is_some_and(|state| state.loaded)
+    });
+    app.show_bound_agent_tab();
+    pump(&mut app, |app| app.agent_ready());
+    app.editor.set_text("an assistant prompt, not a post");
+
+    app.run_command(":subject 4.4 launch");
+    assert_eq!(
+        app.boxes["demo-chan-releases"].subject.as_deref(),
+        Some("4.4 launch")
+    );
+    assert_eq!(app.editor.text(), "an assistant prompt, not a post");
+    assert_eq!(app.subject, None, "the live subject is not the Teams box");
+    assert_eq!(
+        app.pending_subject(),
+        None,
+        "the pill is not shown on the agent"
+    );
+    app.run_command(":subject");
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(message, _, _)| message.contains("4.4 launch"))
+    );
+    app.run_command(":subject -");
+    assert!(
+        !app.boxes.contains_key("demo-chan-releases"),
+        "clearing the only parked box state removes its empty entry"
+    );
+    assert_eq!(app.editor.text(), "an assistant prompt, not a post");
+    app.run_command(":subject Quarterly update");
+    app.show_teams_tab();
+    assert_eq!(app.editor.text(), "");
+    assert_eq!(app.pending_subject(), Some("Quarterly update"));
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn assistant_tabs_preserve_parked_edits_and_replies_and_route_the_delayed_edit_result() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let chat_id = app.chats.items()[0].id.clone();
+    app.show_teams_tab();
+    app.select_chat(&chat_id);
+    pump(&mut app, |app| {
+        app.state().is_some_and(|state| state.loaded)
+    });
+
+    app.editor.set_text("original message");
+    app.send();
+    pump(&mut app, |app| app.sending == 0);
+    app.editor.set_text("draft to keep");
+    select_last_message(&mut app);
+    press(&mut app, KeyCode::F(4), KeyModifiers::NONE);
+    assert!(app.is_editing());
+    app.editor.set_text("edited copy");
+    app.finish_edit();
+    assert!(
+        app.is_editing(),
+        "the edit stays active while its result is pending"
+    );
+
+    app.show_agent_tab();
+    app.editor.set_text("assistant prompt");
+    assert!(app.boxes[&chat_id].editing.is_some());
+    app.on_tick();
+    assert_eq!(app.editor.text(), "assistant prompt");
+    assert!(app.boxes[&chat_id].editing.is_none());
+    assert_eq!(app.boxes[&chat_id].text, "draft to keep");
+
+    app.show_teams_tab();
+    assert_eq!(app.editor.text(), "draft to keep");
+    assert!(!app.is_editing());
+    assert!(last_message(&app).body.contains("edited copy"));
+
+    select_last_message(&mut app);
+    app.reply_to_selected();
+    let reply_target = app.reply_target_id().unwrap().to_owned();
+    app.editor.set_text("reply draft");
+    app.show_agent_tab();
+    assert_eq!(app.boxes[&chat_id].text, "reply draft");
+    assert_eq!(
+        app.boxes[&chat_id]
+            .replying
+            .as_ref()
+            .map(|reply| reply.target.id.as_str()),
+        Some(reply_target.as_str())
+    );
+    app.editor.set_text("assistant prompt remains");
+
+    let other_chat = app
+        .chats
+        .items()
+        .iter()
+        .find(|chat| chat.id != chat_id)
+        .unwrap()
+        .id
+        .clone();
+    app.select_chat(&other_chat);
+    assert!(
+        !app.assistant_tab_active(),
+        "another chat gets a message box"
+    );
+    assert!(app.editor.is_empty());
+    app.select_chat(&chat_id);
+    assert_eq!(app.editor.text(), "reply draft");
+    assert!(app.is_replying());
+    assert_eq!(app.reply_target_id(), Some(reply_target.as_str()));
+
+    app.show_agent_tab();
+    app.editor.set_text("not a Teams message");
+    let sent_before = sent.lock().unwrap().len();
+    app.send();
+    assert_eq!(app.editor.text(), "not a Teams message");
+    assert_eq!(sent.lock().unwrap().len(), sent_before);
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn the_assistants_prompts_and_replies_can_be_selected_copied_and_a_prompt_put_back_but_not_replied_to()
+ {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let chat = app.chats.items()[0].id.clone();
+    app.show_teams_tab();
+    app.select_chat(&chat);
+    pump(&mut app, |app| {
+        app.state().is_some_and(|state| state.loaded)
+    });
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    say(&mut app, "what was the last build?");
+    app.show_teams_tab();
+    crate::ui::render_to_string(&mut app, 140, 60);
+    app.focus = Focus::Messages;
+
+    // From the end, going up: the reply, then the prompt, then the messages that came before.
+    app.goto_msg(true);
+    let selected = |app: &App| app.state().unwrap().selected_item().cloned();
+    let reply = selected(&app).expect("the last place is the assistant's reply");
+    assert!(!reply.prompt, "{reply:?}");
+    app.move_msg(-1);
+    let prompt = selected(&app).expect("then its prompt");
+    assert!(
+        prompt.prompt && prompt.text == "what was the last build?",
+        "{prompt:?}"
+    );
+    assert!(prompt.end < reply.start);
+    app.move_msg(-1);
+    assert!(
+        selected(&app).is_none(),
+        "then the last message of the chat"
+    );
+    assert!(app.selected_msg().is_some());
+    app.move_msg(1);
+    assert_eq!(selected(&app), Some(prompt.clone()), "and back down again");
+
+    // Copying gives what it said; a message action does not apply to it.
+    app.yank_selected();
+    assert_eq!(app.last_yank.as_deref(), Some("what was the last build?"));
+    assert!(app.selected_msg().is_none());
+    app.reply_to_selected();
+    assert!(!app.is_replying());
+    app.move_msg(1);
+    app.edit_selected();
+    let status = app.status.as_ref().map_or("", |(text, ..)| text.as_str());
+    assert!(status.contains("cannot be edited"), "{status}");
+
+    // A prompt goes back in the prompt box to be changed and sent again.
+    app.move_msg(-1);
+    assert!(selected(&app).is_some_and(|item| item.prompt));
+    app.edit_selected();
+    assert!(app.assistant_tab_active(), "the box is a prompt");
+    assert_eq!(app.editor.text(), "what was the last build?");
+    assert_eq!(app.focus, Focus::Editor);
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn editing_or_replying_to_a_sent_message_always_makes_the_box_a_message_never_a_prompt() {
+    let (mut app, _sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let chat_id = app.chats.items()[0].id.clone();
+    app.show_teams_tab();
+    app.select_chat(&chat_id);
+    pump(&mut app, |app| {
+        app.state().is_some_and(|state| state.loaded)
+    });
+    app.editor.set_text("original message");
+    app.send();
+    pump(&mut app, |app| app.sending == 0);
+
+    // In a chat being prompted, F4 on the sent message turns the box into an edit of it, a message.
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    assert!(app.assistant_tab_active());
+    select_last_message(&mut app);
+    press(&mut app, KeyCode::F(4), KeyModifiers::NONE);
+    assert!(!app.assistant_tab_active(), "an edit is never a prompt");
+    assert!(app.is_editing());
+    app.editor.set_text("edited copy");
+    // Ctrl-S sends from any box: here it must save the edit, and the assistant must hear nothing.
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let session = app.bound_session_of(&chat_id).unwrap();
+    assert!(
+        app.agent.as_ref().unwrap().additional_sessions[&session]
+            .transcript
+            .rows()
+            .is_empty(),
+        "nothing went to the assistant"
+    );
+    pump(&mut app, |app| !app.is_editing());
+    assert!(last_message(&app).body.contains("edited copy"));
+
+    // The same for a reply.
+    app.agent_on();
+    assert!(app.assistant_tab_active());
+    select_last_message(&mut app);
+    app.reply_to_selected();
+    assert!(!app.assistant_tab_active(), "a reply is never a prompt");
+    assert!(app.is_replying());
+    app.shutdown_agent(Duration::from_millis(50));
+}
+
+#[test]
+fn delayed_refused_send_restores_the_parked_teams_box_not_the_agent_composer() {
+    let (mut app, sent) =
+        agent_write_app_with_send_failure(crate::settings::AssistantConfirm::Always, Some(403));
+    let chat_id = app.chats.items()[0].id.clone();
+    app.show_teams_tab();
+    app.select_chat(&chat_id);
+    app.editor.set_text("restore this refused message");
+    app.send();
+    assert_eq!(app.sending, 1);
+
+    app.show_agent_tab();
+    app.editor.set_text("keep this assistant prompt");
+    app.send();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    app.on_tick();
+
+    assert_eq!(app.sending, 0);
+    assert_eq!(app.editor.text(), "keep this assistant prompt");
+    assert_eq!(app.boxes[&chat_id].text, "restore this refused message");
+    assert!(
+        app.states[&chat_id]
+            .messages()
+            .iter()
+            .all(|message| !message.id.starts_with("local-")),
+        "a refused send is removed from the transcript when its parked box can receive it"
+    );
+    app.shutdown_agent(Duration::from_millis(50));
 }
 
 /// Tick until `until` holds. Background work runs on the calling thread in tests, so a handful of ticks is enough
@@ -825,6 +4598,28 @@ fn pasted_text_goes_where_typing_would() {
     app.overlay = Overlay::None;
     app.on_paste("hello");
     assert_eq!(app.editor.text(), "hello");
+}
+
+#[test]
+fn command_and_filter_pastes_keep_only_a_bounded_utf8_first_line() {
+    let oversized = format!(
+        "{}é\nignored second line",
+        "x".repeat(super::input::MAX_COMMAND_FILTER_BYTES - 1)
+    );
+    let expected = "x".repeat(super::input::MAX_COMMAND_FILTER_BYTES - 1);
+    let mut app = app();
+
+    app.cmdline = Some(String::new());
+    app.on_paste(&oversized);
+    assert_eq!(app.cmdline.as_deref(), Some(expected.as_str()));
+    assert!(app.cmdline.as_ref().unwrap().len() <= super::input::MAX_COMMAND_FILTER_BYTES);
+
+    app.cmdline = None;
+    app.filtering = true;
+    app.filter.clear();
+    app.on_paste(&oversized);
+    assert_eq!(app.filter, expected);
+    assert!(app.filter.len() <= super::input::MAX_COMMAND_FILTER_BYTES);
 }
 
 fn image_message(n: usize) -> Msg {
@@ -6441,4 +10236,5 @@ mod gfx;
 mod lanes;
 mod posting;
 mod search;
+mod settings_dialog;
 mod teams;

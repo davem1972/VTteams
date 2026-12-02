@@ -378,6 +378,7 @@ impl<W: Write> Display<W> {
 
     /// Draw one frame of `app` and write it: one write and one flush, or nothing if nothing changed.
     pub fn frame(&mut self, app: &mut App, shape: CursorShape) -> std::io::Result<Sent> {
+        app.begin_agent_permission_frame();
         let mut parts = FrameParts::default();
         if self.redraw {
             self.redraw = false;
@@ -431,6 +432,9 @@ impl<W: Write> Display<W> {
         self.cells.borrow_mut().clear();
         if self.frame.is_empty() {
             self.keep_small();
+            app.agent_permission_frame_succeeded();
+            // No bytes changed, so the already displayed frame still shows these exact preview rows.
+            app.agent_write_frame_succeeded();
             return Ok(Sent { bytes: 0, parts });
         }
 
@@ -452,6 +456,9 @@ impl<W: Write> Display<W> {
                         self.pictures.showing()
                     );
                 }
+                // Record review proof only after the complete frame write and flush succeeded.
+                app.agent_permission_frame_succeeded();
+                app.agent_write_frame_succeeded();
                 Ok(Sent { bytes, parts })
             }
             Err(e) => {

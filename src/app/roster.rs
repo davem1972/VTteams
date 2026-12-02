@@ -101,7 +101,7 @@ impl App {
     pub fn mention_candidates(&self) -> Cow<'_, [Member]> {
         if self.current_channel().is_some() {
             return Cow::Owned(
-                self.channel_posters()
+                self.channel_posters_for(self.current.as_deref().unwrap_or_default())
                     .into_iter()
                     .map(|m| Member {
                         not_in_directory: false,
@@ -117,12 +117,41 @@ impl App {
         }
     }
 
-    /// The distinct people who have posted in the open channel's loaded messages, the most recent poster first: not
+    /// Mention candidates for a tool-selected conversation, independent of the visible chat.
+    pub fn mention_candidates_for(&self, conversation: &str) -> Cow<'_, [Member]> {
+        if self.teams.channel(conversation).is_some()
+            || self
+                .current_channel()
+                .is_some_and(|channel| channel.id == conversation)
+        {
+            return Cow::Owned(
+                self.channel_posters_for(conversation)
+                    .into_iter()
+                    .map(|member| Member {
+                        not_in_directory: false,
+                        name: crate::convert::mention_name(&member.name),
+                        ..member
+                    })
+                    .collect(),
+            );
+        }
+        match self
+            .chats
+            .items()
+            .iter()
+            .find(|chat| chat.id == conversation)
+        {
+            Some(chat) => tidy_names(self.attendees(chat)),
+            None => Cow::Borrowed(&[]),
+        }
+    }
+
+    /// The distinct people who have posted in a channel's loaded messages, the most recent poster first: not
     /// you, nobody who is only in a system event or a deleted message, nobody with no name. At most
     /// [`MAX_POSTERS`]. Worked out from the messages each time it is asked (only while an `@` is being typed).
-    fn channel_posters(&self) -> Vec<Member> {
+    fn channel_posters_for(&self, conversation: &str) -> Vec<Member> {
         let me = self.me_id();
-        let Some(state) = self.state() else {
+        let Some(state) = self.states.get(conversation) else {
             return Vec::new();
         };
         // The newest message of each sender, which also gives the name as it stands now.

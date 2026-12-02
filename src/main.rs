@@ -1,8 +1,12 @@
+mod agent;
+mod agent_layout;
 mod app;
+mod assistant_state;
 mod banner;
 mod bell;
 mod cache;
 mod cadence;
+mod chat_settings;
 mod clipboard;
 mod config;
 mod convert;
@@ -11,6 +15,7 @@ mod diag;
 mod editor;
 mod emoji;
 mod fence;
+mod form;
 mod gfx;
 mod highlight;
 mod hyperlink;
@@ -35,6 +40,7 @@ mod vault;
 mod view;
 mod workers;
 
+use agent::{AcpLink, AgentGuardSignal, Launch, McpServer};
 use app::{App, describe};
 use clipboard::Clipboard as _;
 use editor::Mode;
@@ -46,6 +52,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use teams_client::Backend;
@@ -104,6 +112,15 @@ OPTIONS:
                             readable by anything running as you (for a computer with no credential store)   [env VTTEAMS_CREDENTIALS]
     --cache <MODE>          on (default) or off: keep an encrypted copy of the chat and teams lists so they appear at once at
                             start-up (never any message text; off also deletes it)   [env VTTEAMS_CACHE]
+    --assistant <MODE>      off (default) or on: enable the local ACP assistant; it may pass chat text to its provider
+                            [env VTTEAMS_ASSISTANT]
+    --assistant-cwd <PATH>  absolute assistant working directory; overrides the selected profile's cwd
+                            [env VTTEAMS_ASSISTANT_CWD]
+    --assistant-profile <NAME>
+                            named profile in config.toml; overrides VTTEAMS_ASSISTANT_PROFILE
+    --assistant-confirm <MODE>
+                            always (default; confirm each Teams write) or session (remember approval per session and
+                            conversation for link-free writes; links always ask again)   [env VTTEAMS_ASSISTANT_CONFIRM]
     --record-shapes <DIR>   write the structure of every API exchange (content masked, secrets redacted) to DIR,
                             to show what a service really sends   [env VTTEAMS_RECORD_SHAPES]
     --log-headers <NAMES>   log the response headers whose names match, one line per response, to find out what a
@@ -123,7 +140,7 @@ OPTIONS:
 
 Most options can also be set in config.toml (run `vtteams config init` for a commented starter file, `vtteams config` to see
 what is in effect): --backend, --keymap, --enter, --images, --cell-pixels, --clipboard, --favorites, --max-chats, --push, --activity, --away-after, --bell, --presence, --title, --hyperlinks, --credentials, --cache, --log, --browser,
---client-id and --tenant. A flag beats its VTTEAMS_* variable, which beats the file, which beats the default.
+--assistant, --assistant-cwd, --assistant-profile, --assistant-confirm, --client-id and --tenant. A flag beats its VTTEAMS_* variable, which beats the file, which beats the default.
 
 NON-INTERACTIVE (for scripts and checks):
     --dump                  render one frame as plain text to stdout and exit
@@ -160,6 +177,10 @@ struct Args {
     hyperlinks: Option<String>,
     credentials: Option<String>,
     cache: Option<String>,
+    assistant: Option<String>,
+    assistant_cwd: Option<String>,
+    assistant_profile: Option<String>,
+    assistant_confirm: Option<String>,
     config: Option<String>,
     config_init: bool,
     record_shapes: Option<String>,
@@ -261,6 +282,10 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
             "--away-after" => args.away_after = Some(value(&mut it, &flag)?),
             "--credentials" => args.credentials = Some(value(&mut it, &flag)?),
             "--cache" => args.cache = Some(value(&mut it, &flag)?),
+            "--assistant" => args.assistant = Some(value(&mut it, &flag)?),
+            "--assistant-cwd" => args.assistant_cwd = Some(value(&mut it, &flag)?),
+            "--assistant-profile" => args.assistant_profile = Some(value(&mut it, &flag)?),
+            "--assistant-confirm" => args.assistant_confirm = Some(value(&mut it, &flag)?),
             other => return Err(format!("unknown option {other} (try --help)")),
         }
     }
@@ -301,8 +326,336 @@ impl Args {
         add("hyperlinks", &self.hyperlinks, "--hyperlinks");
         add("credentials", &self.credentials, "--credentials");
         add("cache", &self.cache, "--cache");
+        add("assistant", &self.assistant, "--assistant");
+        add("assistant_cwd", &self.assistant_cwd, "--assistant-cwd");
+        add(
+            "assistant_profile",
+            &self.assistant_profile,
+            "--assistant-profile",
+        );
+        add(
+            "assistant_confirm",
+            &self.assistant_confirm,
+            "--assistant-confirm",
+        );
         out
     }
+}
+
+#[derive(Debug)]
+struct AssistantCommand {
+    launch: Launch,
+    session_cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    profile: String,
+}
+
+fn assistant_enabled_for_run(enabled: bool, demo: bool, dump: bool) -> bool {
+    enabled && !demo && !dump
+}
+
+fn resolve_assistant_executable(
+    command: &str,
+    path_value: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let requested = PathBuf::from(command);
+    if requested.is_absolute() {
+        return requested
+            .is_file()
+            .then_some(requested.clone())
+            .ok_or_else(|| "the configured executable is not a file".to_owned());
+    }
+    if requested.components().count() != 1 || command.is_empty() {
+        return Err(
+            "argv0 must be an absolute executable path or a command name resolved through PATH"
+                .to_owned(),
+        );
+    }
+    let path_value =
+        path_value.ok_or("PATH is not set, so the configured executable cannot be resolved")?;
+    for directory in std::env::split_paths(path_value).filter(|directory| directory.is_absolute()) {
+        let candidate = directory.join(&requested);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        for extension in [".exe", ".com"] {
+            let mut extended = requested.as_os_str().to_os_string();
+            extended.push(extension);
+            let candidate = directory.join(extended);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("the configured executable was not found in absolute PATH entries".to_owned())
+}
+
+fn resolve_assistant_command_from_config(
+    settings: &settings::Settings,
+    config_path: &Path,
+    path_value: Option<&OsStr>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<AssistantCommand>, String> {
+    if !settings.assistant {
+        return Ok(None);
+    }
+    let Some(profile) = settings.assistant_profile.as_deref() else {
+        return Ok(None);
+    };
+    resolve_profile_command_from(settings, config_path, profile, path_value, env).map(Some)
+}
+
+fn profile_error(path: &Path, profile: &str, field: &str, detail: &str) -> String {
+    format!(
+        "{}: assistant profile '{profile}' {field}: {detail}",
+        path.display()
+    )
+}
+
+fn valid_environment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn resolve_profile_command_from(
+    settings: &settings::Settings,
+    config_path: &Path,
+    profile_name: &str,
+    path_value: Option<&OsStr>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<AssistantCommand, String> {
+    let profile = settings
+        .assistant_profiles
+        .get(profile_name)
+        .ok_or_else(|| profile_error(config_path, profile_name, "profile", "does not exist"))?;
+    let Some(program) = profile.command.first() else {
+        return Err(profile_error(
+            config_path,
+            profile_name,
+            "command",
+            "must contain an executable and may contain separate arguments",
+        ));
+    };
+    if program.is_empty() || profile.command.iter().any(|arg| arg.contains('\0')) {
+        return Err(profile_error(
+            config_path,
+            profile_name,
+            "command",
+            "entries must contain no NUL characters and argv0 must not be empty",
+        ));
+    }
+    let cwd = settings
+        .assistant_cwd
+        .clone()
+        .or_else(|| profile.cwd.as_deref().map(PathBuf::from))
+        .ok_or_else(|| {
+            profile_error(
+                config_path,
+                profile_name,
+                "cwd",
+                "set an absolute path or use assistant_cwd",
+            )
+        })?;
+    if !cwd.is_absolute() {
+        return Err(profile_error(
+            config_path,
+            profile_name,
+            "cwd",
+            "must be an absolute path",
+        ));
+    }
+    let command = resolve_assistant_executable(program, path_value)
+        .map_err(|error| profile_error(config_path, profile_name, "command", &error))?;
+    let args = profile.command.iter().skip(1).map(OsString::from).collect();
+    let model = session_option(config_path, profile_name, "model", profile.model.as_deref())?;
+    let effort = session_option(
+        config_path,
+        profile_name,
+        "effort",
+        profile.effort.as_deref(),
+    )?;
+    let mode = session_option(config_path, profile_name, "mode", profile.mode.as_deref())?;
+
+    let mut servers = Vec::new();
+    let mut server_names = std::collections::HashSet::new();
+    for name in &profile.mcp_servers {
+        if name.trim().is_empty()
+            || name.chars().any(char::is_control)
+            || name.chars().any(char::is_whitespace)
+        {
+            return Err(profile_error(
+                config_path,
+                profile_name,
+                "mcp_servers",
+                "server names must be non-empty and contain no whitespace or control characters",
+            ));
+        }
+        if name == "vtteams" {
+            return Err(profile_error(
+                config_path,
+                profile_name,
+                "mcp_servers",
+                "'vtteams' is reserved for the built-in Teams tools",
+            ));
+        }
+        if !server_names.insert(name) {
+            return Err(profile_error(
+                config_path,
+                profile_name,
+                "mcp_servers",
+                &format!("server '{name}' is listed more than once"),
+            ));
+        }
+        let server = settings.assistant_mcp_servers.get(name).ok_or_else(|| {
+            profile_error(
+                config_path,
+                profile_name,
+                "mcp_servers",
+                &format!("no definition exists for '{name}'"),
+            )
+        })?;
+        if server.command.is_empty()
+            || server.command.contains('\0')
+            || server.args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(profile_error(
+                config_path,
+                profile_name,
+                &format!("MCP server '{name}'"),
+                "command and arguments must contain no NUL characters and command must not be empty",
+            ));
+        }
+        let executable =
+            resolve_assistant_executable(&server.command, path_value).map_err(|error| {
+                profile_error(
+                    config_path,
+                    profile_name,
+                    &format!("MCP server '{name}' command"),
+                    &error,
+                )
+            })?;
+        let mut server_env = Vec::new();
+        let mut env_names = std::collections::HashSet::new();
+        for env_name in &server.env {
+            if !valid_environment_name(env_name) {
+                return Err(profile_error(
+                    config_path,
+                    profile_name,
+                    &format!("MCP server '{name}' environment"),
+                    &format!("'{env_name}' is not a valid environment variable name"),
+                ));
+            }
+            if !env_names.insert(env_name) {
+                return Err(profile_error(
+                    config_path,
+                    profile_name,
+                    &format!("MCP server '{name}' environment"),
+                    &format!("'{env_name}' is listed more than once"),
+                ));
+            }
+            let value = env(env_name)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    profile_error(
+                        config_path,
+                        profile_name,
+                        &format!("MCP server '{name}' environment"),
+                        &format!("environment variable '{env_name}' is not set or is empty"),
+                    )
+                })?;
+            if value.contains('\0') {
+                return Err(profile_error(
+                    config_path,
+                    profile_name,
+                    &format!("MCP server '{name}' environment"),
+                    &format!("environment variable '{env_name}' contains a NUL character"),
+                ));
+            }
+            server_env.push((OsString::from(env_name), OsString::from(value)));
+        }
+        servers.push(McpServer {
+            name: name.clone(),
+            command: executable,
+            args: server.args.iter().map(OsString::from).collect(),
+            env: server_env,
+        });
+    }
+    Ok(AssistantCommand {
+        launch: Launch {
+            program: command,
+            args,
+            cwd: cwd.clone(),
+        },
+        session_cwd: cwd,
+        mcp_servers: servers,
+        model,
+        effort,
+        mode,
+        profile: profile_name.to_owned(),
+    })
+}
+
+/// A profile's `model`, `effort` or `mode`: a short name the agent understands, so no control characters and not blank.
+fn session_option(
+    config_path: &Path,
+    profile: &str,
+    field: &str,
+    value: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 64 || value.chars().any(char::is_control) {
+        return Err(profile_error(
+            config_path,
+            profile,
+            field,
+            "must be a name of 1 to 64 characters with no control characters; leave it out to keep the agent's default",
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn resolve_assistant_command(
+    settings: &settings::Settings,
+    config_path: &Path,
+) -> Result<Option<AssistantCommand>, String> {
+    resolve_assistant_command_from_config(
+        settings,
+        config_path,
+        std::env::var_os("PATH").as_deref(),
+        &|name| std::env::var(name).ok(),
+    )
+}
+
+fn describe_assistant_command(command: &AssistantCommand) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("assistant profile: {}", command.profile));
+    let servers = std::iter::once("vtteams".to_owned())
+        .chain(command.mcp_servers.iter().map(|server| server.name.clone()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(format!("assistant MCP servers: {servers}"));
+    lines.push(format!(
+        "assistant model: {}; effort: {}; mode: {}",
+        command.model.as_deref().unwrap_or("(the agent's default)"),
+        command.effort.as_deref().unwrap_or("(the agent's default)"),
+        command.mode.as_deref().unwrap_or("(the agent's default)")
+    ));
+    lines.push(format!(
+        "assistant command: {} ({} argument(s))",
+        command.launch.program.display(),
+        command.launch.args.len()
+    ));
+    lines.join("\n")
 }
 
 /// `vtteams 0.1.0 (v0.1.0-3-gabc1234)`: the package version, and the commit it was built from (see `build.rs`).
@@ -314,7 +667,21 @@ fn version_line() -> String {
     )
 }
 
+/// Sanitize untrusted text immediately before it is written to a terminal-facing output.
+fn clean_terminal_output(text: &str) -> String {
+    teams_client::clean(text)
+}
+
 fn main() {
+    let mut argv = std::env::args_os().skip(1);
+    if argv.next().as_deref() == Some(OsStr::new("--mcp-bridge")) {
+        let code = if argv.next().is_none() && agent::mcp::bridge_stdio().is_ok() {
+            0
+        } else {
+            2
+        };
+        std::process::exit(code);
+    }
     let args = match parse_args() {
         Ok(Command::Run(a)) => *a,
         Ok(Command::Help) => {
@@ -326,23 +693,23 @@ fn main() {
             return;
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("{}", clean_terminal_output(&format!("error: {e}")));
             std::process::exit(2);
         }
     };
     let code = match run(args) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("{}", clean_terminal_output(&format!("error: {e}")));
             1
         }
     };
-    // Background worker and task threads (chat/image polling, browser launches, the clipboard helper) are never
-    // joined (`Workers::submit`, `App::spawn_call`/`spawn_task`): they are expected to be cut off by process exit,
-    // not waited for. Returning normally from `main` instead makes the Rust runtime (and, on Windows, `ExitProcess`)
+    // Workers get only their bounded join window; a worker blocked in a backend call and detached task threads may
+    // remain active. Returning normally from `main` instead makes the Rust runtime (and, on Windows, `ExitProcess`)
     // wait for those threads to reach a safe point, which can hang or get the process killed abnormally by whatever
     // is watching it (`cargo run` then reports an unrelated-looking exit code) if one is blocked inside a network
-    // call. `process::exit` tears the process down immediately instead.
+    // call. Request termination of tracked sign-in browsers before `process::exit` skips their destructors.
+    teams_client::teams::shutdown_browser_sign_in();
     std::process::exit(code);
 }
 
@@ -352,30 +719,59 @@ fn config_command(args: &Args) -> Result<(), String> {
     if args.config_init {
         config::write_starter(&path)?;
         println!(
-            "wrote {}; every setting in it is commented out",
-            path.display()
+            "{}",
+            clean_terminal_output(&format!(
+                "wrote {}; every setting in it is commented out",
+                path.display()
+            ))
         );
         return Ok(());
     }
     let loaded = config::load(&args.flags(), args.config.clone())?;
     println!(
-        "settings file: {} ({})",
-        path.display(),
-        if loaded.found {
-            "found"
-        } else {
-            "not found; `vtteams config init` writes a starter file"
-        }
+        "{}",
+        clean_terminal_output(&format!(
+            "settings file: {} ({})",
+            path.display(),
+            if loaded.found {
+                "found"
+            } else {
+                "not found; `vtteams config init` writes a starter file"
+            }
+        ))
     );
     println!();
-    print!("{}", loaded.settings.describe("settings file"));
+    print!(
+        "{}",
+        clean_terminal_output(&loaded.settings.describe("settings file"))
+    );
     println!();
+    if assistant_enabled_for_run(loaded.settings.assistant, args.demo, args.dump) {
+        match resolve_assistant_command(&loaded.settings, &loaded.path) {
+            Ok(Some(command)) => println!(
+                "{}",
+                clean_terminal_output(&describe_assistant_command(&command))
+            ),
+            Ok(None) => println!("assistant command: no profile selected; no process will start"),
+            Err(error) => println!(
+                "{}",
+                clean_terminal_output(&format!("assistant command: unavailable ({error})"))
+            ),
+        }
+        println!();
+    } else if loaded.settings.assistant && (args.demo || args.dump) {
+        println!("assistant command: disabled for --demo/--dump");
+        println!();
+    }
     if !loaded.settings.credentials.encrypts() {
         let dir = config::config_dir().map_or_else(|e| e, |d| d.display().to_string());
         println!(
-            "note: credentials = file keeps your sign-in as readable text in {dir}, which anything running as you, and \
-             anyone with a copy of that folder, can read. The cache is only kept when the credential store works \
-             (it is never written as readable text)."
+            "{}",
+            clean_terminal_output(&format!(
+                "note: credentials = file keeps your sign-in as readable text in {dir}, which anything running as you, and \
+                 anyone with a copy of that folder, can read. The cache is only kept when the credential store works \
+                 (it is never written as readable text)."
+            ))
         );
         println!();
     }
@@ -408,7 +804,12 @@ fn run(args: Args) -> Result<(), String> {
     let log_file = match diag::init(level) {
         Ok(path) => path,
         Err(why) => {
-            eprintln!("warning: no log file ({why}); continuing without one");
+            eprintln!(
+                "{}",
+                clean_terminal_output(&format!(
+                    "warning: no log file ({why}); continuing without one"
+                ))
+            );
             None
         }
     };
@@ -440,8 +841,11 @@ fn run(args: Args) -> Result<(), String> {
     };
     if let Some(r) = &recorder {
         eprintln!(
-            "recording the shape of API exchanges to {} (content is masked, secrets are redacted)",
-            r.dir().display()
+            "{}",
+            clean_terminal_output(&format!(
+                "recording the shape of API exchanges to {} (content is masked, secrets are redacted)",
+                r.dir().display()
+            ))
         );
     }
     // The demo makes no HTTP requests either.
@@ -494,9 +898,12 @@ fn run(args: Args) -> Result<(), String> {
         };
         if login {
             println!(
-                "signed in as {}; session cached at {}",
-                session.display_name(),
-                credentials.path.display()
+                "{}",
+                clean_terminal_output(&format!(
+                    "signed in as {}; session cached at {}",
+                    session.display_name(),
+                    credentials.path.display()
+                ))
             );
             return Ok(());
         }
@@ -550,7 +957,13 @@ fn run(args: Args) -> Result<(), String> {
             }
         };
         if login {
-            println!("signed in; token cached at {}", credentials.path.display());
+            println!(
+                "{}",
+                clean_terminal_output(&format!(
+                    "signed in; token cached at {}",
+                    credentials.path.display()
+                ))
+            );
             return Ok(());
         }
         account = tokens.user_id();
@@ -568,6 +981,52 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     let mut app = App::new(backend);
+    app.set_assistant_confirm(settings.assistant_confirm);
+    if assistant_enabled_for_run(settings.assistant, args.demo, args.dump) {
+        match resolve_assistant_command(settings, &loaded.path) {
+            Ok(Some(command)) => {
+                app.set_assistant_mcp_servers(command.mcp_servers);
+                app.set_assistant_session_options(command.model, command.effort, command.mode);
+                // The tabs of this run are remembered next to the start-up cache. `credentials = file` does not disable
+                // an available vault key provider, and a missing provider selects plaintext only when no sealed state
+                // exists and its absence can be confirmed.
+                if let Ok(dir) = config::cache_dir() {
+                    let state = assistant_state::saved_session_store_with_status(
+                        &dir,
+                        vault.keys.clone(),
+                        vault.key_error.as_deref(),
+                    );
+                    if let Some(notice) = state.notice {
+                        app.set_startup_notice(notice);
+                    }
+                    app.set_assistant_state(state.store, command.profile.clone());
+                }
+                match AcpLink::spawn() {
+                    Ok(link) => {
+                        let signal = link.guard_signal();
+                        app.set_agent_link(
+                            Box::new(link),
+                            command.launch,
+                            command.session_cwd,
+                            Some(signal),
+                        );
+                    }
+                    Err(error) => app.set_status(
+                        clean_terminal_output(&format!("assistant did not start: {error}")),
+                        true,
+                    ),
+                }
+            }
+            Ok(None) => app.set_status(
+                "assistant is enabled, but no assistant_profile is selected in config.toml",
+                true,
+            ),
+            Err(error) => app.set_status(
+                clean_terminal_output(&format!("assistant did not start: {error}")),
+                true,
+            ),
+        }
+    }
     app.set_keymap(keymap);
     app.set_enter_sends(settings.enter_sends);
     app.pin_favorites = settings.pin_favorites;
@@ -623,7 +1082,7 @@ fn run(args: Args) -> Result<(), String> {
 fn tell_once(notes: &[String]) {
     for note in notes {
         log::warn!("{note}");
-        eprintln!("warning: {note}");
+        eprintln!("{}", clean_terminal_output(&format!("warning: {note}")));
     }
 }
 
@@ -659,10 +1118,13 @@ fn sign_in(auth: &GraphAuth) -> Result<GraphTokens, String> {
         let copied = clipboard::System::new().set(&prompt.user_code).is_ok();
         eprintln!();
         match &prompt.message {
-            Some(message) if !message.is_empty() => eprintln!("  {message}"),
+            Some(message) if !message.is_empty() => {
+                eprintln!("  {}", clean_terminal_output(message))
+            }
             _ => eprintln!(
                 "  To sign in, open  {}  and enter the code  {}",
-                prompt.verification_uri, prompt.user_code
+                clean_terminal_output(&prompt.verification_uri),
+                clean_terminal_output(&prompt.user_code)
             ),
         }
         if copied {
@@ -711,9 +1173,12 @@ fn restore_keys() {
     }
 }
 
-fn install_panic_hook() {
+fn install_panic_hook(agent_signal: Option<AgentGuardSignal>) {
     let restore_terminal_and_print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if let Some(signal) = &agent_signal {
+            signal.trigger();
+        }
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("<unnamed>");
         match info.location() {
@@ -750,7 +1215,8 @@ fn run_tui(
     ratatui::try_init().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let mut display = output::Display::new(output::TerminalOut::open())
         .map_err(|e| format!("cannot use the terminal: {e}"))?;
-    install_panic_hook();
+    install_panic_hook(app.agent_guard_signal());
+    app.start_agent();
     // Which graphics the terminal has, found out now, before the first key is read: what it answers is read here, by the
     // strict reader in `gfx::detect`, and is never seen by the key handler.
     let size = display.size().map_or((0, 0), |s| (s.width, s.height));
@@ -819,6 +1285,7 @@ fn run_tui(
     restore_keys();
     title::restore();
     ratatui::restore();
+    app.shutdown_agent(Duration::from_secs(2));
     result.map_err(|e| e.to_string())
 }
 
@@ -1111,7 +1578,7 @@ fn dump(mut app: App, args: &Args) -> Result<(), String> {
         println!("{}", ui::render_to_string(&mut app, w, h));
     }
     if let Some(e) = app.state().and_then(|s| s.error.clone()) {
-        eprintln!("note: {e}");
+        eprintln!("{}", clean_terminal_output(&format!("note: {e}")));
     }
     Ok(())
 }
@@ -1211,7 +1678,249 @@ mod tests {
         }
         assert_eq!(parse(&["--width", "1000"]).unwrap().width, Some(1000));
     }
+
+    #[test]
+    fn startup_error_output_cleans_rejected_setting_text() {
+        let rejected = "relative\u{1b}[2J".to_owned();
+        let env = |name: &str| (name == "VTTEAMS_ASSISTANT_CWD").then(|| rejected.clone());
+        let file = settings::FileValues::parse("").unwrap();
+        let error = settings::resolve(&[], &env, &file, "config.toml").unwrap_err();
+
+        assert!(
+            error.contains('\u{1b}'),
+            "resolution retains the original rejected value"
+        );
+        let output = clean_terminal_output(&format!("error: {error}"));
+        assert!(
+            !output.contains('\u{1b}'),
+            "startup diagnostics must not contain ESC: {output:?}"
+        );
+        assert!(output.contains("VTTEAMS_ASSISTANT_CWD") && output.contains("relative[2J"));
+    }
+
     use super::*;
+
+    fn assistant_settings(text: &str) -> settings::Settings {
+        let file = settings::FileValues::parse(text).unwrap();
+        settings::resolve(&[], &|_| None, &file, "config.toml").unwrap()
+    }
+
+    fn assistant_settings_with_env(
+        text: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> settings::Settings {
+        let file = settings::FileValues::parse(text).unwrap();
+        settings::resolve(&[], env, &file, "config.toml").unwrap()
+    }
+
+    #[test]
+    fn demo_and_dump_never_enable_assistant_launch() {
+        assert!(!assistant_enabled_for_run(true, true, false));
+        assert!(!assistant_enabled_for_run(true, false, true));
+        assert!(!assistant_enabled_for_run(false, false, false));
+        assert!(assistant_enabled_for_run(true, false, false));
+    }
+
+    #[test]
+    fn assistant_enabled_without_selected_profile_does_not_resolve_a_child() {
+        let settings = assistant_settings("assistant = \"on\"");
+        let result = resolve_assistant_command_from_config(
+            &settings,
+            Path::new("config.toml"),
+            None,
+            &|_| None,
+        )
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_profile_can_ask_for_a_model_and_an_effort_and_rejects_nonsense() {
+        let directory = testdir::TestDir::new("assistant-model");
+        let program = directory.join("agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        let config_path = directory.join("config.toml");
+        let program_toml = serde_json::to_string(&program.display().to_string()).unwrap();
+        let cwd_toml = serde_json::to_string(&directory.display().to_string()).unwrap();
+        let resolve = |extra: &str| {
+            let contents = format!(
+                "assistant = \"on\"\nassistant_profile = \"p\"\n\
+                 [assistant_profiles.p]\ncommand = [{program_toml}]\ncwd = {cwd_toml}\n{extra}\n"
+            );
+            let env = |_: &str| None;
+            let settings = assistant_settings_with_env(&contents, &env);
+            resolve_assistant_command_from_config(&settings, &config_path, None, &env)
+        };
+
+        let command = resolve("model = \" opus \"\neffort = \"high\"\nmode = \"default\"")
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.model.as_deref(), Some("opus"), "trimmed");
+        assert_eq!(command.effort.as_deref(), Some("high"));
+        assert_eq!(command.mode.as_deref(), Some("default"));
+        let command = resolve("").unwrap().unwrap();
+        assert_eq!(
+            (command.model, command.effort, command.mode),
+            (None, None, None)
+        );
+
+        for bad in [
+            "model = \"\"",
+            "model = \"   \"",
+            "effort = \"a\\nb\"",
+            "model = \"x\"\neffort = \"\"",
+            "mode = \"\"",
+            "mode = \"a\\u001bb\"",
+        ] {
+            let error = resolve(bad).unwrap_err();
+            assert!(error.contains("assistant profile 'p'"), "{bad}: {error}");
+        }
+        let error = resolve(&format!("model = \"{}\"", "m".repeat(65))).unwrap_err();
+        assert!(error.contains("model"), "{error}");
+    }
+
+    #[test]
+    fn named_profile_resolves_argv_and_mcp_servers_with_only_named_environment_values() {
+        let directory = testdir::TestDir::new("assistant-profile");
+        let program = directory.join("agent");
+        let server_program = directory.join("docs-server");
+        std::fs::write(&program, "fixture executable").unwrap();
+        std::fs::write(&server_program, "fixture server").unwrap();
+        let config_path = directory.join("config.toml");
+        let configured_cwd = directory.join("configured");
+        let override_cwd = directory.join("override");
+        let program_toml = serde_json::to_string(&program.display().to_string()).unwrap();
+        let server_toml = serde_json::to_string(&server_program.display().to_string()).unwrap();
+        let configured_cwd_toml =
+            serde_json::to_string(&configured_cwd.display().to_string()).unwrap();
+        let override_cwd_toml = serde_json::to_string(&override_cwd.display().to_string()).unwrap();
+        let contents = format!(
+            "assistant = \"on\"\nassistant_profile = \"grok\"\nassistant_cwd = {override_cwd_toml}\n\
+             [assistant_profiles.grok]\ncommand = [{program_toml}, \"--model\", \"fast\"]\n\
+             cwd = {configured_cwd_toml}\nmcp_servers = [\"docs\"]\n\
+             [assistant_mcp_servers.docs]\ncommand = {server_toml}\nargs = [\"--stdio\"]\nenv = [\"DOCS_TOKEN\"]\n"
+        );
+        let env = |name: &str| (name == "DOCS_TOKEN").then(|| "secret-value".to_owned());
+        let settings = assistant_settings_with_env(&contents, &env);
+        let command = resolve_assistant_command_from_config(&settings, &config_path, None, &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.launch.program, program);
+        assert_eq!(
+            command.launch.args,
+            [OsString::from("--model"), OsString::from("fast")]
+        );
+        assert_eq!(command.launch.cwd, override_cwd);
+        assert_eq!(command.profile, "grok");
+        assert_eq!(command.mcp_servers.len(), 1);
+        assert_eq!(command.mcp_servers[0].name, "docs");
+        assert_eq!(command.mcp_servers[0].command, server_program);
+        assert_eq!(command.mcp_servers[0].args, [OsString::from("--stdio")]);
+        assert_eq!(
+            command.mcp_servers[0].env,
+            [(OsString::from("DOCS_TOKEN"), OsString::from("secret-value"))]
+        );
+        let display = describe_assistant_command(&command);
+        assert!(display.contains("assistant profile: grok"));
+        assert!(display.contains("assistant MCP servers: vtteams, docs"));
+        assert!(!display.contains("secret-value"), "{display}");
+    }
+
+    #[test]
+    fn named_profiles_reject_empty_argv_relative_cwd_and_missing_server_environment() {
+        let directory = testdir::TestDir::new("assistant-profile-invalid");
+        let program = directory.join("agent");
+        let server_program = directory.join("server");
+        std::fs::write(&program, "fixture executable").unwrap();
+        std::fs::write(&server_program, "fixture server").unwrap();
+        let config_path = directory.join("config.toml");
+        let program_toml = serde_json::to_string(&program.display().to_string()).unwrap();
+        let server_toml = serde_json::to_string(&server_program.display().to_string()).unwrap();
+        let resolve = |contents: &str, env: &dyn Fn(&str) -> Option<String>| {
+            let settings = assistant_settings_with_env(contents, env);
+            resolve_assistant_command_from_config(&settings, &config_path, None, env)
+        };
+
+        let cwd_toml = serde_json::to_string(&directory.display().to_string()).unwrap();
+        let empty_argv = format!(
+            "assistant = \"on\"\nassistant_profile = \"grok\"\n\
+            [assistant_profiles.grok]\ncommand = []\ncwd = {cwd_toml}"
+        );
+        let error = resolve(&empty_argv, &|_| None).unwrap_err();
+        assert!(
+            error.contains("command") && error.contains("executable"),
+            "{error}"
+        );
+
+        let relative_cwd = "assistant = \"on\"\nassistant_profile = \"grok\"\n\
+            [assistant_profiles.grok]\ncommand = [\"agent\"]\ncwd = \"workspace\"";
+        let error = resolve(relative_cwd, &|_| None).unwrap_err();
+        assert!(
+            error.contains("cwd") && error.contains("absolute"),
+            "{error}"
+        );
+
+        let missing_env = format!(
+            "assistant = \"on\"\nassistant_profile = \"grok\"\n\
+             [assistant_profiles.grok]\ncommand = [{program_toml}]\ncwd = {cwd_toml}\n\
+             mcp_servers = [\"search\"]\n\
+             [assistant_mcp_servers.search]\ncommand = {server_toml}\nenv = [\"SEARCH_TOKEN\"]"
+        );
+        let error = resolve(&missing_env, &|_| None).unwrap_err();
+        assert!(
+            error.contains("SEARCH_TOKEN") && error.contains("not set"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn selected_profile_cwd_errors_name_the_config_file() {
+        let directory = testdir::TestDir::new("assistant-relative-cwd");
+        let program = directory.join("agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        let config_path = directory.join("config.toml");
+        let program_toml = serde_json::to_string(&program.display().to_string()).unwrap();
+        let contents = format!(
+            "assistant = \"on\"\nassistant_profile = \"grok\"\n\
+             [assistant_profiles.grok]\ncommand = [{program_toml}]\ncwd = \"relative\"\n"
+        );
+        let settings = assistant_settings(&contents);
+        let error = resolve_assistant_command_from_config(&settings, &config_path, None, &|_| None)
+            .unwrap_err();
+        assert!(
+            error.contains("config.toml: assistant profile 'grok'"),
+            "{error}"
+        );
+        assert!(error.contains("cwd: must be an absolute path"), "{error}");
+    }
+
+    #[test]
+    fn assistant_link_can_be_injected_and_off_apps_do_not_start_one() {
+        let backend = Arc::new(demo::DemoBackend::instant());
+        let cwd = std::env::current_dir().unwrap();
+        let launch = Launch {
+            program: std::env::current_exe().unwrap(),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+        };
+        let (mut app, _) = App::for_test_with_agent(
+            backend.clone(),
+            Box::new(agent::scripted::ScriptedLink::new()),
+            launch,
+            cwd,
+        );
+        app.start_agent();
+        app.on_tick();
+        assert_eq!(
+            app.status.as_ref().map(|(text, _, _)| text.as_str()),
+            Some("assistant session ready")
+        );
+
+        let (mut off, _) = App::for_test(backend);
+        off.start_agent();
+        off.on_tick();
+        assert!(off.status.is_none());
+    }
 
     fn keys(s: &str) -> Vec<(KeyCode, KeyModifiers)> {
         parse_keys(s)

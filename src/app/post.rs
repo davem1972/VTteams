@@ -26,7 +26,11 @@ pub(super) const MAX_SUBJECT_CHARS: usize = 200;
 impl App {
     /// The title the next post to the open channel will have, if one was set.
     pub fn pending_subject(&self) -> Option<&str> {
-        self.subject.as_deref()
+        if self.assistant_tab_active() {
+            None
+        } else {
+            self.subject.as_deref()
+        }
     }
 
     /// Whether the open conversation is a channel this service takes posts in.
@@ -99,18 +103,35 @@ impl App {
             return;
         }
         if arg.is_empty() {
-            let said = match &self.subject {
+            let subject = if self.assistant_tab_active() {
+                self.current
+                    .as_ref()
+                    .and_then(|id| self.boxes.get(id))
+                    .and_then(|state| state.subject.as_ref())
+            } else {
+                self.subject.as_ref()
+            };
+            let said = match subject {
                 Some(s) => format!("subject of the next post: {s}"),
                 None => "no subject; :subject <text> gives the next post one".to_string(),
             };
             self.set_status(said, false);
             return;
         }
-        if self.editing.is_some() {
+        let (editing, replying) = if self.assistant_tab_active() {
+            let state = self.current.as_ref().and_then(|id| self.boxes.get(id));
+            (
+                state.is_some_and(|state| state.editing.is_some()),
+                state.is_some_and(|state| state.replying.is_some()),
+            )
+        } else {
+            (self.editing.is_some(), self.replying.is_some())
+        };
+        if editing {
             self.set_status("editing keeps the post's own subject", true);
             return;
         }
-        if self.replying.is_some() {
+        if replying {
             self.set_status(
                 "a reply has no subject; Esc stops replying, then :subject sets one",
                 true,
@@ -127,7 +148,15 @@ impl App {
                 true,
             );
         } else {
-            self.subject = Some(subject);
+            if self.assistant_tab_active() {
+                let Some(id) = self.current.clone() else {
+                    self.set_status("select a channel before setting its subject", true);
+                    return;
+                };
+                self.boxes.entry(id).or_default().subject = Some(subject);
+            } else {
+                self.subject = Some(subject);
+            }
             self.set_status(
                 "subject set for the next post; :subject - or Esc in an empty box clears it",
                 false,
@@ -137,6 +166,17 @@ impl App {
 
     /// Forget the title of the next post.
     pub(super) fn cancel_subject(&mut self) {
-        self.subject = None;
+        if self.assistant_tab_active() {
+            if let Some(id) = self.current.as_ref()
+                && let Some(state) = self.boxes.get_mut(id)
+            {
+                state.subject = None;
+                if state.is_empty() {
+                    self.boxes.remove(id);
+                }
+            }
+        } else {
+            self.subject = None;
+        }
     }
 }

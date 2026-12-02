@@ -21,7 +21,24 @@ use std::time::{Duration, Instant};
 
 /// How long after the sign-in popup opens by itself its keys and buttons are ignored.
 const SIGN_IN_POPUP_GRACE: Duration = Duration::from_millis(700);
+/// Maximum UTF-8 bytes retained in the command panel or chat filter.
+pub(super) const MAX_COMMAND_FILTER_BYTES: usize = 4096;
 use teams_client::{Chat, Contact, Delivery, Msg, same_emoji};
+
+fn append_limited(target: &mut String, text: &str) {
+    let remaining = MAX_COMMAND_FILTER_BYTES.saturating_sub(target.len());
+    let mut end = remaining.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&text[..end]);
+}
+
+fn push_char_limited(target: &mut String, character: char) {
+    if target.len().saturating_add(character.len_utf8()) <= MAX_COMMAND_FILTER_BYTES {
+        target.push(character);
+    }
+}
 
 /// Control without Alt: a shortcut. Control and Alt together are how Windows reports AltGr, which is how people on
 /// many layouts type `@`, `€`, `{` and the like, so that combination is text, not a shortcut (the editor reads it
@@ -45,12 +62,14 @@ impl App {
         let first_line = text.lines().next().unwrap_or("");
         if self.overlay == Overlay::Search {
             self.search_paste(first_line);
+        } else if self.overlay == Overlay::AgentSettings {
+            self.on_agent_settings_paste(text);
         } else if self.overlay != Overlay::None {
             // A popup owns the keyboard; it has nowhere to put text.
         } else if let Some(c) = &mut self.cmdline {
-            c.push_str(first_line);
+            append_limited(c, first_line);
         } else if self.filtering {
-            self.filter.push_str(first_line);
+            append_limited(&mut self.filter, first_line);
         } else if self.focus == Focus::Editor {
             self.editor.paste(text);
         }
@@ -296,11 +315,88 @@ impl App {
         }
     }
 
+    pub(super) fn on_agent_permission_key(
+        &mut self,
+        key: KeyEvent,
+        pending: crate::agent::permit::PendingPermission,
+    ) {
+        let last = self
+            .agent_permission_plan(&pending.permission)
+            .options
+            .len()
+            .saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.answer_agent_permission(true),
+            KeyCode::Enter => self.answer_agent_permission(false),
+            KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                self.move_agent_permission_selection(-1)
+            }
+            KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                self.move_agent_permission_selection(1)
+            }
+            KeyCode::Home => self.select_agent_permission(0),
+            KeyCode::End => self.select_agent_permission(last),
+            KeyCode::Char(c @ '1'..='9') => self.select_agent_permission(c as usize - '1' as usize),
+            _ => {}
+        }
+    }
+
     pub fn on_mouse(&mut self, m: MouseEvent) {
         self.last_input = Instant::now();
         // Not a send: the question before a first post is dropped, as it is by any key that does not send.
         self.post_asked = None;
         self.post_armed = None;
+        if let Overlay::AgentPermission(pending) = self.overlay.clone() {
+            let plan = self.agent_permission_plan(&pending.permission);
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if Geometry::contains(plan.cancel, m.column, m.row) {
+                    self.answer_agent_permission(true);
+                } else if let Some(index) = plan
+                    .options
+                    .iter()
+                    .position(|rect| Geometry::contains(*rect, m.column, m.row))
+                {
+                    self.answer_agent_permission_from_click(index);
+                }
+            }
+            return;
+        }
+        if self.overlay == Overlay::AgentSettings {
+            self.on_agent_settings_mouse(m);
+            return;
+        }
+        if let Overlay::AgentWrite(write) = self.overlay.clone() {
+            let plan = self
+                .view
+                .geometry
+                .agent_write_plan
+                .clone()
+                .unwrap_or_else(|| crate::agent::permit::write_plan(self.view.screen, &write));
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if Geometry::contains(plan.allow, m.column, m.row) =>
+                {
+                    let mut selected = write;
+                    selected.select_allow(true);
+                    self.confirm_agent_write(selected, true);
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if Geometry::contains(plan.reject, m.column, m.row) =>
+                {
+                    let mut selected = write;
+                    selected.select_allow(false);
+                    self.confirm_agent_write(selected, false);
+                }
+                MouseEventKind::ScrollUp if Geometry::contains(plan.outer, m.column, m.row) => {
+                    self.scroll_agent_write(-3);
+                }
+                MouseEventKind::ScrollDown if Geometry::contains(plan.outer, m.column, m.row) => {
+                    self.scroll_agent_write(3);
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Overlay::SignIn { since } = self.overlay {
             let g = &self.view.geometry;
             let area = Rect::new(0, 0, g.header.width, g.panel.bottom());
@@ -445,9 +541,21 @@ impl App {
         let Some(i) = st.transcript.starts.iter().rposition(|&s| s <= line) else {
             return;
         };
+        // One of the assistant's prompts or replies under the click is selected, as a message would be.
+        if let Some(j) = st
+            .transcript
+            .overlay_items
+            .iter()
+            .position(|item| item.start <= line && line <= item.end)
+        {
+            st.overlay_sel = Some(j);
+            st.follow = false;
+            return;
+        }
         if st.transcript.ends.get(i).is_some_and(|&e| line <= e) {
             let last = st.messages().len().saturating_sub(1);
             st.sel = i.min(last);
+            st.overlay_sel = None;
             st.follow = st.follow && st.sel == last;
         }
     }
@@ -514,7 +622,7 @@ impl App {
                 });
                 buf.truncate(kept);
             }
-            KeyCode::Char(c) if !ctrl_shortcut(key.modifiers) => buf.push(c),
+            KeyCode::Char(c) if !ctrl_shortcut(key.modifiers) => push_char_limited(buf, c),
             _ => {}
         }
     }
@@ -549,12 +657,12 @@ impl App {
         self.filter.clear();
         self.filtering = false;
         self.unread_only = false;
-        // `select_chat` only cancels an edit when it actually switches chats; this can reopen the chat already open
-        // (`:new` to someone already on screen), which must still clear a stale edit rather than let the box look
-        // like a fresh compose field while still holding another message's text and `self.editing`.
-        self.cancel_edit(false);
-        self.cancel_reply();
-        self.cancel_subject();
+        if !self.assistant_available() {
+            // Without ACP, the traditional single composer is reset when explicitly reopening the same chat.
+            self.cancel_edit(false);
+            self.cancel_reply();
+            self.cancel_subject();
+        }
         self.select_chat(&id);
         self.focus = Focus::Editor;
         self.editor.set_mode(Mode::Insert);
@@ -573,10 +681,16 @@ impl App {
             }
             KeyCode::Down | KeyCode::Tab => self.move_list(1),
             KeyCode::Up | KeyCode::BackTab => self.move_list(-1),
-            KeyCode::Char(c) if !ctrl_shortcut(key.modifiers) => self.filter.push(c),
+            KeyCode::Char(c) if !ctrl_shortcut(key.modifiers) => {
+                push_char_limited(&mut self.filter, c)
+            }
             _ => {}
         }
         self.keep_selection_visible();
+    }
+
+    pub(super) fn push_filter_char(&mut self, character: char) {
+        push_char_limited(&mut self.filter, character);
     }
 
     /// Move one row through whichever list the left pane shows (the wheel and the arrows of a filter).
@@ -610,7 +724,12 @@ impl App {
             .map_or((cmd, ""), |(n, a)| (n, a.trim()));
         match name {
             "q" | "quit" | "q!" | "qa" | "wq" | "x" => self.quit = true,
+            "w" | "send" if self.assistant_tab_active() => self.set_status(
+                "use Enter to prompt the assistant; no Teams message was sent",
+                true,
+            ),
             "w" | "send" => self.send(),
+            "agent" => self.run_agent_command(arg),
             "signin" | "login" => self.sign_in_again(),
             "status" => self.run_status_command(arg),
             "subject" => self.run_subject_command(arg),
@@ -666,6 +785,22 @@ impl App {
             "help" | "h" | "?" => self.overlay = Overlay::Help(0),
             "" => {}
             other => self.set_status(format!("not a command: {other}"), true),
+        }
+    }
+
+    fn run_agent_command(&mut self, arg: &str) {
+        match arg {
+            "" | "on" => self.start_assistant_here(),
+            "settings" => self.open_agent_settings(),
+            "off" => self.agent_off(),
+            "unbind" | "delete" => self.agent_unbind(),
+            "stop" => self.stop_agent(),
+            other => self.set_status(
+                format!(
+                    "unknown agent command '{other}'; use :agent [on|off|settings|unbind|stop]"
+                ),
+                true,
+            ),
         }
     }
 
@@ -767,7 +902,7 @@ impl App {
             KeyCode::Char(c) if types_text(key.modifiers) => {
                 self.filtering = true;
                 self.filter.clear();
-                self.filter.push(c);
+                push_char_limited(&mut self.filter, c);
                 self.keep_selection_visible();
             }
             _ => {}
@@ -870,6 +1005,15 @@ impl App {
         let Some(st) = self.states.get_mut(&id) else {
             return;
         };
+        // With the assistant's prompts and replies among the messages they are places to stop too.
+        if st.has_items() {
+            let (first, last) = st.move_stop(delta);
+            st.follow = last && delta > 0 || (st.follow && last);
+            if first && delta < 0 {
+                self.load_messages(&id, true);
+            }
+            return;
+        }
         if st.messages().is_empty() {
             return;
         }
@@ -891,6 +1035,14 @@ impl App {
         let Some(st) = self.states.get_mut(&id) else {
             return;
         };
+        if st.has_items() {
+            st.select_edge(last);
+            st.follow = last;
+            if !last {
+                self.load_messages(&id, true);
+            }
+            return;
+        }
         if st.messages().is_empty() {
             return;
         }
@@ -917,6 +1069,7 @@ impl App {
         let mid = st.scroll + h / 2;
         if let Some(i) = st.transcript.starts.iter().rposition(|&s| s <= mid) {
             st.sel = i;
+            st.overlay_sel = None;
         }
         if st.follow {
             st.sel = st.messages().len().saturating_sub(1);
@@ -969,12 +1122,27 @@ impl App {
         st.follow = false;
     }
 
+    /// The selected message; none while one of the assistant's prompts or replies is selected, which no message action
+    /// (reply, react, edit, delete) applies to.
     pub(super) fn selected_msg(&self) -> Option<&Msg> {
         let st = self.state()?;
+        if st.overlay_sel.is_some() {
+            return None;
+        }
         st.messages().get(st.sel)
     }
 
     pub(super) fn yank_selected(&mut self) {
+        // One of the assistant's turns: copy what it said as the Markdown it was written in.
+        if let Some(item) = self.state().and_then(|st| st.selected_item()) {
+            let (text, what) = if item.prompt {
+                (item.text.clone(), "prompt copied")
+            } else {
+                (item.text.clone(), "reply copied as Markdown")
+            };
+            self.copy_to_clipboard(&text, Some(what));
+            return;
+        }
         let Some(m) = self.selected_msg() else { return };
         // The whole message, not the shortened one that is drawn.
         let md = crate::inline_style::strip(&message_markdown_in_full(m, self.me_id()));
@@ -1115,11 +1283,13 @@ impl App {
 
     pub(super) fn on_editor_key(&mut self, key: KeyEvent) {
         // A list of people offered for the `@name` being typed takes its own keys first.
-        if self.on_mention_key(&key) {
+        if !self.assistant_tab_active() && self.on_mention_key(&key) {
             return;
         }
         self.on_editor_key_unfiltered(key);
-        self.settle_mention();
+        if !self.assistant_tab_active() {
+            self.settle_mention();
+        }
     }
 
     fn on_editor_key_unfiltered(&mut self, key: KeyEvent) {
@@ -1166,6 +1336,7 @@ impl App {
             && key.modifiers == KeyModifiers::NONE
             && self.editing.is_none()
             && self.editor.lines().iter().all(String::is_empty)
+            && !self.assistant_tab_active()
         {
             self.edit_last_own();
             return;
@@ -1186,9 +1357,19 @@ impl App {
         };
         match self.editor.handle_key(key) {
             EditorAction::None => {}
-            EditorAction::Send => self.send(),
+            EditorAction::Send => {
+                if self.assistant_tab_active() {
+                    self.submit_agent_prompt();
+                } else {
+                    self.send();
+                }
+            }
             EditorAction::Escape => {
-                if self.editing.is_some() {
+                if self.write_edit.is_some() {
+                    self.cancel_agent_write_edit();
+                } else if self.assistant_tab_active() {
+                    self.focus = Focus::Messages;
+                } else if self.editing.is_some() {
                     self.cancel_edit(true);
                 } else {
                     self.cancel_reply();

@@ -14,7 +14,7 @@ publish = false
 default = ["graph", "teams"]
 # Microsoft Graph: device-code sign-in and the documented chats API. `base64` is for `shares.rs`, which both
 # backends use to resolve a SharePoint/OneDrive attachment to a direct download.
-graph = ["dep:ureq", "dep:url", "dep:base64"]
+graph = ["dep:ureq", "dep:url", "dep:base64", "dep:log", "dep:serde", "dep:serde_json"]
 # The Teams web API, signed in through the user's own browser (adds the DevTools driver). The one `wss://` dial
 # (the Trouter push connection, `teams/trouter.rs`) wraps its own TLS by hand with `rustls` + `rustls-platform-verifier`
 # (below `[dependencies]`), the same stack `ureq`'s own `rustls` feature already pulls in for every HTTPS call, so
@@ -22,17 +22,17 @@ graph = ["dep:ureq", "dep:url", "dep:base64"]
 # plus just enough of its own `rustls-tls-native-roots` feature to compile in the `Connector::Rustls` variant (the
 # same minimal build `teams/browser.rs`'s loopback CDP connection uses otherwise) — its own default root store is
 # never reached, since `dial` always hands it a ready-made, platform-verifier-backed `ClientConfig` instead.
-teams = ["dep:ureq", "dep:url", "dep:tungstenite", "dep:base64", "dep:rustls", "dep:rustls-platform-verifier"]
+teams = ["dep:ureq", "dep:url", "dep:tungstenite", "dep:base64", "dep:rustls", "dep:rustls-platform-verifier", "dep:log", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 base64 = { version = "0.23", optional = true }
 chrono.workspace = true
 image.workspace = true
-log.workspace = true
+log = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror = "2.0.21"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"], optional = true }
 # `rustls-no-provider` + `_ring` + `platform-verifier` (rather than the `rustls` shorthand feature, which also pulls

@@ -30,8 +30,24 @@ pub struct Transcript {
     pub link_rows: Vec<(Range<usize>, String)>,
     /// Where each link is drawn (absolute line, columns, destination), for marking it as a terminal hyperlink.
     pub link_cells: Vec<LinkCells>,
+    /// The assistant's prompts and replies that can be selected and copied, in the order drawn (absolute lines).
+    pub overlay_items: Vec<OverlayItem>,
     /// What this was built from; rebuild when it changes.
     pub key: Option<TranscriptKey>,
+}
+
+/// One prompt or reply of the assistant among the messages, as the selection sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayItem {
+    /// First and last line it takes (absolute, inclusive).
+    pub start: usize,
+    pub end: usize,
+    /// What it says, as the Markdown it was written in: what copying it gives.
+    pub text: String,
+    /// A prompt of the user's (which can be put back in the box and sent again), else a reply of the agent's.
+    pub prompt: bool,
+    /// How many messages come before it, which says where it sits among them.
+    pub after: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -515,6 +531,36 @@ fn message_key(m: &Msg, reply: Option<&str>, reactor_display: &[String], unliste
 /// Build the transcript. Rows of every fetchable image are recorded in `Transcript::image_rows`; deciding which of
 /// them to download is the caller's job (it knows what is near the screen). `ctx` must describe the same image mode,
 /// images and spinner frame as `key`, which is what decides whether cached entries are still good.
+/// Lines that are not a message of the chat but are shown among its messages by time: the assistant's turns. The
+/// lines are laid out for the transcript's width by whoever makes the block, and are never a message to select, scroll
+/// to or link from.
+#[derive(Clone, Debug)]
+pub struct OverlayBlock {
+    /// When it happened: it goes after the messages made before this and before those made after.
+    pub at: DateTime<Utc>,
+    pub lines: Vec<Line<'static>>,
+    /// The parts of it that can be selected.
+    pub items: Vec<BlockItem>,
+}
+
+/// A selectable part of an [`OverlayBlock`]: lines `first..=last` of it, and what they say.
+#[derive(Clone, Debug)]
+pub struct BlockItem {
+    pub first: usize,
+    pub last: usize,
+    pub text: String,
+    pub prompt: bool,
+}
+
+/// The assistant turns to show among a chat's messages, and what they were made from (zero when there are none, and
+/// otherwise never zero) so that a change rebuilds the transcript.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Interleaved<'a> {
+    pub blocks: &'a [OverlayBlock],
+    pub key: u64,
+}
+
+#[cfg(test)]
 pub fn build(
     msgs: &[Msg],
     me_id: &str,
@@ -524,10 +570,76 @@ pub fn build(
     cache: &mut Cache,
     known_names: &HashMap<String, String>,
 ) -> Transcript {
+    build_with_overlay(
+        msgs,
+        me_id,
+        unread_marker,
+        key,
+        ctx,
+        cache,
+        known_names,
+        &[],
+    )
+}
+
+/// A new day starts: the day's label, after a blank line unless the transcript has just begun.
+fn start_day(t: &mut Transcript, width: usize, day: NaiveDate) {
+    if t.lines.last().is_some_and(|line| !line.spans.is_empty()) {
+        t.lines.push(Line::default());
+    }
+    t.lines.push(centered(
+        &day_label(day),
+        width,
+        "─",
+        Style::new().fg(SUBTLE).add_modifier(Modifier::BOLD),
+        Style::new().fg(DIM),
+    ));
+    t.lines.push(Line::default());
+}
+
+/// Build the transcript with `overlay` (oldest first) shown among the messages by time.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_overlay(
+    msgs: &[Msg],
+    me_id: &str,
+    unread_marker: Option<DateTime<Utc>>,
+    key: TranscriptKey,
+    ctx: &Ctx<'_>,
+    cache: &mut Cache,
+    known_names: &HashMap<String, String>,
+    overlay: &[OverlayBlock],
+) -> Transcript {
     let mut t = Transcript::default();
     let mut last_day: Option<NaiveDate> = None;
     let mut marker_shown = false;
     let mut prev: Option<&Msg> = None;
+    let mut blocks = overlay.iter().peekable();
+    // A block is set apart by a blank line either side, and what follows it starts again with its sender.
+    let put_block = |t: &mut Transcript,
+                     last_day: &mut Option<NaiveDate>,
+                     prev: &mut Option<&Msg>,
+                     block: &OverlayBlock| {
+        let day = local(block.at).date_naive();
+        if *last_day != Some(day) {
+            start_day(t, key.width, day);
+            *last_day = Some(day);
+        } else if t.lines.last().is_some_and(|line| !line.spans.is_empty()) {
+            t.lines.push(Line::default());
+        }
+        let base = t.lines.len();
+        t.lines.extend(block.lines.iter().cloned());
+        let after = t.starts.len();
+        t.overlay_items
+            .extend(block.items.iter().map(|item| OverlayItem {
+                start: base + item.first,
+                end: base + item.last,
+                text: item.text.clone(),
+                prompt: item.prompt,
+                after,
+            }));
+        t.lines.push(Line::default());
+        *prev = None;
+    };
     // Where a reply finds the post it answers.
     let posts: HashMap<&str, &Msg> = msgs
         .iter()
@@ -536,19 +648,12 @@ pub fn build(
         .collect();
 
     for m in msgs {
+        while let Some(block) = blocks.next_if(|block| block.at < m.created) {
+            put_block(&mut t, &mut last_day, &mut prev, block);
+        }
         let day = local(m.created).date_naive();
         if last_day != Some(day) {
-            if !t.lines.is_empty() {
-                t.lines.push(Line::default());
-            }
-            t.lines.push(centered(
-                &day_label(day),
-                key.width,
-                "─",
-                Style::new().fg(SUBTLE).add_modifier(Modifier::BOLD),
-                Style::new().fg(DIM),
-            ));
-            t.lines.push(Line::default());
+            start_day(&mut t, key.width, day);
             last_day = Some(day);
             prev = None;
         }
@@ -665,6 +770,9 @@ pub fn build(
                 .map(|(line, cols, url)| (line + first, cols, url)),
         );
         prev = Some(m);
+    }
+    for block in blocks {
+        put_block(&mut t, &mut last_day, &mut prev, block);
     }
     t.key = Some(key);
     t
@@ -903,6 +1011,147 @@ mod tests {
             "the cached message was not drawn again: {:?}",
             text(&after[0])
         );
+    }
+    fn block(mins_ago: i64, what: &str) -> OverlayBlock {
+        OverlayBlock {
+            at: Utc::now() - Duration::minutes(mins_ago),
+            lines: vec![Line::from(what.to_owned())],
+            items: vec![BlockItem {
+                first: 0,
+                last: 0,
+                text: format!("{what} source"),
+                prompt: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn an_overlay_block_sits_among_the_messages_by_time_and_is_not_a_message() {
+        let msgs = vec![
+            msg("1", "ada", 30, "<p>one</p>"),
+            msg("2", "ada", 20, "<p>two</p>"),
+            msg("3", "bob", 5, "<p>three</p>"),
+        ];
+        // One block between the first and second message, one after the last, one before the first.
+        let overlay = vec![
+            block(40, "EARLIEST"),
+            block(25, "MIDDLE"),
+            block(1, "LATEST"),
+        ];
+        let t = build_with_overlay(
+            &msgs,
+            "me",
+            None,
+            key(60),
+            &ctx(&ImageStore::default(), &|_| false),
+            &mut Cache::new(),
+            &HashMap::new(),
+            &overlay,
+        );
+        let all: Vec<String> = t.lines.iter().map(text).collect();
+        let at = |what: &str| {
+            all.iter()
+                .position(|l| l == what)
+                .unwrap_or_else(|| panic!("{what}: {all:?}"))
+        };
+        let line_of = |word: &str| all.iter().position(|l| l.contains(word)).unwrap();
+        assert!(at("EARLIEST") < line_of("one"));
+        assert!(line_of("one") < at("MIDDLE") && at("MIDDLE") < line_of("two"));
+        assert!(line_of("three") < at("LATEST"));
+        // Messages are still the only things indexed, and each index points at its own message.
+        assert_eq!(t.starts.len(), 3);
+        for (index, word) in ["one", "two", "three"].into_iter().enumerate() {
+            assert!(
+                t.lines[t.starts[index]..=t.ends[index]]
+                    .iter()
+                    .any(|l| text(l).contains(word)),
+                "{word}"
+            );
+        }
+        // A message after a block names its sender again, though the sender is the same as before.
+        let ada_headers = all.iter().filter(|l| l.contains("ada")).count();
+        assert_eq!(ada_headers, 2, "{all:?}");
+        // No block, no change.
+        let plain = build(
+            &msgs,
+            "me",
+            None,
+            key(60),
+            &ctx(&ImageStore::default(), &|_| false),
+            &mut Cache::new(),
+            &HashMap::new(),
+        );
+        assert!(plain.lines.len() + 3 <= t.lines.len());
+        assert!(!plain.lines.iter().any(|l| text(l).contains("MIDDLE")));
+    }
+
+    #[test]
+    fn the_selectable_parts_of_a_block_are_recorded_where_they_are_drawn() {
+        let msgs = vec![
+            msg("1", "ada", 30, "<p>one</p>"),
+            msg("2", "ada", 5, "<p>two</p>"),
+        ];
+        let t = build_with_overlay(
+            &msgs,
+            "me",
+            None,
+            key(60),
+            &ctx(&ImageStore::default(), &|_| false),
+            &mut Cache::new(),
+            &HashMap::new(),
+            &[block(20, "BETWEEN")],
+        );
+        assert_eq!(t.overlay_items.len(), 1);
+        let item = &t.overlay_items[0];
+        assert_eq!(text(&t.lines[item.start]), "BETWEEN");
+        assert_eq!(item.start, item.end);
+        assert_eq!(item.after, 1, "one message comes before it");
+        assert!(item.start > t.ends[0] && item.end < t.starts[1]);
+    }
+    #[test]
+    fn a_block_on_a_day_with_no_messages_gets_the_days_label() {
+        let msgs = vec![msg("1", "ada", 60 * 24 * 3, "<p>old</p>")];
+        let t = build_with_overlay(
+            &msgs,
+            "me",
+            None,
+            key(60),
+            &ctx(&ImageStore::default(), &|_| false),
+            &mut Cache::new(),
+            &HashMap::new(),
+            &[block(0, "TODAYS")],
+        );
+        let all: Vec<String> = t.lines.iter().map(text).collect();
+        let today = all
+            .iter()
+            .position(|l| l.contains("Today"))
+            .expect("a Today label");
+        assert!(today < all.iter().position(|l| l == "TODAYS").unwrap());
+    }
+    /// What a message the assistant drafted looks like once it is in the chat: the same pipeline as every message, so
+    /// the characters Markdown escapes show as themselves and no backslash is left.
+    #[test]
+    fn a_sent_message_with_angle_brackets_and_dollars_shows_them_without_backslashes() {
+        let msgs = vec![msg(
+            "1",
+            "me",
+            1,
+            "<p>Throwing &lt;STORE&gt;/&lt;MAXSTACK&gt; may be fine; hoist the $vector checks, and <em>then</em> allocate.</p>",
+        )];
+        let t = build(
+            &msgs,
+            "me",
+            None,
+            key(80),
+            &ctx(&ImageStore::default(), &|_| false),
+            &mut Cache::new(),
+            &HashMap::new(),
+        );
+        let all = t.lines.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("<STORE>/<MAXSTACK>"), "{all}");
+        assert!(all.contains("$vector"), "{all}");
+        assert!(!all.contains('\\'), "no backslash is shown: {all}");
+        assert!(!all.contains('*'), "emphasis is applied: {all}");
     }
     #[test]
     fn groups_consecutive_messages_and_indexes_them() {

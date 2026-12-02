@@ -51,6 +51,7 @@ The software is provided as is, without warranty of any kind, and you alone are 
 - **Links you can follow**: numbered, shown in full and clickable, even when the sender's client shortened them.
 - **The everyday things**: reply, react, edit your messages, search a chat or a whole team, favourites, unread markers, and start a chat with anyone in the directory (`Ctrl-n` or `:new`).
 - **Who is around**: people's availability, status messages and out-of-office notes, and your own status, which you can set (`F9`).
+- **An optional ACP assistant**: off by default; an assistant can be bound to a chat: `Ctrl-g` turns the message box into a prompt for a local ACP program, and its streamed replies appear in that chat's timeline, set apart from the messages.
 - **Two keymaps**: by default it behaves like any text box and chat app; `--keymap vim` gives you modal vim keys.
 - **A bell** for new messages, if you want one (`bell = "background"` or `"always"`).
 - **Mouse**: click to open a chat, select a message or place the cursor; the wheel scrolls.
@@ -144,7 +145,7 @@ The start-up cache is not here: it is in the per-user cache folder (`%LOCALAPPDA
 
 ### Where your sign-in and cache are kept
 
-Your stored sign-in and the start-up cache are encrypted, with a key kept in your operating system's credential store (Windows Credential Manager, the macOS Keychain, or the Secret Service on Linux). A copy of the files is useless without it, though another program running as you could still get the key. The Teams web mode's browser profile and the log are not encrypted.
+With `credentials = "auto"` or `"keychain"`, your stored sign-in and the start-up cache are encrypted with a key kept in your operating system's credential store (Windows Credential Manager, the macOS Keychain, or the Secret Service on Linux). With `credentials = "file"`, sign-in files are readable text. Assistant state uses an available OS key provider independently of that sign-in choice; without a provider it is plaintext only when sealed state is confirmed absent, otherwise saving is blocked. A copy of encrypted files is useless without the key, though another program running as you could still get it. The Teams web mode's browser profile and the log are not encrypted.
 
 The cache lets the chat list and the TEAMS tab appear at once at start-up. It holds the lists (titles, people, unread state), never message text, previews, subjects, attachment names or links; `cache = "off"` turns it off and deletes it.
 
@@ -160,7 +161,7 @@ Nothing needs to be learned first: the message box takes what you type, and no b
 
 | Where | Keys |
 |-------|------|
-| Anywhere | `F1` the keys, `Ctrl-k` find a chat (type to filter, `Esc` clears), `Ctrl-n` start a chat with someone (name or email), `Ctrl-p` the command panel (refresh, open in Teams web, image mode, `:subject <title>` for a post in a channel), `Ctrl-e` or `F2` the emoji selector (insert in the message box, react in the conversation), `F5` refresh, `F6` sign in again (Teams web, after a lost sign-in), `F7` favourite or unfavourite the open chat, `F8` pin favourites on top or list them with the rest, `Alt-1` / `Alt-2` the CHATS or TEAMS tab of the left pane (Teams web), `Ctrl-q` quit |
+| Anywhere | `F1` the keys, `Ctrl-k` find a chat (type to filter, `Esc` clears), `Ctrl-n` start a chat with someone (name or email), `Ctrl-p` the command panel (`:agent [on|off|settings|unbind|stop]`, refresh, open in Teams web, image mode, `:subject <title>` for a post in a channel), `Ctrl-e` or `F2` the emoji selector (insert in the message box, react in the conversation), `Ctrl-g` turn the message box into a prompt for the chat's assistant and back (when enabled), `F5` refresh, `F6` sign in again (Teams web, after a lost sign-in), `F7` favourite or unfavourite the open chat, `F8` pin favourites on top or list them with the rest, `Alt-1` / `Alt-2` the CHATS or TEAMS tab of the left pane (Teams web), `Ctrl-q` quit |
 | Chats | `Up Down PgUp PgDn Home End` move, `Enter`/`Right`/`Tab` open, just type to filter, `Ctrl-u` unread only |
 | Teams | `Up Down PgUp PgDn Home End` move, `Right` opens a team (again: steps into its first channel), opens a channel, or shows the `+N more channels`; `Enter` does the same and also closes an open team; `Left` closes a team, or goes from a channel to its team; just type to filter teams and channels |
 | Conversation | `Up Down PgUp PgDn Home End` select and scroll, `Enter`/`Tab`, or just typing, writes a message, `Ctrl-r` reply (quotes the message; in a channel: reply in the post's thread, nothing quoted), `Ctrl-c` copy it as Markdown, `Ctrl-o` open its links, `Ctrl-l` load unverified images, `Ctrl-e` react to it with an emoji, `F4` edit it if it is yours (in a channel: your own posts), `Ctrl-f` (also from the message box, and from the teams list while a channel is open) or `:search <text>` search this chat's messages (`Tab` in the search: all of a channel's team), `F3`/`Shift-F3` next/previous hit of the last search, `Esc`/`Left` back to the chats |
@@ -176,7 +177,7 @@ Typing a message works the same way as in the vim keymap otherwise: Markdown in,
 | Teams | `j k` move, `gg G` ends, `^d ^u` jump, `l` / `Right` opens a team (again: steps into its first channel), opens a channel, or shows the `+N more channels`; `Enter` does the same and also closes an open team; `h` / `Left` closes a team, or goes from a channel to its team; `/` filter teams and channels, `r` refresh |
 | Conversation | `j k` select message, `^d ^u ^f ^b` scroll, `^e ^y` line scroll, `gg` older (loads more), `G` latest, `r` reply (in a channel: in the post's thread), `y` copy as Markdown, `o` open link (`1`-`9` if several), `L` load unverified images, `e` (or `F4`) edit one of your messages (in a channel: your own posts), `+` (or `F2`) react with an emoji, `/` (or `:search <text>`) search this chat's messages (`Tab` in the search: all of a channel's team), `n`/`N` (or `F3`/`Shift-F3`) next/previous hit of the last search, `f`/`F` favourite the chat or pin favourites, same as in the chat list, `I` cycle image renderer, `i` compose, `h`/`Esc` back |
 | Editor | normal/insert/visual as in vim; `Enter` (normal), `Ctrl-s`, or `Ctrl-Enter`/`Shift-Enter`/`Alt-Enter` (also in insert mode, where plain `Enter` adds a line) sends, `Esc` (normal) returns to the conversation, `Ctrl-c` leaves insert mode, `F2` inserts an emoji, `:w` sends, `:q` quits |
-| Anywhere | `Ctrl-h` / `Ctrl-l` move between panes (`Tab` and `Ctrl-w h/j/k/l` also work), `:` or a click on the bottom row opens the command panel (`:new <name or email>`, `:refresh`, `:images <mode>`, `:subject <title>` for a post in a channel, `:open`, `:q`), `F6` sign in again (Teams web, after a lost sign-in), `F7`/`F8` the same favourite keys as `f`/`F`, `Ctrl-q` quit |
+| Anywhere | `Ctrl-h` / `Ctrl-l` move between panes (`Tab` and `Ctrl-w h/j/k/l` also work), `Ctrl-g` turn the message box into a prompt for the chat's assistant and back (when enabled), `:` or a click on the bottom row opens the command panel (`:new <name or email>`, `:refresh`, `:images <mode>`, `:subject <title>` for a post in a channel, `:agent [on|off|settings|unbind|stop]`, `:open`, `:q`), `F6` sign in again (Teams web, after a lost sign-in), `F7`/`F8` the same favourite keys as `f`/`F`, `Ctrl-q` quit |
 | Mouse | click a chat (or, in the TEAMS tab, a channel) to open it, a team to fold or unfold it, a tab label to show that tab, a message to select it, the message box to type and place the cursor, an image to open it in the browser; the wheel scrolls (hold Shift to select text in most terminals) |
 
 ## How it behaves
@@ -188,6 +189,16 @@ VTteams polls: the open chat every few seconds while you are using it, less ofte
 ### When the Teams sign-in expires
 
 A Teams web sign-in lasts one day, and Microsoft does not let that be extended. VTteams renews it in the background through its private browser profile, without bothering you. If that cannot be done, it stops fetching and a popup says what Microsoft answered; **F6** (or **Enter** in the popup, or `:signin`) opens a browser window to sign in again, and whatever you were typing is kept. Graph sign-ins last much longer.
+
+### Assistant
+
+The assistant is off unless you set `assistant = "on"` (or use `--assistant on`). It runs a program you configure using ACP with the permissions of your operating-system account; vtteams does not sandbox it. It can pass that program the text of your chats when you prompt it or when it calls a Teams tool; that program may send the text to its own provider under its own account. vtteams does not take that account. You are trusting that program and provider with whatever the tools return. Message text is not written to the log. `--demo` and `--dump` always keep the assistant off.
+
+Press `Ctrl-g` in a chat to turn the message box into a prompt for that chat's assistant (it starts one if the chat has none), and again to turn it back into a message. The assistant's turns appear in the chat's timeline in time order, set apart from the messages by a dotted bar and a "Prompt" label, and the chat's title says "agent". The prompt box is red and says PROMPT, so it cannot be mistaken for a message to a person, and it is the same size as the message box. The first time, a small form asks what this chat's assistant is for: extra folders it may work in, instructions about the chat, and the model, effort and permission mode to use (empty keeps your profile's); `:agent settings` opens it again later. `:agent off` hides the assistant's turns and `:agent on` brings the same conversation back; only `:agent unbind` removes it from the chat, and `:agent stop` stops the assistant process. Opening another chat makes the box a message again, and so does editing or replying to a message. Every chat's assistant shares one ACP connection but keeps its own conversation and prompt.
+
+The assistant can use the Teams tools, subject to the signed-in account and write confirmations. Binding an assistant to a chat does not restrict its read tools to that chat: they can access other conversations authorized to the account. Message drafts, edits, replies and channel subjects are kept separately from every prompt and restored when you switch back. The agent's replies are shown as Markdown, as Teams messages are, and the chat follows a reply as it streams in. While a turn runs the title says "working", and each tool the agent calls is listed as a quiet line with a tick or a cross when it finishes, so a long wait reading chats is not a blank screen. The agent can also watch a chat or channel for you: ask it to "watch this chat and tell me when someone mentions the release", and it can wait for new messages from other people through the `teams_wait_for_messages` tool. The app schedules reads at a 15-second interval, subject to connectivity, ongoing requests and service delays. Each wait is bounded and the agent must call again to continue; delivery is best effort and messages can be missed. What arrives is shown to the agent as the result of its own tool call, never as something you typed.
+
+When you start vtteams again, it attempts to restore each chat's assistant. The agent keeps each conversation itself; vtteams remembers session ids, chat bindings, turn times and per-chat assistant settings, then asks the agent to load the sessions. It does not automatically save chat messages, prompts or titles as transcript fields, but saved instructions are free-form and may themselves contain sensitive text. Whether the assistant was hidden is not saved. A chat's assistant loads the first time you open it. If the agent no longer has a session, a new one is started and you are told. `:agent stop` attempts to forget the saved sessions for the current profile and working directory, leaving other valid sets alone; unreadable state is preserved. Assistant state is sealed when a key provider is available; without one, it is plaintext only if sealed state is confirmed absent. Otherwise saving is blocked and a warning is shown. `credentials = "file"` still keeps sign-in credentials plaintext, but does not disable sealing assistant state when a key provider is available. What the agent keeps is its own: the Claude adapter writes plaintext files under `~/.claude/projects`, including the text of any Teams messages its tools returned. vtteams neither encrypts nor deletes them. Details are in [docs/details.md](docs/details.md#assistant).
 
 ### Unread chats
 
@@ -241,7 +252,7 @@ While you write a reply, the message you are answering is framed in the message 
 - **Links.** Only `http(s)` and `mailto:` links are opened. Clicking an image opens a PNG that VTteams saved under its config directory.
 - **Limits on remote content.** Downloads are capped at 10 MB and images are rejected beyond 8192 px a side or 128 MiB decoded. HTML nested more than 100 levels deep, or with more than 3,000 elements, is shown as plain text, messages are cut at 20,000 characters, and the first 200 code blocks of a message are syntax-colored.
 - **The Teams web mode (`--teams`) is unofficial and used at your own risk.** See the [disclaimer](#disclaimer).
-- **The Teams sign-in browser has a debugging port.** While that browser is open (up to thirty minutes for a first sign-in, about thirty seconds for a silent renewal) its remote-debugging port listens on the loopback interface without authentication, so other users of the same computer can reach it. Use the Teams sign-in on a computer you do not share. The Graph sign-in has no such port.
+- **The Teams sign-in browser has a debugging port.** While that browser is open (normally up to thirty minutes for a first sign-in, about thirty seconds for a silent renewal) its remote-debugging port listens on the loopback interface without authentication, so other users of the same computer can reach it. VTteams requests browser termination at exit, but a browser can remain open if a launch is in progress or termination fails. Use the Teams sign-in on a computer you do not share. The Graph sign-in has no such port.
 - **Private storage.** Credential, browser-profile, image and log directories are readable by their owner only (mode 0700 on Unix; on Windows they inherit the per-user `%APPDATA%` permissions).
 - **Encrypted sign-in and cache.** Both are sealed with a key in the operating system's credential store, so a copy of the folder is of no use without it; another program running as you can still get the key. The browser profile and the log are not encrypted. See [Where your sign-in and cache are kept](#where-your-sign-in-and-cache-are-kept).
 
@@ -254,6 +265,7 @@ vtteams [--demo] [--backend graph|teams | --teams] [--keymap standard|vim] [--co
      [--clipboard auto|system|osc52]
      [--favorites top|off] [--max-chats N] [--push on|off] [--presence emoji|dot|off] [--activity on|off] [--away-after MINUTES|never] [--bell off|background|always] [--title on|off] [--hyperlinks on|off] [--log off|error|warn|info|debug|trace]
      [--credentials auto|keychain|file] [--cache on|off]
+     [--assistant off|on] [--assistant-profile NAME] [--assistant-cwd PATH] [--assistant-confirm always|session]
      [--browser PATH] [--client-id ID] [--tenant T] [--record-shapes DIR] [--log-headers NAMES]
 vtteams login | logout        (add --teams for the unofficial Teams web API; see the disclaimer)
 vtteams config [init]         show the settings in effect / write a commented starter settings file
@@ -290,14 +302,48 @@ title = "on"           # on (default) or off: name the terminal tab "⌨ vtteams
 hyperlinks = "on"      # on (default) or off: mark links as terminal hyperlinks, so Ctrl-click opens the whole address
 credentials = "auto"   # auto or keychain (default): sign-in encrypted with a key in the OS credential store; file: a plain file
 cache = "on"           # on (default) or off: encrypted copy of the chat and teams lists, so they appear at once at start-up
+assistant = "off"      # off (default) or on: run the optional ACP assistant
+assistant_profile = "" # name from [assistant_profiles.NAME]; --assistant-profile / VTTEAMS_ASSISTANT_PROFILE can override
+assistant_cwd = ""     # absolute path overriding the selected profile's cwd; empty uses that profile
+assistant_confirm = "always" # always (default): confirm every write; session: remember approval for later link-free writes in that session and conversation; links always ask again
 log = "info"           # off, error, warn, info, debug or trace
 browser = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 client_id = "..."      # Graph: your Azure app (public client) id
 tenant = "..."         # Graph: tenant id or domain
+
+# Named ACP launch profiles let you switch agents and their MCP tools from this file.
+[assistant_profiles.grok]
+command = ["grok", "--no-auto-update", "agent", "stdio"]
+cwd = "/home/ada/src/app"
+mcp_servers = ["docs"]
+
+[assistant_profiles.codex]
+command = ["codex-acp"]   # after: npm install -g @agentclientprotocol/codex-acp
+cwd = "/home/ada/src/app"
+mcp_servers = ["docs", "github"]
+
+[assistant_mcp_servers.docs]
+command = "docs-mcp"
+args = ["--stdio"]
+
+[assistant_mcp_servers.github]
+command = "github-mcp"
+args = ["--stdio"]
+env = ["GITHUB_PERSONAL_ACCESS_TOKEN"]
 ```
 
-A setting comes from the first place that has it: the command-line flag, the `VTTEAMS_*` environment variable (`VTTEAMS_BACKEND`, `VTTEAMS_KEYMAP`, `VTTEAMS_ENTER`, `VTTEAMS_IMAGES`, `VTTEAMS_CELL_PIXELS`, `VTTEAMS_CLIPBOARD`, `VTTEAMS_FAVORITES`, `VTTEAMS_MAX_CHATS`, `VTTEAMS_PUSH`, `VTTEAMS_ACTIVITY`, `VTTEAMS_AWAY_AFTER`, `VTTEAMS_BELL`, `VTTEAMS_PRESENCE`, `VTTEAMS_TITLE`, `VTTEAMS_HYPERLINKS`, `VTTEAMS_CREDENTIALS`, `VTTEAMS_CACHE`, `VTTEAMS_LOG`, `VTTEAMS_BROWSER`, `VTTEAMS_CLIENT_ID`, `VTTEAMS_TENANT`), the file,
+A setting comes from the first place that has it: the command-line flag, the `VTTEAMS_*` environment variable (`VTTEAMS_BACKEND`, `VTTEAMS_KEYMAP`, `VTTEAMS_ENTER`, `VTTEAMS_IMAGES`, `VTTEAMS_CELL_PIXELS`, `VTTEAMS_CLIPBOARD`, `VTTEAMS_FAVORITES`, `VTTEAMS_MAX_CHATS`, `VTTEAMS_PUSH`, `VTTEAMS_ACTIVITY`, `VTTEAMS_AWAY_AFTER`, `VTTEAMS_BELL`, `VTTEAMS_PRESENCE`, `VTTEAMS_TITLE`, `VTTEAMS_HYPERLINKS`, `VTTEAMS_CREDENTIALS`, `VTTEAMS_CACHE`, `VTTEAMS_ASSISTANT`, `VTTEAMS_ASSISTANT_PROFILE`, `VTTEAMS_ASSISTANT_CWD`, `VTTEAMS_ASSISTANT_CONFIRM`, `VTTEAMS_LOG`, `VTTEAMS_BROWSER`, `VTTEAMS_CLIENT_ID`, `VTTEAMS_TENANT`), the file,
 then the built-in default. `vtteams config` prints what is in effect and where each value came from. A missing file is fine; a misspelt setting or a bad value stops startup with a message naming the file and line. `vtteams logout` works even then. The file holds no secrets: the sign-in tokens are separate files.
+
+Select a configured agent with `assistant_profile = "grok"` (or `--assistant-profile codex` / `VTTEAMS_ASSISTANT_PROFILE=codex`). A profile keeps the executable and arguments as separate argv entries, its absolute working directory, and the names of its extra stdio MCP servers. Server environment entries are variable names only; their values are read from the process environment, sent to the configured agent for the MCP server, and never stored in `config.toml`. `assistant_cwd`, when set, overrides the selected profile's `cwd`. The assistant starts only when a profile is selected; `assistant_cwd` has no effect without one.
+
+The profile's `cwd` is the agent's working directory. Point it at a project to have the assistant help with that code, or at an empty folder if you only want it for Teams. The assistant is told to treat questions as being about Teams and to use that folder only when you ask about its files or code, but this is an instruction, not a security boundary: the agent runs as you, may access other files and credentials available to your account, and may write chat data to disk.
+
+A profile can also ask for a `model`, a reasoning `effort` and a permission `mode` (`model = "opus"`, `effort = "high"`, `mode = "default"`), in the agent's own names; leave them out to keep the agent's default. vtteams sets them on each new session before it is ready, model first because the effort levels depend on it, then the mode. The mode matters when an agent decides tool calls itself: Claude's adapter starts in `auto`, whose safety check can refuse `teams_send` before vtteams is ever asked, while `default` passes the call to vtteams, which applies `assistant_confirm`: `always` asks before every write; `session` asks for approval and, once allowed, skips confirmation for later link-free writes in that assistant session and conversation. Links always require review again. If the agent has no such setting or refuses the value, the status line says so and the session uses the agent's default. `vtteams config` shows what the profile asks for. The first prompt of every session also carries a short fixed briefing (the Teams tools exist, use them and not the working directory, and which chat or channel a bound tab belongs to); the tab shows only what you typed.
+
+For a write that needs confirmation, the preview includes link targets extracted from the actual outgoing HTML; Allow is refused if the targets cannot be verified or every preview row has not been displayed. Separate ACP tool-permission dialogs show the available operation details and fail closed if they cannot be fully reviewed. A write with an ambiguous delivery result is not retried automatically; duplicate protection does not catch every equivalent rewrite and is reset on application restart, so inspect the conversation before restarting or retrying. Assistant state and transcripts are bounded, and unreadable or oversized state files are preserved rather than overwritten. If sealed assistant state exists but its key is unavailable, saving is blocked rather than falling back to plaintext. See [docs/details.md](docs/details.md#assistant).
+
+On macOS, an agent launched through `npx` (or `npm exec`) puts a bouncing generic "exec" icon in the Dock for as long as it runs, because the npm launcher registers with the window server. A program started directly does not. Install the agent once and put the installed command in `command` instead of `npx`: `npm install -g @agentclientprotocol/claude-agent-acp` gives `claude-agent-acp`, and `npm install -g @agentclientprotocol/codex-acp` gives `codex-acp`. Checked by running the Claude adapter's entry point with `node`. The global install's commands, the Codex adapter itself (only its command name was read from the registry) and launchers such as `uvx` are untested.
 
 ### Clipboard
 

@@ -540,6 +540,101 @@ pub fn html_to_markdown(html: &str, me_id: &str) -> String {
     tidy(&md)
 }
 
+/// Link and image destinations in generated outgoing HTML. The HTML5 parser supplies exactly the attribute values the
+/// browser would see, including one pass of character-reference decoding. `None` means the payload contains a target
+/// or active construct the Markdown preview does not model, so approval must fail closed.
+pub fn outgoing_html_targets(html: &str) -> Option<Vec<String>> {
+    if nests_too_deeply(html) || has_more_elements_than(html, MAX_HTML_ELEMENTS) {
+        return None;
+    }
+    let tree = HtmlToMarkdown::new().html_to_tree(html).ok()?;
+    let mut pending = vec![tree.root()];
+    let mut targets = Vec::new();
+    while let Some(node) = pending.pop() {
+        if let Some(tag) = node.tag_name() {
+            if matches!(
+                tag,
+                "base"
+                    | "embed"
+                    | "form"
+                    | "frame"
+                    | "frameset"
+                    | "iframe"
+                    | "link"
+                    | "math"
+                    | "meta"
+                    | "object"
+                    | "portal"
+                    | "script"
+                    | "source"
+                    | "style"
+                    | "svg"
+                    | "track"
+                    | "video"
+                    | "audio"
+            ) {
+                return None;
+            }
+            for (name, value) in node.attrs().iter() {
+                if name.starts_with("on")
+                    || matches!(
+                        name,
+                        "action"
+                            | "attributionsrc"
+                            | "archive"
+                            | "background"
+                            | "cite"
+                            | "classid"
+                            | "codebase"
+                            | "data"
+                            | "formaction"
+                            | "imagesrcset"
+                            | "longdesc"
+                            | "manifest"
+                            | "ping"
+                            | "poster"
+                            | "profile"
+                            | "srcdoc"
+                            | "srcset"
+                            | "usemap"
+                    )
+                {
+                    return None;
+                }
+                match name {
+                    "href" if tag == "a" && !value.is_empty() => targets.push(value.to_owned()),
+                    "href" if tag == "a" => return None,
+                    "href" => return None,
+                    "src" if tag == "img" && !value.is_empty() => targets.push(value.to_owned()),
+                    "src" if tag == "img" => return None,
+                    "src" => return None,
+                    "style" if !safe_payload_style(value) => return None,
+                    _ => {}
+                }
+            }
+        }
+        let mut child = node.last_child();
+        while let Some(sibling) = child {
+            child = sibling.prev_sibling();
+            pending.push(sibling);
+        }
+    }
+    Some(targets)
+}
+
+/// The only inline style emitted by the sender is a syntax-colour value. Permit that exact harmless form, not CSS that
+/// could introduce an unpreviewed `url(...)` fetch.
+fn safe_payload_style(value: &str) -> bool {
+    let Some((property, colour)) = value.split_once(':') else {
+        return false;
+    };
+    let colour = colour.trim();
+    property.trim().eq_ignore_ascii_case("color")
+        && colour.len() == 7
+        && colour.starts_with('#')
+        && colour[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Collapse runs of blank lines and trim trailing spaces outside code fences; a fence's own blank lines are kept
 /// exactly as sent, since two blank lines between (say) two Python function definitions are meaningful there.
 pub fn tidy(md: &str) -> String {
@@ -1228,7 +1323,8 @@ fn find_mentions(
     }
     (out, mentions, ambiguous, found)
 }
-fn escape_html(s: &str) -> String {
+/// Escape text embedded in generated HTML, including the labels of outgoing mentions.
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1467,6 +1563,7 @@ pub fn markdown_to_html_noting(
             &format!("<at id=\"{}\">{}</at>", m.id, escape_html(&m.name)),
         );
     }
+
     (out, mentions, ambiguous)
 }
 
@@ -1474,6 +1571,20 @@ pub fn markdown_to_html_noting(
 mod tests {
     use super::*;
     use teams_client::Attachment;
+
+    #[test]
+    fn outgoing_html_target_walk_handles_html5_nesting_hidden_from_the_lexical_check() {
+        let html = format!(
+            "{}<a href=\"https://example.test/deep\">link</a>{}",
+            "<div></span>".repeat(1000),
+            "</div>".repeat(1000)
+        );
+        assert!(!nests_too_deeply(&html));
+        assert_eq!(
+            outgoing_html_targets(&html),
+            Some(vec!["https://example.test/deep".into()])
+        );
+    }
 
     #[test]
     fn mention_markers_are_disjoint_from_inline_style_markers() {
@@ -1487,6 +1598,59 @@ mod tests {
             id: id.into(),
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn outgoing_html_targets_are_taken_from_payload_attributes_and_decode_entities_once() {
+        let html = r#"<p><a href="HTTPS://example.test/?a=1&amp;b=2">web</a><a href="https://example.test/?one=&amp;amp;">one</a><a href="https://example.test/?two=&amp;amp;amp;">two</a><img src="javascript:run&#x1b;"><span style="color:#abcdef">code</span></p>"#;
+        assert_eq!(
+            outgoing_html_targets(html),
+            Some(vec![
+                "HTTPS://example.test/?a=1&b=2".to_owned(),
+                "https://example.test/?one=&amp;".to_owned(),
+                "https://example.test/?two=&amp;amp;".to_owned(),
+                "javascript:run\u{1b}".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn outgoing_html_targets_follow_html5_unquoted_attribute_and_reference_semantics() {
+        assert_eq!(
+            outgoing_html_targets("<a href=javascript:alert(1)>open</a>"),
+            Some(vec!["javascript:alert(1)".to_owned()])
+        );
+        assert_eq!(
+            outgoing_html_targets("<a href=\"https://example.test/?x=&unknown;\">open</a>"),
+            Some(vec!["https://example.test/?x=&unknown;".to_owned()])
+        );
+    }
+
+    #[test]
+    fn outgoing_html_targets_fail_closed_on_unmodeled_url_or_active_constructs() {
+        assert_eq!(outgoing_html_targets("<a href=\"\">empty</a>"), None);
+        assert_eq!(
+            outgoing_html_targets("<form action=\"https://example.test/post\"></form>"),
+            None
+        );
+        assert_eq!(
+            outgoing_html_targets("<img srcset=\"https://a.test/1 1x, https://b.test/2 2x\">"),
+            None
+        );
+        assert_eq!(
+            outgoing_html_targets(
+                "<meta http-equiv=\"refresh\" content=\"0;url=https://example.test\">"
+            ),
+            None
+        );
+        assert_eq!(
+            outgoing_html_targets("<a href=\"https://example.test\" onclick=\"run()\">open</a>"),
+            None
+        );
+        assert_eq!(
+            outgoing_html_targets("<div style=\"background:url(https://example.test)\"></div>"),
+            None
+        );
     }
 
     #[test]

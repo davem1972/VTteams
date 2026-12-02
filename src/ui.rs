@@ -1,5 +1,6 @@
 //! All drawing.
 
+use crate::agent::permit;
 use crate::app::{App, EMOJI_COLUMNS, EMOJI_ROWS, EmojiTarget, Focus, Overlay, SignIn};
 use crate::editor::{Keymap, Mode};
 use crate::emoji;
@@ -31,17 +32,19 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 /// rows. This is the only place drawing state changes; [`draw`] only reads.
 pub fn prepare(app: &mut App, area: Rect) {
     let chats_focused = app.focus == Focus::Chats;
+    // The box is a prompt to the assistant, not a Teams message (see `App::assistant_tab_active`).
+    let prompting = app.assistant_tab_active();
     // What the banner has to say, from the clock as it is now: a note whose time is up leaves at the next frame.
     let now = Utc::now();
     let notes = app.banner_entries(now);
     // Only worth working out while there is an `@` to colour (a channel's people are found from its messages).
-    let people = if app.editor.lines().iter().any(|l| l.contains('@')) {
+    let people = if !prompting && app.editor.lines().iter().any(|l| l.contains('@')) {
         MentionPeople::new(app.mention_candidates().into_owned(), app.me_id())
     } else {
         MentionPeople::default()
     };
     let (editor, view) = (&app.editor, &mut app.view);
-    let geometry = view::layout(
+    let mut geometry = view::layout(
         area,
         chats_focused,
         |width, most| {
@@ -60,11 +63,18 @@ pub fn prepare(app: &mut App, area: Rect) {
             view.editor_rows.lines.len()
         },
     );
+    if let Overlay::AgentPermission(pending) = &app.overlay {
+        geometry.agent_permission_plan = Some(permit::plan(area, &pending.permission));
+    }
+    if let Overlay::AgentWrite(write) = &mut app.overlay {
+        geometry.agent_write_plan = Some(permit::write_plan(area, write));
+    }
     // `layout` may have given the banner fewer rows than it wanted (a short terminal), or none, or not asked at all
     // (one pane shown): what is kept is what has room.
     view.banner.truncate(geometry.banner.height as usize);
     view.geometry = geometry.clone();
     view.screen = area;
+    app.fit_agent_settings(area);
 
     if geometry.list_body != Rect::default() {
         let vis = app.visible_chats();
@@ -222,6 +232,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Overlay::Status { sel } => draw_status(frame, app, sel, area),
         Overlay::Emoji { target, query, sel } => draw_emoji(frame, app, &target, &query, sel, area),
         Overlay::SignIn { .. } => draw_sign_in(frame, app, area),
+        Overlay::AgentPermission(pending) => draw_agent_permission(frame, app, &pending, area),
+        Overlay::AgentWrite(write) => draw_agent_write(frame, app, &write, area),
+        Overlay::AgentSettings => {
+            if let Some(form) = app.agent_settings_form() {
+                crate::form::draw(frame, form, area);
+            }
+        }
         Overlay::Search => draw_search(frame, app, area),
         Overlay::None => {}
     }
@@ -1091,6 +1108,9 @@ fn draw_chat_title(frame: &mut Frame<'_>, app: &App, chat: &Chat, area: Rect) {
         DIM,
     ));
     l0.extend([Span::raw("  "), pill(kind, color)]);
+    if let Some(status) = app.agent_chat_status() {
+        l0.extend([Span::raw(" "), pill(&status, ACCENT)]);
+    }
     // Said in words in a 1:1 chat, whose title is just that name.
     if chat.kind == ChatKind::OneOnOne
         && chat
@@ -1246,6 +1266,9 @@ pub fn transcript_hint_labels(st: &crate::app::ChatState, text_area: Rect) -> Ve
 
 /// The labels over the open chat's transcript, as drawn: none when it shows no messages.
 pub fn hint_labels_of(app: &App, g: &Geometry) -> Vec<HintLabel> {
+    if app.assistant_tab_active() {
+        return Vec::new();
+    }
     match app.state() {
         Some(st) if st.loaded && !st.messages().is_empty() && g.transcript != Rect::default() => {
             transcript_hint_labels(st, g.transcript)
@@ -1298,7 +1321,10 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &App, g: &Geometry) {
 
     let t = &st.transcript;
     let h = text_area.height as usize;
-    let sel_range = (t.starts.get(st.sel).copied(), t.ends.get(st.sel).copied());
+    let sel_range = match st.selected_lines() {
+        Some((start, end)) => (Some(start), Some(end)),
+        None => (None, None),
+    };
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
     for (i, l) in t.lines.iter().enumerate().skip(st.scroll).take(h) {
         let in_sel = focused && matches!(sel_range, (Some(s), Some(e)) if i >= s && i <= e);
@@ -1894,6 +1920,14 @@ fn build_editor_rows(
 
 /// What the message box is for, and its colour: the label of its pill when focused.
 fn editor_label(app: &App) -> (&'static str, ratatui::style::Color) {
+    // A prompt to the assistant is red, so that it cannot be taken for a message to a person; a message keeps the colours
+    // it has always had.
+    if app.editing_agent_write() {
+        return ("EDITING DRAFT", WARN);
+    }
+    if app.assistant_tab_active() {
+        return ("PROMPT", ERR);
+    }
     // The standard keymap has no modes, so there is nothing to name but what the box is for.
     let in_thread = app.is_replying() && app.current_channel().is_some();
     if app.is_editing() {
@@ -2021,6 +2055,18 @@ fn draw_reply_connector(frame: &mut Frame<'_>, app: &App, g: &Geometry) {
     }
     put(left, g.editor.y, "┴");
 }
+
+/// What an empty assistant prompt says about sending it. The keys are the Teams message box's, so they follow the
+/// keymap, the `enter` setting and, with vim keys, the mode (Enter sends in normal mode and adds a line in insert mode).
+fn assistant_prompt_hint(app: &App) -> &'static str {
+    match (app.keymap, app.enter_sends, app.editor.mode()) {
+        (Keymap::Standard, true, _) => " Type a prompt; ⏎ sends it, shift+⏎ adds a line",
+        (Keymap::Standard, false, _) => " Type a prompt; ⏎ adds a line, ^s or shift+⏎ sends it",
+        (Keymap::Vim, _, Mode::Insert) => " Type a prompt; shift+⏎ or ^s sends it, ⏎ adds a line",
+        (Keymap::Vim, _, _) => " Press i to type a prompt; ⏎ sends it",
+    }
+}
+
 fn draw_editor(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let rows = &app.view.editor_rows;
     let focused = app.focus == Focus::Editor;
@@ -2102,7 +2148,19 @@ fn draw_editor(frame: &mut Frame<'_>, app: &App, area: Rect) {
         return; // a terminal too short to show any of the editor
     }
     let top = app.view.editor_top;
-    if app.editor.is_empty() && app.current_channel().is_some() && !app.can_post_here() {
+    if app.assistant_tab_active() && app.editor.is_empty() {
+        let text = if app.agent_prompt_open() {
+            " Assistant is responding — Esc cancels"
+        } else if app.agent_ready() {
+            assistant_prompt_hint(app)
+        } else {
+            " Assistant session is starting"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, Style::new().fg(DIM)))),
+            inner,
+        );
+    } else if app.editor.is_empty() && app.current_channel().is_some() && !app.can_post_here() {
         // Said whether or not the box has the keyboard: nothing typed here can be sent yet.
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -2242,6 +2300,36 @@ fn fit_hints(
 /// The key hints for where the keyboard is: the chat list's, with the tab keys added when there are tabs, or the teams
 /// list's own; and in a channel, without the keys for what cannot be done there yet (replying and editing).
 fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.assistant_tab_active() {
+        return match app.focus {
+            Focus::Chats => vec![
+                ("↑↓", "select chat"),
+                ("^g", "message"),
+                ("F7", "favourite"),
+                ("F1", "help"),
+            ],
+            Focus::Messages => vec![
+                ("↑↓", "scroll"),
+                ("→ ⏎", "compose"),
+                ("^g", "message"),
+                ("F1", "help"),
+            ],
+            Focus::Editor => vec![
+                ("⏎", "prompt"),
+                ("shift+⏎", "new line"),
+                (
+                    "esc",
+                    if app.agent_prompt_open() {
+                        "cancel turn"
+                    } else {
+                        "chat"
+                    },
+                ),
+                ("^g", "message"),
+                ("F1", "help"),
+            ],
+        };
+    }
     let standard = app.keymap == Keymap::Standard;
     if app.focus == Focus::Chats && app.on_teams_tab() {
         return if standard {
@@ -2255,10 +2343,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             if app.current_channel().is_some() {
                 hints.push(("^f", "search"));
             }
+            if app.assistant_available() {
+                hints.push(("^g", "assistant"));
+            }
             hints.extend([("alt+1", "chats"), ("F5", "refresh"), ("F1", "help")]);
             hints
         } else {
-            vec![
+            let mut hints = vec![
                 ("j/k", "move"),
                 ("l ⏎", "open / fold"),
                 ("h", "fold"),
@@ -2266,9 +2357,12 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("gt", "chats"),
                 ("i", "compose"),
                 ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
-            ]
+            ];
+            if app.assistant_available() {
+                hints.push(("^g", "assistant"));
+            }
+            hints.extend([("?", "help"), ("q", "quit")]);
+            hints
         };
     }
     let mut hints = base_hints(app);
@@ -2404,7 +2498,11 @@ fn draw_command_panel(frame: &mut Frame<'_>, app: &App, area: Rect) {
         None => Line::from(vec![
             Span::styled(" ❯ ", Style::new().fg(DIM)),
             Span::styled(
-                if app.keymap == Keymap::Standard {
+                if app.assistant_available() && app.keymap == Keymap::Standard {
+                    "press ^p or click here for commands  ·  ^g prompts the assistant  ·  ^n starts a chat  ·  F1 shows the keys"
+                } else if app.assistant_available() {
+                    "press : or click here for commands  ·  :agent on starts the assistant  ·  :new <name or email> starts a chat  ·  :help"
+                } else if app.keymap == Keymap::Standard {
                     "press ^p or click here for commands  ·  ^n starts a chat  ·  F1 shows the keys"
                 } else {
                     "press : or click here for commands  ·  :new <name or email> starts a chat  ·  :help"
@@ -2479,12 +2577,23 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, g: &Geometry) {
         );
     }
 
-    let mut spans = vec![Span::raw(" ")];
-    for (k, label) in fit_hints(hints(app), keys.width as usize) {
-        spans.push(chip(k));
-        spans.push(Span::styled(format!(" {label}  "), Style::new().fg(SUBTLE)));
+    if let Some(notice) = app.startup_notice() {
+        let notice: String = notice.chars().filter(|c| !c.is_control()).collect();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&format!(" ⚠ {notice}"), keys.width as usize),
+                Style::new().fg(ERR).bold(),
+            ))),
+            keys,
+        );
+    } else {
+        let mut spans = vec![Span::raw(" ")];
+        for (k, label) in fit_hints(hints(app), keys.width as usize) {
+            spans.push(chip(k));
+            spans.push(Span::styled(format!(" {label}  "), Style::new().fg(SUBTLE)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), keys);
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), keys);
 }
 
 fn popup(frame: &mut Frame<'_>, area: Rect, w: u16, h: u16, title: &str) -> Rect {
@@ -2542,6 +2651,236 @@ fn draw_sign_in(frame: &mut Frame<'_>, app: &App, area: Rect) {
         frame.render_widget(
             Paragraph::new(Span::styled(format!(" {label}"), style)).style(style),
             *rect,
+        );
+    }
+}
+
+fn draw_agent_permission(
+    frame: &mut Frame<'_>,
+    app: &App,
+    pending: &crate::agent::permit::PendingPermission,
+    area: Rect,
+) {
+    let plan = app
+        .view
+        .geometry
+        .agent_permission_plan
+        .clone()
+        .unwrap_or_else(|| permit::plan(area, &pending.permission));
+    if plan.outer == Rect::default() {
+        return;
+    }
+    frame.render_widget(Clear, plan.outer);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(gradient(0.6)))
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                "Assistant permission",
+                Style::new().fg(gradient(0.3)).bold(),
+            ),
+            Span::raw(" "),
+        ]))
+        .style(Style::new().bg(PANEL_BG));
+    frame.render_widget(block, plan.outer);
+    let title_lines = permit::wrap_label(
+        &teams_client::clean(&pending.permission.title),
+        usize::from(plan.title.width),
+    )
+    .into_iter()
+    .take(usize::from(plan.title.height))
+    .map(|line| Line::from(Span::styled(line, Style::new().fg(TEXT).bold())))
+    .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(title_lines), plan.title);
+    for (detail, rect) in pending.permission.details.iter().zip(&plan.details) {
+        let lines = permit::wrap_label(&teams_client::clean(detail), usize::from(rect.width))
+            .into_iter()
+            .take(usize::from(rect.height))
+            .map(|line| Line::from(Span::styled(line, Style::new().fg(SUBTLE))))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), *rect);
+    }
+    for (index, (option, rect)) in pending
+        .permission
+        .options
+        .iter()
+        .zip(plan.options.iter())
+        .enumerate()
+    {
+        let selected = pending.selected == Some(index);
+        let style = if selected {
+            Style::new().fg(WHITE).bg(POPUP_SEL_BG).bold()
+        } else {
+            Style::new().fg(TEXT).bg(PANEL_BG)
+        };
+        let marker = if selected { "▶ " } else { "  " };
+        let label = permit::permission_option_label(option);
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!("{marker}{label}"), style)).style(style),
+            *rect,
+        );
+    }
+    if plan.cancel.height > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                if plan.reviewable {
+                    " Esc cancels "
+                } else {
+                    " Blocked; Esc cancels "
+                },
+                Style::new()
+                    .fg(if plan.reviewable { SUBTLE } else { ERR })
+                    .bg(PANEL_BG),
+            )),
+            plan.cancel,
+        );
+    }
+}
+
+fn draw_agent_write(
+    frame: &mut Frame<'_>,
+    app: &App,
+    write: &crate::agent::permit::WritePermit,
+    area: Rect,
+) {
+    let plan = app
+        .view
+        .geometry
+        .agent_write_plan
+        .clone()
+        .unwrap_or_else(|| permit::write_plan(area, write));
+    if plan.outer == Rect::default() {
+        return;
+    }
+    frame.render_widget(Clear, plan.outer);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(WARN))
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Confirm Teams write", Style::new().fg(WARN).bold()),
+            Span::raw(" "),
+        ]))
+        .style(Style::new().bg(PANEL_BG));
+    frame.render_widget(block, plan.outer);
+    // A label is wrapped to the rows the plan gave it, so all of it is shown.
+    let label = |frame: &mut Frame<'_>, value: String, color, rect: Rect| {
+        if rect.height == 0 {
+            return;
+        }
+        let lines = permit::wrap_label(&value, usize::from(rect.width))
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, Style::new().fg(color))))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), rect);
+    };
+    label(
+        frame,
+        format!("To: {}", write.recipient),
+        TEXT,
+        plan.recipient,
+    );
+    label(
+        frame,
+        format!("Action: {}", write.action),
+        WARN,
+        plan.action,
+    );
+    for (detail, rect) in write.details.iter().zip(&plan.details) {
+        label(frame, detail.clone(), SUBTLE, *rect);
+    }
+    if let Some(audience) = &write.audience {
+        label(frame, audience.clone(), WARN, plan.audience);
+    }
+    label(
+        frame,
+        "Message to send (Markdown):".to_owned(),
+        SUBTLE,
+        plan.payload_label,
+    );
+    if plan.payload.height > 0 {
+        let total = app.write_preview_line_count(write, &plan);
+        let max_scroll = plan.payload_scroll_limit(total);
+        let scroll = write
+            .scroll
+            .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+        let lines = app.write_preview_lines(write, usize::from(plan.payload_text().width));
+        // The panel is filled whole; the text sits in from its edges.
+        frame.render_widget(
+            Block::new().style(Style::new().fg(TEXT).bg(CHIP_BG)),
+            plan.payload,
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .scroll((scroll, 0))
+                .style(Style::new().fg(TEXT).bg(CHIP_BG)),
+            plan.payload_text(),
+        );
+    }
+    if plan.allow.height > 0 {
+        let style = if write.allow_selected {
+            Style::new().fg(BG).bg(OK).bold()
+        } else {
+            Style::new().fg(TEXT).bg(CHIP_BG)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if write.allow_selected {
+                    " ▶ Allow "
+                } else {
+                    "   Allow "
+                },
+                style,
+            )))
+            .style(style),
+            plan.allow,
+        );
+        let style = if write.allow_selected {
+            Style::new().fg(TEXT).bg(CHIP_BG)
+        } else {
+            Style::new().fg(WHITE).bg(POPUP_SEL_BG).bold()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if write.allow_selected {
+                    "   Reject "
+                } else {
+                    " ▶ Reject "
+                },
+                style,
+            )))
+            .style(style),
+            plan.reject,
+        );
+    }
+    if plan.footer.height > 0 {
+        let total = app.write_preview_line_count(write, &plan);
+        let max_scroll = plan.payload_scroll_limit(total);
+        let remaining = max_scroll.saturating_sub(usize::from(write.scroll));
+        let reviewed = write.preview_coverage_rows(&plan, total);
+        let position = if remaining == 0 {
+            "tail visible".to_owned()
+        } else {
+            format!("{remaining} below · End")
+        };
+        let review = format!("{reviewed}/{total} rows reviewed · {position}");
+        let controls = if write.editable {
+            "e edit · Tab/←→ · Enter · Esc · PgDn/wheel"
+        } else {
+            "Tab/←→ · Enter · Esc · PgDn/wheel"
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate(
+                    &format!("{review} · {controls}"),
+                    usize::from(plan.footer.width),
+                ),
+                Style::new().fg(DIM),
+            )),
+            plan.footer,
         );
     }
 }
@@ -3275,12 +3614,22 @@ const STANDARD_HELP: [HelpSection; 5] = [
 
 /// The lines of the help for `keymap`: its sections, then a few lines on writing and closing.
 /// [`help_lines_for`] with Enter sending, which is what the standard keymap does unless the `enter` setting says otherwise.
+#[cfg(test)]
 pub fn help_lines(keymap: Keymap) -> Vec<Line<'static>> {
     help_lines_for(keymap, true)
 }
 
 /// The lines of the help for `keymap` when a plain Enter sends (`enter_sends`) or adds a line (standard keymap only).
+#[cfg(test)]
 pub fn help_lines_for(keymap: Keymap, enter_sends: bool) -> Vec<Line<'static>> {
+    help_lines_for_assistant(keymap, enter_sends, false)
+}
+
+pub(crate) fn help_lines_for_assistant(
+    keymap: Keymap,
+    enter_sends: bool,
+    assistant_available: bool,
+) -> Vec<Line<'static>> {
     let (sections, footer): (&[HelpSection], &str) = match keymap {
         Keymap::Vim => (
             &VIM_HELP,
@@ -3312,6 +3661,38 @@ pub fn help_lines_for(keymap: Keymap, enter_sends: bool) -> Vec<Line<'static>> {
         }
         lines.push(Line::default());
     }
+    if assistant_available {
+        lines.push(Line::from(Span::styled(
+            " Assistant",
+            Style::new().fg(gradient(0.2)).bold(),
+        )));
+        for (key, description) in [
+            (
+                "^g",
+                "turn the box into a prompt for this chat's assistant (the box turns red), and back",
+            ),
+            (
+                "⏎  modified ⏎",
+                "send a prompt / add a line in the prompt box",
+            ),
+            ("esc", "cancel a running turn; otherwise leave the box"),
+            (
+                ":agent on  :agent off  :agent settings",
+                "show / hide this chat's assistant (its conversation is kept) / edit its folders, instructions, model",
+            ),
+            (
+                ":agent unbind  :agent stop",
+                "remove it from this chat for good / stop the assistant process",
+            ),
+        ] {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("{key:<32}"), Style::new().fg(WARN)),
+                Span::styled(description.to_string(), Style::new().fg(TEXT)),
+            ]));
+        }
+        lines.push(Line::default());
+    }
     lines.push(Line::from(Span::styled(" Write Markdown: **bold**, `code`, ```lang fences```, @Name mentions (typing @ offers the chat's people, or in a channel those who have posted there: Up/Down, Tab or Enter, Esc), :emoji: — sent as Teams HTML.", Style::new().fg(SUBTLE))));
     lines.push(Line::from(Span::styled(footer, Style::new().fg(SUBTLE))));
     lines.push(Line::from(Span::styled(
@@ -3321,7 +3702,14 @@ pub fn help_lines_for(keymap: Keymap, enter_sends: bool) -> Vec<Line<'static>> {
     lines
 }
 
+pub(crate) fn help_rows_for(keymap: Keymap, height: u16, assistant_available: bool) -> usize {
+    help_lines_for_assistant(keymap, true, assistant_available)
+        .len()
+        .min(usize::from(height.saturating_sub(4)))
+}
+
 /// How many rows of help fit on a terminal `height` rows high (the popup keeps a row of margin and a border).
+#[cfg(test)]
 pub fn help_rows(keymap: Keymap, height: u16) -> usize {
     help_lines(keymap)
         .len()
@@ -3329,7 +3717,7 @@ pub fn help_rows(keymap: Keymap, height: u16) -> usize {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App, scroll: usize) {
-    let lines = help_lines_for(app.keymap, app.enter_sends);
+    let lines = help_lines_for_assistant(app.keymap, app.enter_sends, app.assistant_available());
     let inner = popup(frame, area, 100, lines.len() as u16 + 2, "Keys");
     // Short terminals show a window onto the help; the scroll position is kept within it.
     let most = lines.len().saturating_sub(usize::from(inner.height));
@@ -3368,6 +3756,7 @@ pub fn render_to_ansi(app: &mut App, width: u16, height: u16) -> String {
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
     terminal.draw(|f| render(f, app)).expect("draw");
+    app.agent_write_frame_succeeded();
     let buf = terminal.backend().buffer().clone();
     let mut out = String::new();
     for y in 0..buf.area.height {
@@ -3401,6 +3790,7 @@ pub fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
     terminal.draw(|f| render(f, app)).expect("draw");
+    app.agent_write_frame_succeeded();
     let buf = terminal.backend().buffer().clone();
     let mut out = String::new();
     for y in 0..buf.area.height {
@@ -3472,6 +3862,26 @@ mod tests {
     }
     use super::*;
     use crate::editor::Editor;
+    use std::sync::Arc;
+
+    #[test]
+    fn assistant_storage_warning_stays_visible_over_transient_status() {
+        let (mut app, _) = App::for_test(Arc::new(crate::demo::DemoBackend::instant()));
+        app.set_startup_notice(
+            "assistant session state is NOT being saved\u{1b}[31m\n forged status",
+        );
+        app.set_status("URGENT: send delivery is unconfirmed", true);
+        let rendered = render_to_string(&mut app, 120, 40);
+        assert!(
+            rendered.contains("assistant session state is NOT being saved"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("URGENT: send delivery is unconfirmed"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+    }
 
     #[test]
     fn the_attendee_line_names_as_many_people_as_fit_and_counts_the_rest() {

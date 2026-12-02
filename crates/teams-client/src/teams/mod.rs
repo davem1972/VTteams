@@ -27,6 +27,17 @@ mod trouter;
 pub use auth::{TeamsSession, sign_in};
 pub use browser::BrowserOptions;
 
+/// Request shutdown of browsers launched for Teams sign-in by this process.
+///
+/// Call this before terminating the process without unwinding, such as with `std::process::exit`. It requests
+/// termination only for browser child processes launched by this library, prevents later launches, and does not wait
+/// for a sign-in worker or child completion. Termination is best effort: portable safe Rust cannot cancel a process
+/// creation already in progress, so it could return after this function and the parent have exited; the operating
+/// system can also reject a kill request. Either case can leave a browser running.
+pub fn shutdown_browser_sign_in() {
+    browser::shutdown_active_browsers();
+}
+
 use crate::error::{Error, Result};
 use crate::headerlog::HeaderLog;
 use crate::http::{self, Call, Headers, urlencode};
@@ -2330,6 +2341,10 @@ impl Backend for TeamsBackend {
         })
     }
 
+    fn can_quote_reply(&self) -> bool {
+        true
+    }
+
     fn can_favorite(&self) -> bool {
         // Optimistic until a read has told us otherwise: most accounts can, and finding out needs a request this
         // synchronous method cannot make.
@@ -2786,6 +2801,14 @@ mod tests {
 
     fn token_reply(token: &str) -> Reply {
         Reply::status(200).json(&json!({"access_token": token, "expires_in": 3600}).to_string())
+    }
+
+    #[test]
+    fn teams_web_supports_quoted_replies_without_a_capability_request() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        assert!(b.can_quote_reply());
+        assert!(server.seen().is_empty());
     }
 
     fn authz_reply(skype_token: &str) -> Reply {

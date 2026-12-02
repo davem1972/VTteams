@@ -97,7 +97,6 @@ impl ImageStore {
             self.order.push_back(url.to_string());
         }
     }
-
     pub fn set(&mut self, url: &str, state: ImgState) {
         if self.map.insert(url.to_string(), state).is_none() {
             self.order.push_back(url.to_string());
@@ -325,7 +324,7 @@ pub fn split_segments(md: &str) -> Vec<Segment> {
         while let Some(img) = find_image(rest) {
             prose.push_str(&rest[..img.start]);
             flush(&mut prose, &mut out);
-            if img.src.starts_with("http") {
+            if img.src.starts_with("http") && !img.src.chars().any(char::is_control) {
                 out.push(Segment::Image {
                     url: img.src,
                     alt: img.alt,
@@ -514,6 +513,7 @@ fn number_links_marked(md: &str, links: &mut Vec<String>, mark: bool) -> String 
         // Text that looks like an address but names a different one is numbered like any other label, so the real
         // destination is what the link list (and the status line on opening) shows.
         if ok
+            && !dest.chars().any(char::is_control)
             && !text.trim().is_empty()
             && !(looks_like_address(&text) && same_address(&text, &dest))
         {
@@ -522,7 +522,7 @@ fn number_links_marked(md: &str, links: &mut Vec<String>, mark: bool) -> String 
             // (as it is for `[https://a](https://b)`, the mismatch case above), gluing the number onto it
             // makes it read, and get matched by a terminal's own URL detector, as part of the address.
             out.push_str(&format!("{} [{n}]", link_label(&text, n, &dest)));
-        } else if ok {
+        } else if ok && !dest.chars().any(char::is_control) {
             // Link text is the URL itself (or empty): keep it visible and openable.
             let n = link_number(links, &dest);
             let shown = if text.trim().is_empty() { &dest } else { &text };
@@ -813,6 +813,17 @@ pub fn render_body(md: &str, width: usize, ctx: &Ctx<'_>) -> Rendered {
         }
         link_rows.push((start..lines.len(), url.clone()));
     }
+    let mut changed_lines = HashSet::new();
+    for (index, line) in lines.iter_mut().enumerate() {
+        for span in &mut line.spans {
+            let visible = visible_destination(&span.content);
+            if visible.as_str() != span.content.as_ref() {
+                span.content = visible.into();
+                changed_lines.insert(index);
+            }
+        }
+    }
+    link_cells.retain(|(line, ..)| !changed_lines.contains(line));
     Rendered {
         lines,
         links,
@@ -821,6 +832,93 @@ pub fn render_body(md: &str, width: usize, ctx: &Ctx<'_>) -> Rendered {
         link_rows,
         link_cells,
     }
+}
+
+/// Render a write preview and make every Markdown link or image destination visible, including destinations the
+/// ordinary message renderer intentionally does not turn into a numbered link or HTML-to-Markdown omitted.
+pub fn render_write_preview(
+    md: &str,
+    payload_targets: Option<&[String]>,
+    width: usize,
+    ctx: &Ctx<'_>,
+) -> Vec<Line<'static>> {
+    let wrap_width = width.max(1);
+    let width = wrap_width.max(16);
+    let mut rendered = render_body(md, width, ctx);
+    let mut displayed: HashSet<String> = rendered.links.iter().cloned().collect();
+    let mut targets = Vec::new();
+    if payload_targets.is_none() {
+        for event in pulldown_cmark::Parser::new(md) {
+            let destination = match event {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. })
+                | pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) => {
+                    dest_url.to_string()
+                }
+                _ => continue,
+            };
+            targets.push(destination);
+        }
+    }
+    if let Some(payload_targets) = payload_targets {
+        targets.extend(payload_targets.iter().cloned());
+    }
+    for destination in targets {
+        if !displayed.insert(destination.clone()) {
+            continue;
+        }
+        let number = rendered.links.len() + 1;
+        rendered.links.push(destination.clone());
+        let label = format!("[{number}] ");
+        let room = width.saturating_sub(label.width()).max(1);
+        let shown = if destination.is_empty() {
+            "(empty destination)".to_owned()
+        } else {
+            visible_destination(&destination)
+        };
+        for (index, piece) in split_by_width(&shown, room).into_iter().enumerate() {
+            let lead = if index == 0 {
+                Span::styled(
+                    label.clone(),
+                    Style::new().fg(LINK).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw(" ".repeat(label.width()))
+            };
+            rendered.lines.push(Line::from(vec![
+                lead,
+                Span::styled(piece, Style::new().fg(DIM)),
+            ]));
+        }
+    }
+    rendered
+        .lines
+        .into_iter()
+        .flat_map(|line| wrap_line(&line, wrap_width))
+        .collect()
+}
+
+/// Make control and formatting characters visible without placing them in terminal cells or link targets.
+fn visible_destination(destination: &str) -> String {
+    let mut shown = String::with_capacity(destination.len());
+    for c in destination.chars() {
+        if c.is_control()
+            || crate::inline_style::is_marker(c)
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+        {
+            shown.push_str(&format!("\\u{{{:04X}}}", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// `s` cut into pieces no wider than `room` columns (at least one character each), by grapheme cluster.
@@ -1082,6 +1180,111 @@ mod tests {
         );
         assert_eq!(out, "see docs [1] and again [1], b [2]");
         assert_eq!(links.len(), 2);
+    }
+
+    #[test]
+    fn a_write_preview_shows_link_destinations_the_message_renderer_does_not_number() {
+        let store = ImageStore::default();
+        let never = |_: &str| false;
+        let ctx = Ctx {
+            images: &store,
+            mode: ImgMode::Off,
+            spinner: "⠋",
+            fetchable: &never,
+            keymap: crate::editor::Keymap::default(),
+        };
+        let label = "x".repeat(400);
+        let md = format!("[{label}](javascript:doNotRun) [relative](//cdn.example.test/item)");
+        let lines = render_write_preview(&md, None, 60, &ctx);
+        let shown = lines.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(shown.contains("javascript:doNotRun"), "{shown}");
+        assert!(shown.contains("//cdn.example.test/item"), "{shown}");
+        assert!(lines.iter().all(|line| line_width(line) <= 60));
+    }
+
+    #[test]
+    fn a_write_preview_wraps_long_image_captions_and_code_headers() {
+        let store = ImageStore::default();
+        let never = |_: &str| false;
+        let ctx = Ctx {
+            images: &store,
+            mode: ImgMode::Off,
+            spinner: "⠋",
+            fetchable: &never,
+            keymap: crate::editor::Keymap::default(),
+        };
+        let caption = "long image caption ".repeat(8);
+        let language = "longlanguage".repeat(8);
+        let md = format!("![{caption}](https://example.test/image.png)\n\n```{language}\nx\n```");
+        let lines = render_write_preview(&md, None, 20, &ctx);
+        assert!(lines.iter().all(|line| line_width(line) <= 20), "{lines:?}");
+        let shown = lines.iter().map(text).collect::<Vec<_>>().join("\n");
+        let unwrapped = shown.replace('\n', "");
+        assert!(unwrapped.contains(&caption), "{shown}");
+        assert!(unwrapped.contains(&language), "{shown}");
+    }
+
+    #[test]
+    fn an_http_control_entity_is_visible_in_write_preview_and_controls_never_reach_cells() {
+        let store = ImageStore::default();
+        let never = |_: &str| false;
+        let ctx = Ctx {
+            images: &store,
+            mode: ImgMode::Off,
+            spinner: "⠋",
+            fetchable: &never,
+            keymap: crate::editor::Keymap::default(),
+        };
+        let target = "https://example.test/path\u{1b}tail";
+        let targets = crate::convert::outgoing_html_targets(
+            r#"<a href="https://example.test/path&#x1b;tail">web</a>"#,
+        )
+        .unwrap();
+        assert_eq!(targets, [target]);
+        let lines =
+            render_write_preview("[web](https://example.test/path)", Some(&targets), 60, &ctx);
+        let shown = lines.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(
+            shown.contains("https://example.test/path\\u{001B}tail"),
+            "{shown}"
+        );
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| !span.content.chars().any(char::is_control)),
+            "{shown:?}"
+        );
+
+        let ordinary = render_body(
+            "[web](https://example.test/path\u{1b}tail) and &#x1b; text",
+            60,
+            &ctx,
+        );
+        assert!(
+            ordinary.links.is_empty(),
+            "a control-bearing target is not retained as an ordinary link"
+        );
+        assert!(
+            ordinary
+                .links
+                .iter()
+                .chain(ordinary.images.iter())
+                .chain(ordinary.link_rows.iter().map(|(_, url)| url))
+                .chain(ordinary.link_cells.iter().map(|(_, _, url)| url))
+                .all(|url| !url.chars().any(char::is_control)),
+            "{:?}",
+            ordinary.links
+        );
+        assert!(
+            ordinary
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| !span.content.chars().any(char::is_control)),
+            "{:?}",
+            ordinary.lines
+        );
     }
 
     #[test]

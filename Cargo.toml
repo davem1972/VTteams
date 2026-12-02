@@ -45,8 +45,12 @@ keywords = ["teams", "tui", "terminal", "chat"]
 categories = ["command-line-utilities"]
 publish = false
 
+[features]
+acp-probe = []
+
 [dependencies]
 teams-client = { path = "crates/teams-client" }
+interprocess = { version = "=2.4.10", default-features = false }
 
 # Text-only clipboard: the default `image-data` feature pulls in image and platform bindings we do not use.
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
@@ -83,7 +87,7 @@ theme-engine = { git = "https://github.com/hkimura-intersys/syntax-color-objects
 # settings (a read that gives up after a tenth of a second), which this crate gives in safe Rust. crossterm already
 # brings it into every Unix build; no more of it is turned on here than it has.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
 
 # One credential store for each platform, chosen at compile time so Linux CI links no Windows code and the reverse.
 # Windows Credential Manager (the `search` feature, which pulls in `regex`, is not needed).
@@ -91,6 +95,7 @@ rustix = { version = "1", default-features = false, features = ["std", "termios"
 # The console's own idea of its font size, shown by `--terminal-report` (src/gfx/report.rs) for diagnosis only; already in the
 # build through crossterm.
 crossterm_winapi = "0.9"
+widestring = "1"
 windows-native-keyring-store = { version = "1.1", default-features = false }
 
 # The macOS Keychain.
@@ -102,10 +107,20 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["process"] }
 proptest = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "acp_probe"
+required-features = ["acp-probe"]
+
+[[test]]
+name = "grok_mcp_bridge"
+required-features = ["acp-probe"]
 
 [profile.release]
 lto = "thin"

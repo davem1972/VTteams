@@ -48,6 +48,8 @@ impl App {
     /// Reply to the selected message. Nothing is pre-filled in the message box: the quote itself is built by the
     /// backend once the reply is actually sent.
     pub(super) fn reply_to_selected(&mut self) {
+        // A reply is to a person, so the box is a message, not a prompt.
+        self.show_teams_tab();
         if self.current_channel().is_some() {
             self.reply_in_thread();
             return;

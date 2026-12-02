@@ -148,10 +148,11 @@ mod tests {
     fn the_first_sighting_is_the_baseline_and_only_later_names_are_news() {
         let w = Watch::default();
         let a = json!({"id": "1", "content": "secret words", "n": 3});
-        let (first, fresh) = w
+        let (first, mut fresh) = w
             .field_entries("message", std::slice::from_ref(&a))
             .unwrap();
         assert!(first);
+        fresh.sort();
         assert_eq!(
             fresh,
             ["content: string", "id: string", "n: number"].map(String::from)
@@ -162,8 +163,9 @@ mod tests {
             "nothing new"
         );
         let b = json!({"id": "2", "reactions": [], "n": "3"});
-        let (first, fresh) = w.field_entries("message", &[b]).unwrap();
+        let (first, mut fresh) = w.field_entries("message", &[b]).unwrap();
         assert!(!first);
+        fresh.sort();
         assert_eq!(fresh, ["n: string", "reactions: array"].map(String::from));
     }
 

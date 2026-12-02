@@ -174,12 +174,13 @@ impl TeamsBackend {
                 return;
             }
         };
-        let missing: Vec<String> = favourites
+        let mut missing: Vec<String> = favourites
             .keys()
             .filter(|id| !chats.iter().any(|c| &c.id == *id))
-            .take(MAX_FAVOURITE_FETCHES)
             .cloned()
             .collect();
+        missing.sort();
+        missing.truncate(MAX_FAVOURITE_FETCHES);
         let mut older = Vec::new();
         for id in missing {
             let cached = {

@@ -88,6 +88,9 @@ pub struct ChatState {
     /// Every change to messages invalidates the transcript, including local sends and reactions.
     version: u64,
     pub sel: usize,
+    /// The assistant prompt or reply selected instead of a message (an index into `transcript.overlay_items`). `sel`
+    /// then stays at the message before it, so what follows the newest message (following, reading) keeps working.
+    pub overlay_sel: Option<usize>,
     /// Stay at the newest message, including when automatic history pages arrive.
     pub follow: bool,
     pub scroll: usize,
@@ -96,6 +99,8 @@ pub struct ChatState {
     /// Frozen when opening the chat, so the "new" divider survives read-marker updates.
     pub unread_marker: Option<DateTime<Utc>>,
     pub transcript: Transcript,
+    /// What the assistant turns shown among the messages were made from (zero: none), so a change rebuilds.
+    overlay_key: u64,
     cache: transcript::Cache,
     /// Original Markdown survives until delivery is confirmed or the text is restored to the editor.
     local_md: HashMap<String, String>,
@@ -117,7 +122,97 @@ pub struct ChatState {
 /// shows now, and when it was edited (see `ChatState::local_edits`).
 type LocalEdit = (DateTime<Utc>, String, Option<DateTime<Utc>>);
 
+/// A place the selection can rest on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    Message(usize),
+    Item(usize),
+}
+
 impl ChatState {
+    /// Everything the selection can rest on, in the order it is drawn: the messages and the assistant's prompts and replies.
+    fn stops(&self) -> Vec<Stop> {
+        let t = &self.transcript;
+        let mut all: Vec<(usize, Stop)> = (0..self.msgs.len())
+            .filter_map(|i| t.starts.get(i).map(|&start| (start, Stop::Message(i))))
+            .chain(
+                t.overlay_items
+                    .iter()
+                    .enumerate()
+                    .map(|(j, item)| (item.start, Stop::Item(j))),
+            )
+            .collect();
+        all.sort_by_key(|&(start, _)| start);
+        all.into_iter().map(|(_, stop)| stop).collect()
+    }
+
+    fn current_stop(&self) -> Stop {
+        self.overlay_sel.map_or(Stop::Message(self.sel), Stop::Item)
+    }
+
+    /// Whether there is anything but messages to select.
+    pub(super) fn has_items(&self) -> bool {
+        !self.transcript.overlay_items.is_empty()
+    }
+
+    /// Move the selection `delta` places along the messages and the assistant's turns, which are all selectable.
+    /// Returns whether it is now at the first place (so older messages should be loaded) and whether at the last.
+    pub(super) fn move_stop(&mut self, delta: isize) -> (bool, bool) {
+        let stops = self.stops();
+        if stops.is_empty() {
+            return (false, false);
+        }
+        let at = stops
+            .iter()
+            .position(|stop| *stop == self.current_stop())
+            .unwrap_or(stops.len() - 1);
+        let to = (at as isize + delta).clamp(0, stops.len() as isize - 1) as usize;
+        self.select_stop(stops[to]);
+        (to == 0, to == stops.len() - 1)
+    }
+
+    /// The first or the last place.
+    pub(super) fn select_edge(&mut self, last: bool) {
+        let stops = self.stops();
+        let stop = if last { stops.last() } else { stops.first() };
+        if let Some(stop) = stop.copied() {
+            self.select_stop(stop);
+        }
+    }
+
+    fn select_stop(&mut self, stop: Stop) {
+        match stop {
+            Stop::Message(i) => {
+                self.sel = i;
+                self.overlay_sel = None;
+            }
+            Stop::Item(j) => {
+                self.overlay_sel = Some(j);
+                let before = self.transcript.overlay_items[j].after;
+                self.sel = before
+                    .saturating_sub(1)
+                    .min(self.msgs.len().saturating_sub(1));
+            }
+        }
+        self.reveal = true;
+    }
+
+    /// The assistant prompt or reply that is selected, if one is.
+    pub(super) fn selected_item(&self) -> Option<&transcript::OverlayItem> {
+        self.transcript.overlay_items.get(self.overlay_sel?)
+    }
+
+    /// The first and last line of what is selected, a message or an assistant turn.
+    pub fn selected_lines(&self) -> Option<(usize, usize)> {
+        match self.selected_item() {
+            Some(item) => Some((item.start, item.end)),
+            None => Some((
+                *self.transcript.starts.get(self.sel)?,
+                *self.transcript.ends.get(self.sel)?,
+            )),
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             msgs: Vec::new(),
@@ -130,11 +225,13 @@ impl ChatState {
             last_exchange: None,
             version: 0,
             sel: 0,
+            overlay_sel: None,
             follow: true,
             scroll: 0,
             reveal: true,
             unread_marker: None,
             transcript: Transcript::default(),
+            overlay_key: 0,
             cache: transcript::Cache::new(),
             local_md: HashMap::new(),
             local_reply: HashMap::new(),
@@ -421,6 +518,7 @@ impl ChatState {
     }
 
     /// Rebuild from the owned message version, then clamp scrolling to the resulting rows.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout(
         &mut self,
         width: usize,
@@ -429,6 +527,7 @@ impl ChatState {
         ctx: &Ctx<'_>,
         me: &str,
         people: &transcript::People<'_>,
+        overlay: transcript::Interleaved<'_>,
     ) {
         let key = TranscriptKey {
             unlisted: people.unlisted.clone(),
@@ -440,8 +539,9 @@ impl ChatState {
             day: chrono::Local::now().date_naive(),
             unread_marker: self.unread_marker,
         };
-        if self.transcript.key.as_ref() != Some(&key) {
-            self.transcript = transcript::build(
+        if self.transcript.key.as_ref() != Some(&key) || self.overlay_key != overlay.key {
+            self.overlay_key = overlay.key;
+            self.transcript = transcript::build_with_overlay(
                 &self.msgs,
                 me,
                 self.unread_marker,
@@ -449,16 +549,18 @@ impl ChatState {
                 ctx,
                 &mut self.cache,
                 people.names,
+                overlay.blocks,
             );
         }
         let max_scroll = self.transcript.lines.len().saturating_sub(height);
+        // A turn that went away (the assistant was hidden or removed) cannot stay selected.
+        if self.overlay_sel.is_some() && self.selected_item().is_none() {
+            self.overlay_sel = None;
+        }
         if self.follow {
             self.scroll = max_scroll;
         } else if self.reveal
-            && let (Some(&s), Some(&e)) = (
-                self.transcript.starts.get(self.sel),
-                self.transcript.ends.get(self.sel),
-            )
+            && let Some((s, e)) = self.selected_lines()
         {
             if s < self.scroll || e + 1 - s > height {
                 self.scroll = s.saturating_sub(1);
@@ -707,6 +809,7 @@ mod tests {
                 names: &HashMap::new(),
                 unlisted: &Default::default(),
             },
+            transcript::Interleaved::default(),
         );
         assert!(!has_divider(&chat));
         // The read position moves (the chat was opened while unread), and nothing else changes.
@@ -721,6 +824,7 @@ mod tests {
                 names: &HashMap::new(),
                 unlisted: &Default::default(),
             },
+            transcript::Interleaved::default(),
         );
         assert!(
             has_divider(&chat),
@@ -737,6 +841,7 @@ mod tests {
                 names: &HashMap::new(),
                 unlisted: &Default::default(),
             },
+            transcript::Interleaved::default(),
         );
         assert!(!has_divider(&chat), "and taken away again");
     }

@@ -72,12 +72,16 @@ watches the git state.
   `sign_in.rs`, `images.rs`, `favorites.rs`, `roster.rs`, `mention.rs`, `notify.rs`, `presence.rs`, `status.rs`, `search.rs`,
   `teams.rs` (the TEAMS tab), `gfx.rs`, `cache.rs`, `input.rs` (popup, pane, editor, command and mouse handlers). Integration
   tests: `app/tests.rs` and `app/tests/{gfx,posting,search,teams}.rs`.
+- `agent/` owns the optional ACP client: `link.rs` and `scripted.rs` define the transport boundary and deterministic peer,
+  `acp.rs` supervises the child and protocol, `mcp.rs` serves session-scoped tool connections, `tools.rs` defines Teams
+  capabilities and jobs, `confirm.rs` gates writes, `permit.rs` lays out approvals, and `transcript.rs` stores cleaned
+  assistant rows. `app.rs` owns user sessions and routing; the assistant remains off by default.
 - Pure policy: `cadence.rs` (polling), `status.rs` (own availability), `presence.rs` (how availability is drawn), `bell.rs`,
   `sign_in_modal.rs` (`plan` is the one layout for drawing and hit-testing).
-- Drawing: `view.rs` (`layout()` is a pure function of the terminal size; `Geometry` is shared by drawing, scrolling and mouse
-  hit-testing, so a click hits what was drawn), `ui.rs` (`ui::render` = `prepare`, the only code that changes drawing state,
-  then `draw`, which takes `&App`), `transcript.rs` (messages to lines; per-message cache keyed by `message_key`), `render.rs`
-  (Markdown body to lines; `ImageStore`), `theme.rs` (contrast-tested).
+- Drawing: `view.rs` (pure layout from the screen area, focus, and banner/context/editor callbacks; `Geometry` is shared by
+  drawing, scrolling and mouse hit-testing, including the assistant tabs), `ui.rs` (`ui::render` = `prepare`, the only code
+  that changes drawing state, then `draw`, which takes `&App`), `transcript.rs` (messages to lines; per-message cache keyed
+  by `message_key`), `render.rs` (Markdown body to lines; `ImageStore`), `theme.rs` (contrast-tested).
 - Text: `convert.rs` (Teams HTML <-> Markdown), `inline_style.rs` (underline, colour, highlight as private-use marker characters
   that remote text can never contain), `fence.rs` (the one place that recognises a code-fence delimiter), `termtext.rs`,
   `highlight.rs` (code colouring and the colours sent to Teams), `emoji.rs`. `editor/` is a pure modal editor (no UI code;
@@ -128,6 +132,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 | Remote JSON stays untyped; unreadable items are counted and warned (`Parsed::Malformed`) | Typed structs would reject shapes that cannot be checked against every tenant |
 | Fixed worker pool with panic containment; failing polls back off; throttling never triggers browser renewal | An in-flight flag must always clear; no retry storm |
 | Modeless `standard` keymap beside vim, and it is the default | Most people expect a text box that behaves like every other |
+| ACP assistant sessions share one supervised process and connection | The assistant owns provider tools; vtteams owns the UI and its session-scoped Teams MCP tools |
 | Logging records names, types and counts, never content | A service change shows as a new field name without recording anyone's messages |
 
 ## Conventions
@@ -197,7 +202,8 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   honours the service's hold-off and refuses while offline (`start_message_fetch`), not only the scheduled poll.
 - **Shutdown.** `Workers` joins its threads on `Drop`, bounded by `SHUTDOWN_BUDGET` (a worker mid-call, such as an interactive
   sign-in, may not return for minutes), and `main` ends with `std::process::exit`: returning normally would make the runtime
-  (on Windows `ExitProcess`) wait for stragglers and can hang or give an unrelated exit code.
+  (on Windows `ExitProcess`) wait for stragglers and can hang or give an unrelated exit code. Before exit, the app requests
+  termination of owned sign-in browsers; an in-flight process creation or rejected kill can still leave a browser running.
 - **Panic hook.** A panic on a thread other than the main one leaves the screen alone (workers, the clipboard thread and the
   HTML converter report an error instead); a UI-thread panic restores every terminal mode. It logs the thread and place, never
   the message, which can quote the text being processed.
@@ -209,6 +215,23 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   Substrate token only to `substrate.office.com`; Trouter hosts must be `https` and on an allowlist. Paging links and `authz`
   answers naming other hosts are `Error::UntrustedUrl`. Ids exposed to the app are bare Entra object ids (`8:orgid:` stripped);
   other ids, URLs and cursors are opaque; stored tenant and account ids pass `is_valid_id`.
+- **The ACP child is not sandboxed.** vtteams does not explicitly provide it a Graph bearer, Teams bearer, skypetoken,
+  vault key or session file, but it inherits the parent environment and runs as the user, so it may access credentials
+  already available there or to that account. Teams tools run in the host against the selected backend over the per-session
+  MCP endpoint. The child receives chat text from prompts or tools and may send it to its provider; document this
+  disclosure and keep assistant logs free of content.
+- **Assistant approvals fail closed.** Teams write previews derive destinations from the exact outgoing HTML; unverifiable
+  targets cannot be approved, and links always require review even in session mode. Successful frames must show every
+  preview row in a contiguous sequence for the current content and layout, as well as the current dialog, selection and
+  required details; display coverage does not establish that a person read them. ACP permission requests show bounded
+  operation details and option kinds; unknown, truncated or clipped details block Allow, not rejection or cancellation.
+  Keep the drawn plan, mouse hitboxes and keyboard selection tied to that successful frame.
+- **Bounded assistant state must preserve safety.** `WriteGate` caps active writes and retained approvals within its
+  sessions; the app's active and uncertain registries also block duplicates across sessions and session replacement using
+  validated-request and rendered-operation identities. Ambiguous delivery fingerprints are not evicted during the running
+  process, and saturation blocks later writes; these in-memory safeguards reset when the application restarts.
+  Bound transcripts, watches and saved-state reads. Never overwrite unreadable or oversized assistant state; migrate legacy
+  plaintext only after a sealed copy succeeds, preserving both files if their histories cannot be reconciled.
 - **No redirects, bounded bodies.** `http::agent` sets `max_redirects(0)` (ureq would forward every header but `Authorization`
   to an unchecked host); a 3xx from an API call is `Error::Status`. Every read goes through `http::read_decoded`, which caps
   decoded bytes (ureq's own limit counts compressed bytes). Image downloads follow up to three redirects themselves, only to
@@ -244,9 +267,12 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   labels). ratatui has no hyperlink type: `hyperlink::mark` puts the whole link in a run's first cell with
   `CellDiffOption::ForcedWidth`, one cell per run of one style, after the picture cells are marked `Skip`, and has last
   frame's link cells written again (`AlwaysUpdate`) where no link is now, so no character keeps a stale link.
-- **Credentials at rest are sealed** (see Stored sign-in). Credential, profile, image and log directories are created private
-  (`teams_client::create_private_dir`: 0700 on Unix; Windows relies on `%APPDATA%`'s ACL). `config::config_dir` ignores an
-  environment variable that is empty or not absolute, so nothing lands relative to the current directory.
+- **Key-backed sign-in and cache are sealed; assistant state uses an available key provider** (see Stored sign-in). The
+  explicit `credentials = file` sign-in policy remains plaintext; assistant state is plaintext only when no key provider is
+  available and sealed state is confirmed absent. A sealed or indeterminate state without keys blocks persistence.
+  Credential, profile, image and log directories are created private (`teams_client::create_private_dir`: 0700
+  on Unix; Windows relies on `%APPDATA%`'s ACL). `config::config_dir` ignores an environment variable that is empty or not
+  absolute, so nothing lands relative to the current directory.
 
 ### Logging
 
@@ -259,13 +285,20 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   `watch::masked` shapes, `Watch` logs field names and JSON types only, remote text in a record is one escaped line.
 - `the_log_describes_what_happens_and_what_changed_without_any_content` plants content in every field and asserts none reaches
   a record: extend it when adding a log line that touches remote data. Timings and counts are fine.
+- **The assistant logs lifecycle, never content** (`assistant:` lines: start, initialize, sessions, turns with their stop reason
+  and duration, permission asks, MCP tool calls and their outcome, exit with the size of what the child wrote to stderr). The
+  agent's own strings never appear: the program is its file name, a tool is logged only if it is one of ours, and a session
+  update only by a name the protocol defines (`update_name`). Arguments, the working directory, prompts, replies, permission
+  titles and stderr text stay out. A turn's `tool_call` updates are not drawn, so their debug line is the only trace of them.
 
 ### Settings and keymaps
 
 - **Settings.** Every user-facing option that is not a diagnostic is a row of `settings::KEYS` and can be a flag, a
   `VTTEAMS_*` variable and a key in `config.toml` (`--config` / `VTTEAMS_CONFIG`). Precedence: flag, environment, file,
   default; blank values do not count. A missing default file is fine; a missing explicit one, an unknown key or a bad value
-  stops start-up naming the file, line and column. The file holds no secrets.
+  stops start-up naming the file, line and column. The file holds no secrets. Structured assistant settings are typed
+  nested tables (`assistant_profiles` and `assistant_mcp_servers`), not `KEYS` rows; keep their unknown-key rejection and
+  do not put environment-variable values in the file.
 - **To add a setting:** a `KEYS` row, a field in `Document`, a case in `resolve`, and the flag in `Args::flags`; it then shows
   in the starter file and `vtteams config` by itself, and a test resolving every setting fails on a forgotten case. `--demo`,
   `--dump` and helpers are flag-only; `--record-shapes`, `--log-headers` and `--config` also read a variable but are not
@@ -518,6 +551,88 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 
 - **Status messages and out of office.** `presence.note` (a status message) and `presence.calendarData.outOfOfficeNote` are `{message, expiry, publishTime}`; `message` can hold HTML. `StatusNote::new` makes it plain, one line, at most 300 characters and never empty, private-use characters out. `parse::presence(answer, now)` drops a note that has expired, treats an expiry over about five years away as none, and reads the out-of-office note only when `isOutOfOffice` is true. `Presence` is not `Copy`. `app/presence.rs` also asks for every person of the open group or meeting chat (`GROUP_PEOPLE`, none in a channel); `App::banner_entries(now)` lists whoever has a current note, out-of-office first, never you, and nothing when `presence = off`.
 - **The banner** (`banner.rs`, pure): at most two rows between the transcript and the message box, `Name: words` in grey (`SUBTLE`) and `Name is out of office until <time>: words` in red (`theme::OUT_OF_OFFICE`), `+N more` in the colour of the line it ends, plain text only. `view::layout` takes a banner closure and fills `Geometry.banner`; `ui::prepare` decides the rows and `draw` only draws them, so clicks and scrolling agree. Not verified: whether the Teams client shows a note to people outside your chat, and when; the "show when people message me" choice is not in the answer.
+### The assistant in a chat
+
+- The feature is off by default (`assistant` setting); `--demo` and `--dump` keep it off. There are no assistant tabs: an
+  assistant is **bound to a chat** and its turns are woven into that chat's timeline. `Ctrl-G` turns the box into a prompt
+  to the open chat's assistant (binding one first if there is none) and back to a message; `:agent on` / `:agent off`
+  show and hide it (hidden is not deleted: the session and its turn times are kept), `:agent unbind` removes it for good,
+  `:agent stop` stops the process. Sessions share one ACP connection and are capped at four including the main one, which
+  is still started but has no screen of its own (its future is undecided).
+- `assistant_profile` selects `[assistant_profiles.NAME]` from `config.toml`; each profile supplies argv, cwd, and names of
+  reusable `[assistant_mcp_servers.NAME]` stdio definitions. `assistant_cwd` overrides the profile cwd. MCP environment
+  configuration names variables whose values are sent to the agent for the MCP servers; never store literal secret values. The built-in
+  `vtteams` MCP server is present in every session. The assistant starts only when a profile is selected.
+- **A profile's `model`, `effort` and `mode`** are applied to each session with `session/set_config_option` on the options the
+  agent files under the `model`, `thought_level` and `mode` categories (`acp.rs::next_setup_step`: model first, the effort from
+  the answer's option list, the mode last). `SessionOpened` is held back until all are answered, so the first prompt has them; a missing option or a
+  refusal is a notice and the agent's default. Never match on an option id or a model name. Spawn the agent directly, not
+  through `npx` (see the README: a launcher gets a Dock icon on macOS).
+- **The first prompt of a session carries a briefing** (`agent/briefing.rs`): the agent does not otherwise know the Teams
+  tools exist, which chat a tab is bound to, or that its working directory is unrelated. It holds the conversation id only
+  when plain (`plain_id`) and never a title, which other people write. The transcript shows only what was typed.
+- **The turns are an overlay on the chat, not a second transcript** (`agent_layout::overlay_blocks`, `App::overlay_for_chat`,
+  `transcript::build_with_overlay`). Each turn is one `OverlayBlock` (a time and laid-out lines) that `transcript::build` puts
+  among the chat's messages by time; blocks are never messages (`starts`/`ends`/`links` index messages only) and the chat's own
+  data is never written to. Rows go through `render::render_body`, the Teams message pipeline, after `inline_style::strip`; no
+  URL is fetchable, so an image an agent names is only listed. A block is set apart by a dotted `┆` bar and its prompt row is
+  labelled "Prompt". `Interleaved::key` (`overlay_key`: rows' kind/turn/status/text length and times, plus the spinner for a
+  running tool) is what makes `ChatState::layout` rebuild; zero means no overlay. Tool calls are one row each, updated in place.
+- **Turn times** (`agent::transcript::Transcript::turn_times`) are when each turn began, kept with the saved session
+  (`SavedSession::turns`, times only) because the agent's replay carries none; `expect_turn_times` gives them back at
+  `finish_replay`. A turn still undated is given the agent's `session_info_update` `updatedAt` (`SessionUpdate::SessionUpdated`,
+  `Transcript::last_updated`), the time it was last used, so a conversation from before times were kept lands where it
+  happened; one with no time at all goes at the end. A cell's time is drawn in the margin under its label, or at the right
+  when it has one line (`row_lines`).
+- **The agent owns the conversation; vtteams owns the tabs.** To restore, vtteams saves ids, bindings, turn times and
+  per-chat settings (including the person's instructions) in `assistant_state.rs`: one `assistant-sessions.enc` in the
+  cache dir when a key provider is available, or plaintext `assistant-sessions.json` without one only if sealed state is
+  confirmed absent; otherwise persistence is blocked. It does not automatically save chat messages, prompts or titles as
+  transcript fields, but saved free-form instructions may contain sensitive text. The file holds a set per agent profile
+  and cwd, so switching agents does not lose the other's, and
+  vtteams asks the agent to `session/load` them; the replay (`user_message_chunk`, `tool_call`, `agent_message_chunk`)
+  rebuilds the transcript
+  through `Transcript::replay`. `NewSession.restore` is a request: an agent that cannot load, or answers with another id, has
+  opened a new session and the chat says so (`replaced_sessions`). The main session loads at start, the others when first shown
+  (`load_restored_session`, in `switch_to_agent_session`); `:agent stop` attempts to forget only the current profile-and-cwd
+  set, preserving other valid sets and unreadable state; quitting does not. Hidden visibility is not saved. Every session
+  request goes through `request_agent_session`. A replay has no stop reasons, so a turn ends at the next user message. Our
+  own text in a prompt is wrapped in `<vtteams-briefing>` and stripped from a replayed user message at its start only
+  (`briefing::strip`); anything vtteams adds to a prompt later needs the same, or it will show up in a restored tab. While a
+  load runs the supervisor holds the pipe when the queue is half full (`is_filling`). Check against a real agent with the
+  ignored `real_agent_load_replays_an_earlier_session` (its doc comment says how).
+- **What the agents do (ACP and MCP) is written down in `docs/details.md`, "ACP and MCP: what the agents do"**: the replay
+  shape, config options, which tools load upfront, the MCP revisions, and the research on pushing to an agent (channels,
+  tasks, notifications, long-running calls) with what is still unverified. Add to it when a live run teaches something. The
+  read tools carry `anthropic/alwaysLoad` through `ToolDefinition::to_mcp`; keep `LOADED_UPFRONT` in step with any rename
+  (a test checks every name exists), and keep the write tools deferred.
+- **`teams_wait_for_messages` is the one tool that is not a worker job.** It holds the MCP request open (`App::watches`) and
+  `service_watches` answers it each tick from messages the app already has; `watched_conversations` schedules polling at
+  `WATCH_POLL`, subject to connectivity, in-flight fetches, backoff and service hold-offs. A held request is always answered:
+  on arrival, on timeout, on sign-out, when its turn ends
+  (`end_watches` from `PromptFinished`) and when the agent exits. Anything added that can hold a request must do the same.
+  Messages go back as tool results (data), never as a prompt: see "Watching a conversation" in `docs/details.md`.
+- Each session owns its composer, transcript, prompt state and tool registry. A binding does not restrict account-level read
+  tools. The bound chat is the open one, so it is read and marked read like any chat; one that is not open is polled quietly.
+- **PROMPT or MESSAGE.** The editor is the assistant prompt only while `App::assistant_tab_active()` (the name is from the tab
+  days: it means "prompting"). `boxes[chat_id]` parks the Teams text, edit, reply and channel subject while prompting, and
+  each session's `composer` holds the prompt, so `Ctrl-G` swaps the two without losing either. Opening another chat
+  (`select_chat`) ends prompting. A prompt's border and pill are red (`ERR`, in `editor_label`) with the label "PROMPT", so that it cannot be
+  taken for a message; a message keeps the colours it had. The box is the same size either way (`view::layout`).
+  The title row says "agent" (`agent_chat_status`: working, restoring, starting, offline). Delayed send/edit results update the
+  originating Teams box. Agent writes still require `assistant_confirm`; ambiguous delivery is never retried. **Editing a draft** (`app/agent_write_edit.rs`): `e` in the confirmation dialog loads the agent's Markdown (`PreparedWrite::editable_body`, from the `source` request kept with it) into the message box (`write_edit`, label EDITING DRAFT); `send()` and Esc are intercepted there, the write is prepared again with `source_with_body`, re-registered with `confirm_always` (so it always shows the dialog) and the old gate entry cancelled only after the new one is accepted; `PendingAgentWrite::edited` makes the tool result tell the agent what was sent. `restore_agent_modal` does nothing while an edit is open.
+- **Per-chat settings** (`chat_settings.rs`, `app/agent_settings.rs`): folders (`additionalDirectories`), instructions and the
+  model, effort and mode of one chat's assistant, set in a dialog built on the reusable form (`form/`: text, multi-line,
+  choice, checkbox and list fields; both keymaps; Esc leaves the innermost thing first). `Ctrl-G` or `:agent on` in a chat
+  with no assistant opens it first (`start_assistant_here`; OK starts the assistant with the settings, Cancel starts
+  nothing), `:agent settings` edits them. They are kept with the chat's saved session (`SavedSession::settings`, validated
+  like everything read back). The chat's own model, effort and mode come before the profile's at `NewSession`. A change
+  to a running assistant sends `Outbound::Configure` for model, effort and mode (`run_setup` with `announce: false`), sets
+  `briefed = false` for new instructions so the next prompt carries the briefing again (the instructions are in it, inside
+  the `<vtteams-briefing>` tags that `briefing::strip` removes), and only says that folders apply when the session next
+  loads. The instructions go in the briefing, not in ACP's `systemPrompt`, because every agent takes a prompt; using
+  `systemPrompt` where an agent advertises it is still to do.
+
 ### The bell, notes to self, new chats
 
 - **Bell** (`bell` setting: `off`, `background`, `always`): a message rings when it is a person's other than yours and newer than
@@ -664,7 +779,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 - Commercial cloud only (the `authz` host is hard-coded). The chat list is capped (Graph 100; Teams 300 by default, at most 500
   because the service refuses 1000; favourites come on top).
 - Not implemented: delete (messages and posts), editing through Graph, channels through Graph, group-chat creation, file
-  upload, search across all chats, desktop notifications, avatars, an assistant chat, setting your own status message, work location. Graph
+  upload, search across all chats, desktop notifications, avatars, an assistant conversation in the chat list, setting your own status message, work location. Graph
   cannot mark chats read, search within a chat or quote a reply.
 - Channels: no `@channel`/`@team` mentions, attachments or editing a reply; a person who has not posted in the loaded messages
   cannot be mention-completed there.

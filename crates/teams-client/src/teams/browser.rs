@@ -2,8 +2,9 @@
 //! and read that page's `localStorage` over the Chrome DevTools Protocol (where the web app keeps its MSAL cache,
 //! encrypted at rest by current builds and decrypted in the page: `READ_STORAGE`).
 //!
-//! The debugging port is bound to loopback by the browser and exists only while a capture is running (up to thirty
-//! minutes for an interactive sign-in, about thirty seconds for a silent renewal). It has no authentication: any
+//! The debugging port is bound to loopback by the browser, normally for the duration of a capture (up to thirty
+//! minutes for an interactive sign-in, about thirty seconds for a silent renewal). Cleanup is best effort, so a
+//! browser can outlive the application if process creation is in flight or termination fails. It has no authentication: any
 //! process on the computer, including another user's, can connect to it and read the signed-in page's storage. A
 //! caller should tell the user not to sign in on a computer they share. (The browser's pipe transport would avoid the
 //! port, but handing it inherited file descriptors needs `unsafe`, which this workspace forbids.)
@@ -14,7 +15,9 @@ use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
@@ -244,8 +247,161 @@ impl Cdp {
     }
 }
 
+trait BrowserProcess: Send {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<()>;
+}
+
+impl BrowserProcess for Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<()> {
+        Child::wait(self).map(|_| ())
+    }
+}
+
+type BrowserProcessHandle = Arc<Mutex<Option<Box<dyn BrowserProcess>>>>;
+
+#[derive(Default)]
+struct BrowserProcesses {
+    shutting_down: AtomicBool,
+    children: Mutex<Vec<BrowserProcessHandle>>,
+}
+
+impl BrowserProcesses {
+    fn launch(
+        &self,
+        launch: impl FnOnce() -> Result<Box<dyn BrowserProcess>, BrowserError>,
+    ) -> Result<BrowserProcessHandle, BrowserError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(BrowserError::Closed);
+        }
+        // Process creation can stall; do not make shutdown wait for it by holding the registry lock here.
+        let child = Arc::new(Mutex::new(Some(launch()?)));
+        {
+            let mut children = crate::lock(&self.children);
+            children.retain(process_is_active);
+            children.push(Arc::clone(&child));
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            kill(&child);
+            return Err(BrowserError::Closed);
+        }
+        Ok(child)
+    }
+
+    fn request_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    fn forget(&self, child: &BrowserProcessHandle) {
+        crate::lock(&self.children).retain(|registered| !Arc::ptr_eq(registered, child));
+    }
+
+    fn shutdown(&self) {
+        self.request_shutdown();
+        let children = crate::lock(&self.children).clone();
+        for child in children {
+            kill(&child);
+        }
+    }
+}
+
+static BROWSER_PROCESSES: OnceLock<BrowserProcesses> = OnceLock::new();
+
+fn browser_processes() -> &'static BrowserProcesses {
+    BROWSER_PROCESSES.get_or_init(BrowserProcesses::default)
+}
+
+pub(crate) fn shutdown_active_browsers() {
+    browser_processes().shutdown();
+}
+
+fn try_wait(child: &BrowserProcessHandle) -> Option<std::io::Result<Option<ExitStatus>>> {
+    crate::lock(child).as_mut().map(|child| child.try_wait())
+}
+
+fn process_is_active(child: &BrowserProcessHandle) -> bool {
+    let mut slot = crate::lock(child);
+    let Some(process) = slot.as_mut() else {
+        return false;
+    };
+    if matches!(process.try_wait(), Ok(Some(_))) {
+        slot.take();
+        false
+    } else {
+        true
+    }
+}
+
+fn kill(child: &BrowserProcessHandle) {
+    if let Some(child) = crate::lock(child).as_mut() {
+        let _ = request_termination(child.as_mut());
+    }
+}
+
+fn request_termination(child: &mut dyn BrowserProcess) -> bool {
+    match child.kill() {
+        Ok(()) => true,
+        Err(_error) if matches!(child.try_wait(), Ok(Some(_))) => true,
+        Err(error) => {
+            log::warn!(
+                "could not terminate a Teams sign-in browser child ({:?})",
+                error.kind()
+            );
+            false
+        }
+    }
+}
+
+/// Kill a browser we own, then wait outside the shared lock so process shutdown can still request a kill.
+fn stop(processes: &BrowserProcesses, handle: &BrowserProcessHandle) {
+    let mut process = {
+        let mut slot = crate::lock(handle);
+        let Some(process) = slot.as_mut() else {
+            return;
+        };
+        if request_termination(process.as_mut()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut process) = process.take() {
+        if process.wait().is_ok() {
+            processes.forget(handle);
+        } else {
+            let mut slot = crate::lock(handle);
+            if slot.is_none() {
+                *slot = Some(process);
+            }
+        }
+    }
+}
+
+fn clear_exited(processes: &BrowserProcesses, child: &BrowserProcessHandle) {
+    let mut slot = crate::lock(child);
+    let exited = slot
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+    if exited {
+        slot.take();
+    }
+    drop(slot);
+    if exited {
+        processes.forget(child);
+    }
+}
+
 pub(crate) struct Browser {
-    child: Child,
+    child: BrowserProcessHandle,
     port: u16,
     browser_path: String,
     /// Used for the `/json/list` polls, which go to this computer and never through a proxy.
@@ -306,17 +462,26 @@ impl Browser {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn().map_err(|source| BrowserError::Launch {
-            path: exe.to_path_buf(),
-            source,
+        let child = browser_processes().launch(|| {
+            cmd.spawn()
+                .map(|child| Box::new(child) as Box<dyn BrowserProcess>)
+                .map_err(|source| BrowserError::Launch {
+                    path: exe.to_path_buf(),
+                    source,
+                })
         })?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(BrowserError::ExitedAtOnce {
-                    status,
-                    profile: profile.to_path_buf(),
-                });
+            match try_wait(&child) {
+                None => return Err(BrowserError::Closed),
+                Some(Ok(Some(status))) => {
+                    clear_exited(browser_processes(), &child);
+                    return Err(BrowserError::ExitedAtOnce {
+                        status,
+                        profile: profile.to_path_buf(),
+                    });
+                }
+                _ => {}
             }
             if let Some((port, path)) = std::fs::read_to_string(&port_file)
                 .ok()
@@ -332,40 +497,42 @@ impl Browser {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        stop(&mut child);
+        stop(browser_processes(), &child);
         Err(BrowserError::NoDebugPort)
     }
 
     /// One look at the browser: has it gone, is there still a window, and does a Teams page have anything to read.
     /// Callers poll.
     pub(crate) fn poll(&mut self) -> Poll {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
+        if matches!(try_wait(&self.child), None | Some(Ok(Some(_)))) {
             return Poll::Exited;
         }
         look(&self.agent, self.port, &self.last_counts)
     }
 
     /// Ask the browser to quit (so the profile is flushed to disk), then make sure it is gone.
-    pub(crate) fn close(mut self) {
+    pub(crate) fn close(self) {
         if let Ok(mut cdp) = Cdp::open(self.port, &self.browser_path) {
             // The browser may drop the connection as it exits, so the answer is not interesting.
             let _ = cdp.call("Browser.close", json!({}));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if matches!(try_wait(&self.child), None | Some(Ok(Some(_)))) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        stop(&mut self.child);
+        stop(browser_processes(), &self.child);
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            stop(&mut self.child);
+        match try_wait(&self.child) {
+            Some(Ok(None)) => stop(browser_processes(), &self.child),
+            Some(Ok(Some(_))) => clear_exited(browser_processes(), &self.child),
+            _ => {}
         }
     }
 }
@@ -506,12 +673,6 @@ fn close_leftover(profile: &Path) -> bool {
     true
 }
 
-/// Kill the browser and collect its exit status, so no zombie process is left behind. Failures mean it is already gone.
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// `DevToolsActivePort` is two lines: the port, then the browser websocket path.
 fn parse_port_file(text: &str) -> Option<(u16, String)> {
     let mut lines = text.lines();
@@ -598,6 +759,40 @@ pub(crate) fn capture<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc;
+
+    struct MockBrowserProcess {
+        killed: Arc<AtomicBool>,
+        waited: Arc<AtomicBool>,
+        kill_attempts: Arc<AtomicUsize>,
+        fail_next_kill: bool,
+    }
+
+    impl BrowserProcess for MockBrowserProcess {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kill_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_kill {
+                self.fail_next_kill = false;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "test termination failure",
+                ))
+            } else {
+                self.killed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        fn wait(&mut self) -> std::io::Result<()> {
+            self.waited.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     #[test]
     fn parses_the_devtools_port_file() {
@@ -666,6 +861,182 @@ mod tests {
             assert!(!close_leftover(&profile), "{content:?}");
         }
         assert!(!close_leftover(Path::new("no-such-profile-directory")));
+    }
+
+    #[test]
+    fn shutdown_kills_only_owned_browser_children_and_blocks_new_launches() {
+        let processes = BrowserProcesses::default();
+        let killed = Arc::new(AtomicBool::new(false));
+        let waited = Arc::new(AtomicBool::new(false));
+        let kill_attempts = Arc::new(AtomicUsize::new(0));
+        let owned = Arc::clone(&killed);
+        let owned_attempts = Arc::clone(&kill_attempts);
+        let owned_child = processes
+            .launch(|| {
+                Ok(Box::new(MockBrowserProcess {
+                    killed: owned,
+                    waited: Arc::clone(&waited),
+                    kill_attempts: owned_attempts,
+                    fail_next_kill: false,
+                }))
+            })
+            .unwrap();
+        let unrelated_processes = BrowserProcesses::default();
+        let unrelated_killed = Arc::new(AtomicBool::new(false));
+        let unrelated_attempts = Arc::new(AtomicUsize::new(0));
+        let unrelated = Arc::clone(&unrelated_killed);
+        let unrelated_attempts_for_process = Arc::clone(&unrelated_attempts);
+        let unrelated_child = unrelated_processes
+            .launch(|| {
+                Ok(Box::new(MockBrowserProcess {
+                    killed: unrelated,
+                    waited: Arc::new(AtomicBool::new(false)),
+                    kill_attempts: unrelated_attempts_for_process,
+                    fail_next_kill: false,
+                }))
+            })
+            .unwrap();
+
+        processes.shutdown();
+
+        assert_eq!(kill_attempts.load(Ordering::SeqCst), 1);
+        assert!(killed.load(Ordering::SeqCst));
+        assert!(
+            !waited.load(Ordering::SeqCst),
+            "shutdown must not wait for children"
+        );
+        assert!(
+            !unrelated_killed.load(Ordering::SeqCst),
+            "shutdown must not kill a child owned by another registry"
+        );
+        assert!(matches!(try_wait(&owned_child), Some(Ok(None))));
+        unrelated_processes.shutdown();
+        assert!(unrelated_killed.load(Ordering::SeqCst));
+        assert!(matches!(try_wait(&unrelated_child), Some(Ok(None))));
+        let launched = Arc::new(AtomicBool::new(false));
+        let launch_marker = Arc::clone(&launched);
+        assert!(matches!(
+            processes.launch(|| {
+                launch_marker.store(true, Ordering::SeqCst);
+                Ok(Box::new(MockBrowserProcess {
+                    killed: Arc::new(AtomicBool::new(false)),
+                    waited: Arc::new(AtomicBool::new(false)),
+                    kill_attempts: Arc::new(AtomicUsize::new(0)),
+                    fail_next_kill: false,
+                }))
+            }),
+            Err(BrowserError::Closed)
+        ));
+        assert!(!launched.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_launch_and_kills_it_if_spawn_returns() {
+        let processes = Arc::new(BrowserProcesses::default());
+        let killed = Arc::new(AtomicBool::new(false));
+        let waited = Arc::new(AtomicBool::new(false));
+        let kill_attempts = Arc::new(AtomicUsize::new(0));
+        let (started, starting) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let launching_processes = Arc::clone(&processes);
+        let launching_killed = Arc::clone(&killed);
+        let launching_waited = Arc::clone(&waited);
+        let launching_attempts = Arc::clone(&kill_attempts);
+        let launching = std::thread::spawn(move || {
+            launching_processes.launch(|| {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(Box::new(MockBrowserProcess {
+                    killed: launching_killed,
+                    waited: launching_waited,
+                    kill_attempts: launching_attempts,
+                    fail_next_kill: false,
+                }))
+            })
+        });
+
+        starting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the browser launch did not reach its spawn point");
+        let (shutdown_done, shutdown_complete) = mpsc::channel();
+        let shutting_down = Arc::clone(&processes);
+        let shutdown_thread = std::thread::spawn(move || {
+            shutting_down.shutdown();
+            shutdown_done.send(()).unwrap();
+        });
+        let shutdown_result = shutdown_complete.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+
+        assert!(matches!(
+            launching.join().unwrap(),
+            Err(BrowserError::Closed)
+        ));
+        shutdown_thread.join().unwrap();
+        assert!(
+            shutdown_result.is_ok(),
+            "shutdown must not wait for a potentially stalled process creation"
+        );
+        assert!(killed.load(Ordering::SeqCst));
+        assert!(!waited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shutdown_retries_a_child_when_normal_stop_could_not_kill_it() {
+        let processes = BrowserProcesses::default();
+        let killed = Arc::new(AtomicBool::new(false));
+        let waited = Arc::new(AtomicBool::new(false));
+        let kill_attempts = Arc::new(AtomicUsize::new(0));
+        let attempted_kill = Arc::clone(&killed);
+        let attempted_count = Arc::clone(&kill_attempts);
+        let child = processes
+            .launch(|| {
+                Ok(Box::new(MockBrowserProcess {
+                    killed: attempted_kill,
+                    waited: Arc::clone(&waited),
+                    kill_attempts: attempted_count,
+                    fail_next_kill: true,
+                }))
+            })
+            .unwrap();
+
+        stop(&processes, &child);
+
+        assert_eq!(kill_attempts.load(Ordering::SeqCst), 1);
+        assert!(!killed.load(Ordering::SeqCst));
+        assert!(!waited.load(Ordering::SeqCst));
+        assert!(matches!(try_wait(&child), Some(Ok(None))));
+        assert_eq!(crate::lock(&processes.children).len(), 1);
+
+        processes.shutdown();
+
+        assert_eq!(kill_attempts.load(Ordering::SeqCst), 2);
+        assert!(killed.load(Ordering::SeqCst));
+        assert!(!waited.load(Ordering::SeqCst));
+        assert_eq!(crate::lock(&processes.children).len(), 1);
+
+        stop(&processes, &child);
+        assert!(waited.load(Ordering::SeqCst));
+        assert!(crate::lock(&processes.children).is_empty());
+    }
+
+    #[test]
+    fn successful_stop_reaps_and_forgets_the_child() {
+        let processes = BrowserProcesses::default();
+        let child = processes
+            .launch(|| {
+                Ok(Box::new(MockBrowserProcess {
+                    killed: Arc::new(AtomicBool::new(false)),
+                    waited: Arc::new(AtomicBool::new(false)),
+                    kill_attempts: Arc::new(AtomicUsize::new(0)),
+                    fail_next_kill: false,
+                }))
+            })
+            .unwrap();
+
+        stop(&processes, &child);
+
+        assert!(crate::lock(&processes.children).is_empty());
+        assert!(try_wait(&child).is_none());
     }
 
     /// A stand-in for a browser's DevTools port. It answers `/json/list` with `targets(port)`, and every command on a

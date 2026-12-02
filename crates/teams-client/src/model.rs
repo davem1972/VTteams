@@ -758,6 +758,14 @@ pub trait Backend: Send + Sync {
         reply_to: Option<&ReplyTarget>,
     ) -> Result<Msg>;
 
+    /// Whether [`Backend::send`] can send an actual quoted reply for a `ReplyTarget`.
+    ///
+    /// A backend that returns false may still accept `reply_to` and send a plain message. Callers that promise a
+    /// quoted reply must check this capability before asking for approval or dispatching the send.
+    fn can_quote_reply(&self) -> bool {
+        false
+    }
+
     /// Whether [`Backend::set_favorite`] works on this service.
     fn can_favorite(&self) -> bool {
         false
@@ -1150,6 +1158,69 @@ mod tests {
     use chrono::{Duration, TimeZone, Utc};
 
     const ME: &str = "me";
+
+    struct DefaultQuoteBackend;
+
+    impl Backend for DefaultQuoteBackend {
+        fn label(&self) -> String {
+            "test".into()
+        }
+
+        fn me(&self) -> Result<Me> {
+            Err(Error::Unsupported {
+                operation: "test",
+                detail: "not used",
+            })
+        }
+
+        fn chats(&self) -> Result<Vec<Chat>> {
+            Ok(Vec::new())
+        }
+
+        fn find_people(&self, _query: &str) -> Result<Vec<Contact>> {
+            Ok(Vec::new())
+        }
+
+        fn open_chat(&self, _who: &Contact) -> Result<Chat> {
+            Err(Error::Unsupported {
+                operation: "test",
+                detail: "not used",
+            })
+        }
+
+        fn messages(&self, _chat_id: &str, _older: Option<&str>) -> Result<Page> {
+            Ok(Page::default())
+        }
+
+        fn send(
+            &self,
+            _chat_id: &str,
+            _html: &str,
+            _mentions: &[OutMention],
+            _reply_to: Option<&ReplyTarget>,
+        ) -> Result<Msg> {
+            Err(Error::Unsupported {
+                operation: "test",
+                detail: "not used",
+            })
+        }
+
+        fn serves_image(&self, _url: &str) -> bool {
+            false
+        }
+
+        fn image(&self, _url: &str) -> Result<RgbImage> {
+            Err(Error::Unsupported {
+                operation: "test",
+                detail: "not used",
+            })
+        }
+    }
+
+    #[test]
+    fn quote_reply_capability_defaults_to_unsupported() {
+        assert!(!DefaultQuoteBackend.can_quote_reply());
+    }
 
     #[test]
     fn a_note_is_plain_one_line_short_and_never_empty() {
