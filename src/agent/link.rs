@@ -324,6 +324,16 @@ pub enum Outbound {
     Stop,
 }
 
+/// One setting an agent offers (its model, reasoning effort or permission mode), as the agent describes it. The strings
+/// are the agent's, cleaned and bounded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigChoice {
+    /// The value the setting has now, with the agent's name for it when that differs ("default · Default").
+    pub current: Option<String>,
+    /// The values the setting accepts, as they are typed.
+    pub values: Vec<String>,
+}
+
 /// Events delivered from the agent transport to the host.
 #[derive(Debug)]
 pub enum Inbound {
@@ -334,6 +344,14 @@ pub enum Inbound {
     SessionOpened {
         local_id: SessionId,
         remote_id: String,
+    },
+    /// What the agent lists for a session's model, effort and mode once the session is set up, sent just before
+    /// `SessionOpened`. For a session opened without a request this is the agent's own default.
+    SessionConfig {
+        session: SessionId,
+        model: ConfigChoice,
+        effort: ConfigChoice,
+        mode: ConfigChoice,
     },
     /// An earlier session could not be loaded (the agent no longer has it, or refused). The host decides what to do;
     /// nothing was opened.

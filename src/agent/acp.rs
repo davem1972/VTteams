@@ -2,9 +2,9 @@
 
 use super::guard::AgentGuard;
 use super::link::{
-    AgentError, AgentInfo, AgentLink, Inbound, IoOperation, Launch, NewSession, Outbound,
-    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResult, PromptStop,
-    RequestHandle, SessionId, SessionUpdate, ToolStatus,
+    AgentError, AgentInfo, AgentLink, ConfigChoice, Inbound, IoOperation, Launch, NewSession,
+    Outbound, PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResult,
+    PromptStop, RequestHandle, SessionId, SessionUpdate, ToolStatus,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -559,6 +559,7 @@ fn is_control_event(event: &Inbound) -> bool {
         event,
         Inbound::Initialized(_)
             | Inbound::SessionOpened { .. }
+            | Inbound::SessionConfig { .. }
             | Inbound::LoadFailed { .. }
             | Inbound::NeedsReply { .. }
             | Inbound::PromptFinished { .. }
@@ -2533,6 +2534,72 @@ fn config_option<'a>(options: &'a Value, category: &str) -> Option<(&'a str, Opt
     Some((id, option.get("currentValue").and_then(Value::as_str)))
 }
 
+/// Most values of one setting kept, and the longest of them; the agent's strings are shown to the person.
+const MAX_CHOICES: usize = 32;
+const MAX_CHOICE_CHARS: usize = 64;
+
+fn short_text(text: &str) -> String {
+    teams_client::clean(text)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CHOICE_CHARS)
+        .collect()
+}
+
+/// What the agent lists under `category`: the current value (with its name when that differs) and the accepted values.
+/// A select option lists `{value, name}` entries, or groups of them.
+fn config_choice(options: &Value, category: &str) -> ConfigChoice {
+    let Some(option) = options.as_array().and_then(|all| {
+        all.iter()
+            .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
+    }) else {
+        return ConfigChoice::default();
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut take = |list: &Value| {
+        for item in list.as_array().into_iter().flatten() {
+            if let Some(value) = item.get("value").and_then(Value::as_str) {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                entries.push((short_text(value), short_text(name)));
+            }
+        }
+    };
+    for item in option
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item.get("options") {
+            Some(group) => take(group),
+            None => take(&Value::Array(vec![item.clone()])),
+        }
+    }
+    let current = option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(short_text)
+        .filter(|v| !v.is_empty())
+        .map(|value| {
+            match entries
+                .iter()
+                .find(|(v, name)| *v == value && !name.is_empty() && *name != value)
+            {
+                Some((_, name)) => format!("{value} · {name}"),
+                None => value,
+            }
+        });
+    ConfigChoice {
+        current,
+        values: entries
+            .into_iter()
+            .map(|(value, _)| value)
+            .filter(|v| !v.is_empty())
+            .take(MAX_CHOICES)
+            .collect(),
+    }
+}
+
 /// Take the next requested setting off `setup`. A setting the session already has is skipped.
 fn next_setup_step(setup: &mut SessionSetup) -> SetupStep {
     for (what, category, wanted) in [
@@ -2570,6 +2637,15 @@ fn run_setup(
         match next_setup_step(&mut setup) {
             SetupStep::Done => {
                 state.options.insert(session, setup.options.clone());
+                let _ = shared.events.push(
+                    Inbound::SessionConfig {
+                        session,
+                        model: config_choice(&setup.options, "model"),
+                        effort: config_choice(&setup.options, "thought_level"),
+                        mode: config_choice(&setup.options, "mode"),
+                    },
+                    None,
+                );
                 if setup.announce {
                     let remote_id = state.sessions.get(&session).cloned().unwrap_or_default();
                     let _ = shared.events.push(
@@ -3133,6 +3209,55 @@ mod tests {
             options,
             announce: true,
         }
+    }
+
+    #[test]
+    fn what_the_agent_lists_is_read_with_its_names_groups_and_bounds() {
+        let options = json!([
+            { "id": "model", "category": "model", "currentValue": "default", "options": [
+                { "value": "default", "name": "Default (recommended)" },
+                { "value": "opus", "name": "opus" }
+            ]},
+            { "id": "effort", "category": "thought_level", "currentValue": "high", "options": [
+                { "group": "g", "name": "G", "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High\u{1b}[31m" }
+                ]}
+            ]},
+            { "id": "mode", "category": "mode", "currentValue": 7 }
+        ]);
+        let model = config_choice(&options, "model");
+        assert_eq!(
+            model.current.as_deref(),
+            Some("default · Default (recommended)")
+        );
+        assert_eq!(model.values, ["default", "opus"]);
+        let effort = config_choice(&options, "thought_level");
+        assert_eq!(effort.values, ["low", "high"], "groups are flattened");
+        assert!(
+            effort
+                .current
+                .as_deref()
+                .is_some_and(|c| !c.contains('\u{1b}')),
+            "{effort:?}"
+        );
+        assert_eq!(config_choice(&options, "mode"), ConfigChoice::default());
+        assert_eq!(
+            config_choice(&Value::Null, "model"),
+            ConfigChoice::default()
+        );
+        let many: Vec<Value> = (0..100)
+            .map(|i| json!({ "value": format!("v{i}") }))
+            .collect();
+        let long =
+            json!([{ "category": "model", "currentValue": "x".repeat(500), "options": many }]);
+        let bounded = config_choice(&long, "model");
+        assert_eq!(bounded.values.len(), MAX_CHOICES);
+        assert!(
+            bounded
+                .current
+                .is_some_and(|c| c.chars().count() <= MAX_CHOICE_CHARS)
+        );
     }
 
     #[test]

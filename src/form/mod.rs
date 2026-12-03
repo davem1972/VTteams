@@ -135,6 +135,8 @@ pub struct Field {
     id: String,
     label: String,
     help: Option<String>,
+    /// What a single-line text field shows, dimmed, while it is empty: usually the value it has when left empty.
+    placeholder: Option<String>,
     body: Body,
     checks: Vec<Check>,
     /// What the validators say about the value now.
@@ -181,6 +183,7 @@ impl Field {
             id: id.to_string(),
             label: plain(label),
             help: None,
+            placeholder: None,
             body,
             checks: Vec::new(),
             error: None,
@@ -297,6 +300,14 @@ impl Field {
         if let Body::Text { max, .. } = &mut self.body {
             *max = most;
         }
+        self
+    }
+
+    /// What a single-line text field shows, dimmed, while it is empty (the value it has then, say).
+    #[must_use]
+    pub fn placeholder(mut self, text: &str) -> Self {
+        let text = plain(text);
+        self.placeholder = (!text.is_empty()).then_some(text);
         self
     }
 

@@ -439,6 +439,8 @@ struct AgentHost {
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
+    /// What the main session reports for them (its own defaults where the profile asks for nothing), once it is set up.
+    reported: agent_settings::Reported,
     link: Box<dyn AgentLink>,
     launch: Launch,
     session_cwd: PathBuf,
@@ -963,6 +965,7 @@ impl App {
             model,
             effort,
             mode,
+            reported: agent_settings::Reported::default(),
             link,
             launch,
             session_cwd,
@@ -3272,6 +3275,21 @@ impl App {
                     self.set_status("assistant session restored", false);
                 } else {
                     self.set_status("assistant session ready", false);
+                }
+            }
+            AgentInbound::SessionConfig {
+                session,
+                model,
+                effort,
+                mode,
+            } => {
+                // Only the main session: it has the profile's settings and nothing chosen for one chat.
+                if let Some(agent) = self.agent.as_mut().filter(|a| a.session == session) {
+                    agent.reported = agent_settings::Reported {
+                        model,
+                        effort,
+                        mode,
+                    };
                 }
             }
             AgentInbound::LoadFailed { local_id } => {

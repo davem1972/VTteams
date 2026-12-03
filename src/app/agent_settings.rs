@@ -5,7 +5,7 @@
 //! the reusable one in `form/`; this file says what is in it and what a saved form does.
 
 use super::{App, Overlay};
-use crate::agent::Outbound;
+use crate::agent::{ConfigChoice, Outbound};
 use crate::chat_settings::{
     ChatSettings, MAX_DIRECTORIES, MAX_INSTRUCTIONS_CHARS, MAX_NAME_CHARS, expand_home,
 };
@@ -65,7 +65,15 @@ impl App {
         } else {
             format!("Assistant settings: {name}")
         };
-        let form = Form::new(&title, self.keymap, settings_fields(&current))
+        let defaults = self
+            .agent
+            .as_ref()
+            .map_or_else(Defaults::default, |agent| Defaults {
+                model: Shown::of(agent.model.as_ref(), &agent.reported.model),
+                effort: Shown::of(agent.effort.as_ref(), &agent.reported.effort),
+                mode: Shown::of(agent.mode.as_ref(), &agent.reported.mode),
+            });
+        let form = Form::new(&title, self.keymap, settings_fields(&current, &defaults))
             .with_buttons(if creating { "Start" } else { "Save" }, "Cancel");
         self.agent_settings = Some(Box::new(AgentSettingsDialog {
             form,
@@ -222,7 +230,54 @@ impl App {
     }
 }
 
-fn settings_fields(current: &ChatSettings) -> Vec<Field> {
+/// What the main session reports for each setting, once it is set up: its current value (the agent's own default where
+/// the profile asks for nothing) and the values it accepts.
+#[derive(Default)]
+pub(super) struct Reported {
+    pub(super) model: ConfigChoice,
+    pub(super) effort: ConfigChoice,
+    pub(super) mode: ConfigChoice,
+}
+
+/// What an empty field shows and what can be typed in it.
+#[derive(Default)]
+struct Shown {
+    /// The profile's value, else what the agent reports as its own, else that the agent chooses.
+    placeholder: String,
+    choices: Vec<String>,
+}
+
+impl Shown {
+    fn of(profile: Option<&String>, reported: &ConfigChoice) -> Self {
+        let placeholder = profile
+            .cloned()
+            .or_else(|| reported.current.clone())
+            .unwrap_or_else(|| "(the agent's own default)".to_owned());
+        Self {
+            placeholder,
+            choices: reported.values.clone(),
+        }
+    }
+
+    /// `help`, followed by the values the agent offers when it has said.
+    fn help(&self, help: &str) -> String {
+        if self.choices.is_empty() {
+            help.to_owned()
+        } else {
+            format!("{help} Offered: {}.", self.choices.join(", "))
+        }
+    }
+}
+
+/// What the profile and the agent make of an empty field.
+#[derive(Default)]
+struct Defaults {
+    model: Shown,
+    effort: Shown,
+    mode: Shown,
+}
+
+fn settings_fields(current: &ChatSettings, defaults: &Defaults) -> Vec<Field> {
     vec![
         Field::list("directories", "Folders")
             .items(&current.directories)
@@ -237,21 +292,29 @@ fn settings_fields(current: &ChatSettings) -> Vec<Field> {
         Field::text("model", "Model")
             .value(current.model.as_deref().unwrap_or(""))
             .max_chars(MAX_NAME_CHARS)
-            .help("In the agent's own name (opus, sonnet, ...). Empty keeps the profile's.")
+            .placeholder(&defaults.model.placeholder)
+            .help(&defaults.model.help(
+                "In the agent's own name (opus, sonnet, ...). Empty keeps the one shown.",
+            ))
             .validate_text(ChatSettings::name_error),
         Field::text("effort", "Effort")
             .value(current.effort.as_deref().unwrap_or(""))
             .max_chars(MAX_NAME_CHARS)
-            .help("low, medium, high ... as the agent names them. Empty keeps the profile's.")
+            .placeholder(&defaults.effort.placeholder)
+            .help(&defaults.effort.help(
+                "low, medium, high ... as the agent names them. Empty keeps the one shown.",
+            ))
             .validate_text(ChatSettings::name_error),
         Field::text("mode", "Permission mode")
             .value(current.mode.as_deref().unwrap_or(""))
             .max_chars(MAX_NAME_CHARS)
-            .help("The agent's own (Claude: default, acceptEdits, plan). Empty keeps the profile's.")
+            .placeholder(&defaults.mode.placeholder)
+            .help(&defaults.mode.help(
+                "The agent's own (Claude: default, acceptEdits, plan). Empty keeps the one shown.",
+            ))
             .validate_text(ChatSettings::name_error),
     ]
 }
-
 /// What the form holds, as settings: trimmed, and empty meaning "not set".
 fn read_settings(form: &Form) -> ChatSettings {
     let name = |id: &str| {

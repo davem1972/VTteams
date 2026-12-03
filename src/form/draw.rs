@@ -210,6 +210,19 @@ fn draw_row(buf: &mut Buffer, bounds: Rect, form: &Form, plan: &Plan, row: &Plan
                             sel,
                             bg,
                         );
+                        // While nothing is typed, what the field is when left empty is shown, dimmed.
+                        if line.is_empty()
+                            && let Some(hint) = &field.placeholder
+                        {
+                            put(
+                                buf,
+                                bounds,
+                                row.content.x,
+                                row.y,
+                                &fit(hint, cw),
+                                Style::new().fg(DIM).bg(bg),
+                            );
+                        }
                     }
                 }
                 Body::Choice { options, selected } => {

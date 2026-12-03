@@ -280,3 +280,65 @@ fn a_chats_settings_are_saved_with_its_session_and_come_back_next_run() {
         "the chat's own effort is asked for when its session loads: {loaded:?}"
     );
 }
+
+#[test]
+fn an_empty_model_effort_and_mode_show_what_the_profile_gives_them_until_something_is_typed() {
+    let (mut app, _, _) = app_in_a_chat();
+    app.set_assistant_session_options(
+        Some("opus".into()),
+        Some("high".into()),
+        Some("default".into()),
+    );
+    app.open_agent_settings();
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    for default in ["opus", "high", "default"] {
+        assert!(screen.contains(default), "{default}: {screen}");
+    }
+    // Typing in Model replaces what it showed; the others still show theirs.
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut app, "sonnet");
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    let model_row = screen
+        .lines()
+        .find(|line| line.contains("sonnet"))
+        .unwrap_or_default();
+    assert!(!model_row.contains("opus"), "{model_row}");
+    assert!(screen.contains("high"), "{screen}");
+    // With no profile value it says the agent chooses.
+    let (mut bare, _, _) = app_in_a_chat();
+    bare.open_agent_settings();
+    let screen = crate::ui::render_to_string(&mut bare, 120, 40);
+    assert!(screen.contains("the agent's own default"), "{screen}");
+}
+
+#[test]
+fn what_the_agent_reports_as_its_own_default_is_shown_and_its_choices_are_listed() {
+    use crate::agent::{ConfigChoice, Inbound};
+    let (mut app, _, _) = app_in_a_chat();
+    let session = app.agent.as_ref().expect("an agent").session;
+    app.on_agent_event(Inbound::SessionConfig {
+        session,
+        model: ConfigChoice {
+            current: Some("default · Default (recommended)".into()),
+            values: vec!["default".into(), "sonnet".into()],
+        },
+        effort: ConfigChoice {
+            current: Some("medium".into()),
+            values: vec!["low".into(), "medium".into(), "high".into()],
+        },
+        mode: ConfigChoice::default(),
+    });
+    app.open_agent_settings();
+    let screen = crate::ui::render_to_string(&mut app, 120, 90);
+    assert!(
+        screen.contains("default · Default (recommended)"),
+        "{screen}"
+    );
+    assert!(screen.contains("medium"), "{screen}");
+    // The help wraps, so it is read in pieces.
+    assert!(screen.contains("Offered: low,"), "{screen}");
+    assert!(screen.contains("medium, high."), "{screen}");
+    // A setting the agent says nothing about still says that it chooses.
+    assert!(screen.contains("the agent's own default"), "{screen}");
+}
