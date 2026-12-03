@@ -1459,6 +1459,7 @@ impl App {
         }
         // A tab restored from the last run is loaded now, the first time it is shown.
         self.load_restored_session(session);
+        let mut carried: Option<String> = None;
         if let Some(previous) = self.active_agent_session() {
             let composer = self.editor.text();
             if let Some(agent) = self.agent.as_mut() {
@@ -1469,6 +1470,11 @@ impl App {
                 }
             }
         } else {
+            // What is in the message box goes with the person into the prompt (unless it is an edit of a sent message,
+            // which is not theirs to turn into a prompt): they decide where text is going as they type it.
+            carried = (self.editing.is_none())
+                .then(|| self.editor.text())
+                .filter(|text| !text.trim().is_empty());
             self.park_current_teams_box();
             self.editing = None;
             self.replying = None;
@@ -1487,6 +1493,18 @@ impl App {
         });
         if let Some(composer) = composer {
             self.editor.set_text(&composer);
+        }
+        if let Some(text) = carried {
+            self.editor.set_text(&text);
+            // It has moved: the message box does not keep a second copy to bring back.
+            if let Some(chat) = self.current.clone() {
+                if let Some(parked) = self.boxes.get_mut(&chat) {
+                    parked.text.clear();
+                }
+                if self.boxes.get(&chat).is_some_and(TeamsBox::is_empty) {
+                    self.boxes.remove(&chat);
+                }
+            }
         }
         self.focus = Focus::Editor;
         self.editor.set_mode(crate::editor::Mode::Insert);
@@ -1695,7 +1713,19 @@ impl App {
             return;
         }
         if self.assistant_tab_active() {
+            // What was typed as a prompt stays in the box as a message.
+            let (session, carried) = (self.active_agent_session(), self.editor.text());
             self.show_teams_tab();
+            if !carried.trim().is_empty() {
+                self.editor.set_text(&carried);
+                if let (Some(agent), Some(session)) = (self.agent.as_mut(), session) {
+                    if session == agent.session {
+                        agent.composer.clear();
+                    } else if let Some(state) = agent.additional_sessions.get_mut(&session) {
+                        state.composer.clear();
+                    }
+                }
+            }
         } else {
             self.start_assistant_here();
         }

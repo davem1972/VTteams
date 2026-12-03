@@ -3301,14 +3301,20 @@ fn switching_assistant_tabs_preserves_the_teams_draft_and_assistant_composer() {
     app.current = Some("teams-chat-one".into());
     let chat = app.current.clone();
     app.editor.set_text("Teams draft");
+    // Text in the box goes with it into the prompt, and a later empty box gets back what was parked.
     app.show_agent_tab();
+    assert_eq!(app.editor.text(), "Teams draft");
     app.editor.set_text("assistant draft");
     app.show_teams_tab();
-    assert_eq!(app.editor.text(), "Teams draft");
+    assert!(app.editor.is_empty(), "the message moved into the prompt");
     app.show_agent_tab();
-    assert_eq!(app.editor.text(), "assistant draft");
+    assert_eq!(
+        app.editor.text(),
+        "assistant draft",
+        "an empty box gets the waiting prompt back"
+    );
     app.show_teams_tab();
-    assert_eq!(app.editor.text(), "Teams draft");
+    assert!(app.editor.is_empty());
     assert_eq!(
         chat.as_ref()
             .and_then(|chat| app.boxes.get(chat))
@@ -3335,11 +3341,9 @@ fn selecting_a_chat_on_the_assistant_tab_does_not_overwrite_its_composer() {
     assert!(!app.assistant_tab_active());
     assert!(app.editor.is_empty(), "the new chat has no parked draft");
     assert_eq!(app.agent.as_ref().unwrap().composer, "assistant draft");
-    assert_eq!(
-        app.boxes
-            .get("teams-chat-one")
-            .map(|state| state.text.as_str()),
-        Some("Teams draft")
+    assert!(
+        !app.boxes.contains_key("teams-chat-one"),
+        "the draft went into the prompt and left nothing behind"
     );
     assert!(
         app.drafts.is_empty(),
@@ -3410,9 +3414,9 @@ fn the_prompt_and_the_message_are_two_boxes_and_another_chat_gets_a_message_agai
         .clone();
     app.show_teams_tab();
     app.select_chat(&bound_chat);
-    app.editor.set_text("Teams draft stays parked");
+    app.editor.set_text("typed before deciding");
 
-    // The box is a prompt, and the message in progress is put by.
+    // The box becomes a prompt, and what was typed in it goes along: nothing is discarded.
     app.agent_on();
     assert!(app.assistant_tab_active() && app.agent_on_here());
     pump(&mut app, |app| {
@@ -3422,19 +3426,23 @@ fn the_prompt_and_the_message_are_two_boxes_and_another_chat_gets_a_message_agai
                 .get(&bound_chat)
                 .is_some_and(|state| state.loaded)
     });
-    assert_eq!(app.editor.text(), "");
+    assert_eq!(app.editor.text(), "typed before deciding");
     app.editor.set_text("a prompt in progress");
+    // And back: the text stays whichever way the box is turned, in both directions.
     app.toggle_prompt_mode();
     assert!(!app.assistant_tab_active());
-    assert_eq!(app.editor.text(), "Teams draft stays parked");
+    assert_eq!(app.editor.text(), "a prompt in progress");
     app.toggle_prompt_mode();
+    assert!(app.assistant_tab_active());
     assert_eq!(app.editor.text(), "a prompt in progress");
 
-    // Another chat has no assistant: the box is a message again, and each draft is where it was left.
+    // Another chat has no assistant: the box is a message again. The prompt is kept for this chat, not carried into
+    // another one, and nothing was left behind as a message draft.
     app.select_chat(&other_chat);
     assert!(!app.assistant_tab_active());
     assert!(!app.agent_on_here());
-    assert_eq!(app.boxes[&bound_chat].text, "Teams draft stays parked");
+    assert!(app.editor.is_empty());
+    assert!(!app.boxes.contains_key(&bound_chat));
     let old_fetch = Instant::now() - Duration::from_secs(600);
     app.states
         .get_mut(&bound_chat)
@@ -3448,9 +3456,9 @@ fn the_prompt_and_the_message_are_two_boxes_and_another_chat_gets_a_message_agai
         "a chat with an assistant is quietly polled while another is open"
     );
 
-    // Back in the chat the message is there, and Ctrl-G brings the prompt back too.
+    // Back in the chat with an empty box, Ctrl-G brings the prompt that was waiting back.
     app.select_chat(&bound_chat);
-    assert_eq!(app.editor.text(), "Teams draft stays parked");
+    assert!(app.editor.is_empty());
     app.toggle_prompt_mode();
     assert_eq!(app.editor.text(), "a prompt in progress");
     app.shutdown_agent(Duration::from_millis(50));
@@ -3617,7 +3625,15 @@ fn assistant_tabs_preserve_parked_edits_and_replies_and_route_the_delayed_edit_r
     let reply_target = app.reply_target_id().unwrap().to_owned();
     app.editor.set_text("reply draft");
     app.show_agent_tab();
-    assert_eq!(app.boxes[&chat_id].text, "reply draft");
+    assert_eq!(
+        app.editor.text(),
+        "reply draft",
+        "it goes with the person into the prompt"
+    );
+    assert_eq!(
+        app.boxes[&chat_id].text, "",
+        "and does not stay behind as a second copy"
+    );
     assert_eq!(
         app.boxes[&chat_id]
             .replying
@@ -3642,7 +3658,10 @@ fn assistant_tabs_preserve_parked_edits_and_replies_and_route_the_delayed_edit_r
     );
     assert!(app.editor.is_empty());
     app.select_chat(&chat_id);
-    assert_eq!(app.editor.text(), "reply draft");
+    assert!(
+        app.editor.is_empty(),
+        "the reply's text went into the prompt; the reply itself waits"
+    );
     assert!(app.is_replying());
     assert_eq!(app.reply_target_id(), Some(reply_target.as_str()));
 

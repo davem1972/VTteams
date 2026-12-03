@@ -616,8 +616,9 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   tools. The bound chat is the open one, so it is read and marked read like any chat; one that is not open is polled quietly.
 - **PROMPT or MESSAGE.** The editor is the assistant prompt only while `App::assistant_tab_active()` (the name is from the tab
   days: it means "prompting"). `boxes[chat_id]` parks the Teams text, edit, reply and channel subject while prompting, and
-  each session's `composer` holds the prompt, so `Ctrl-G` swaps the two without losing either. Opening another chat
-  (`select_chat`) ends prompting. A prompt's border and pill are red (`ERR`, in `editor_label`) with the label "PROMPT", so that it cannot be
+  each session's `composer` holds the prompt, so `Ctrl-G` swaps the two without losing either, and carries what is typed in the box across (the
+  text moves to the other box and leaves the one it came from empty; a message being edited or replied to is not carried). Opening another chat
+  (`select_chat`) ends prompting and carries nothing. A prompt's border and pill are red (`ERR`, in `editor_label`) with the label "PROMPT", so that it cannot be
   taken for a message; a message keeps the colours it had. The box is the same size either way (`view::layout`).
   The title row says "agent" (`agent_chat_status`: working, restoring, starting, offline). Delayed send/edit results update the
   originating Teams box. Agent writes still require `assistant_confirm`; ambiguous delivery is never retried. **Editing a draft** (`app/agent_write_edit.rs`): `e` in the confirmation dialog opens `Overlay::AgentWriteEdit`, a one-field `Form` (multi-line "Message", buttons Review/Back) holding the agent's Markdown (`PreparedWrite::editable_body`, from the `source` request kept with it); the message box and the PROMPT/MESSAGE state are never touched. Review (Ctrl-S) prepares the write again with `source_with_body`, re-registered with `confirm_always` (so it always shows the dialog) and the old gate entry cancelled only after the new one is accepted; `PendingAgentWrite::edited` makes the tool result tell the agent what was sent. `restore_agent_modal` does nothing while an edit is open.
