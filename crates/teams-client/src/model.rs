@@ -649,6 +649,8 @@ pub struct Presence {
     pub note: Option<StatusNote>,
     /// The message of their out-of-office reply, if they are out of office and wrote one.
     pub out_of_office_note: Option<StatusNote>,
+    /// When the service last saw them active (`lastActiveTime`), if it says.
+    pub last_active: Option<DateTime<Utc>>,
 }
 
 impl Presence {
@@ -660,7 +662,15 @@ impl Presence {
             out_of_office,
             note: None,
             out_of_office_note: None,
+            last_active: None,
         }
+    }
+
+    /// The same presence with the time they were last active.
+    #[must_use]
+    pub fn with_last_active(mut self, at: Option<DateTime<Utc>>) -> Self {
+        self.last_active = at;
+        self
     }
 
     /// The same presence with a status message.

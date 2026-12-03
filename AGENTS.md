@@ -542,7 +542,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 - `Backend::can_presence` / `presence(ids)`; the app asks (`app/presence.rs`) for the open chat's person, the 1:1 chats the
   list shows and you, about every minute (never when away), at once for someone new, backing off like any poll. It is a side
   call: a failure is said once and never means signed out; `Unsupported` stops it. `AvailableIdle` is drawn as away and
-  `BusyIdle` as busy, as the Teams client shows them. Group chats show nothing; names line up whether or not a chat has a mark.
+  `BusyIdle` as busy, as the Teams client shows them. Group chats show nothing; names line up whether or not a chat has a mark. `Presence::last_active` (`lastActiveTime`; a year-1 or future time is no time) is said in the 1:1 header as `last seen N min ago` (`presence::last_seen`, DIM) only for someone not at the keyboard, never for available, busy or do-not-disturb, whose time is just their last action; whether the service sends it for each availability is unverified.
 - **Own status.** `Backend::can_set_status` / `set_status` / `report_activity`. **Away is the service's idea, from what the
   program reports:** `status::Reporter` decides when to say "active" from the keys pressed in vtteams (it cannot see other
   windows, hence `away_after`, `never` and `:status away-after`). The `activity` setting off means vtteams does not make you

@@ -136,6 +136,9 @@ messages and out-of-office notes below. What other open-source clients do:
 - **`AvailableIdle`** (signed in, idle) reads as available to other clients, but the **Teams client itself shows it as away**
   (yellow), and vtteams follows the Teams client (`BusyIdle` as busy). Out of office shows purple in the Teams client unless
   the person is available, busy or do-not-disturb.
+- **`lastActiveTime`** inside `presence` is an RFC 3339 time (unverified: that it is sent for someone who is away or offline,
+  what it holds for someone who is busy, and whether it is ever absent). A year-1 value is taken to mean "never" and a time
+  more than a few minutes ahead of the clock is taken as clock skew; vtteams reads neither as a time.
 - **Status messages and out-of-office notes.** Inside `presence` of an entry:
   - `note: {expiry, message, publishTime}`: a status message. `message` is a string that **can hold HTML** (an `<a>` anchor
     around a phone number or link, 144 characters), so it is read as HTML and made plain. `publishTime` looks like

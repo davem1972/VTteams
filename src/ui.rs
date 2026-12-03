@@ -1135,10 +1135,13 @@ fn draw_chat_title(frame: &mut Frame<'_>, app: &App, chat: &Chat, area: Rect) {
     {
         l0.push(Span::raw("  "));
         l0.push(Span::styled(mark.glyph, Style::new().fg(mark.color)));
-        l0.push(Span::styled(
-            format!(" {}", crate::presence::describe(presence)),
-            Style::new().fg(DIM),
-        ));
+        let mut how = crate::presence::describe(presence);
+        // When they were last around, in the same quiet colour as a time beside a message.
+        if let Some(seen) = crate::presence::last_seen(presence, Utc::now()) {
+            how.push_str(" · ");
+            how.push_str(&seen);
+        }
+        l0.push(Span::styled(format!(" {how}"), Style::new().fg(DIM)));
     }
     if let Some(st) = app.state()
         && st.shows_loading()

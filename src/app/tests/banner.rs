@@ -464,3 +464,28 @@ fn the_banner_takes_rows_from_the_transcript_but_not_its_width_so_wrapping_is_ke
     assert_eq!(after.transcript.width, before.transcript.width);
     assert_eq!(after.transcript.height + 1, before.transcript.height);
 }
+
+#[test]
+fn how_long_ago_someone_was_around_is_said_beside_their_status_in_the_header() {
+    let (mut app, backend) = plain();
+    let minutes_ago = |minutes| Some(Utc::now() - chrono::Duration::minutes(minutes));
+    backend.say(
+        "u-ada",
+        Presence::new(Availability::Away, false).with_last_active(minutes_ago(25)),
+    );
+    open(&mut app, "demo-ada");
+    let frame = screen(&mut app);
+    assert!(frame.contains("Away · last seen 25 min ago"), "{frame}");
+    // Busy means they are in something now: a time is not "last seen".
+    backend.say(
+        "u-ada",
+        Presence::new(Availability::Busy, false).with_last_active(minutes_ago(25)),
+    );
+    app.presences.sched.set_last(ago(100));
+    for _ in 0..4 {
+        app.on_tick();
+    }
+    let frame = screen(&mut app);
+    assert!(frame.contains("Busy"), "{frame}");
+    assert!(!frame.contains("last seen"), "{frame}");
+}

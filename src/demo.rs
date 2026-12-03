@@ -1368,6 +1368,17 @@ impl Backend for DemoBackend {
                 }
                 let (_, a, ooo) = known.iter().find(|(who, ..)| who == id)?;
                 let mut presence = Presence::new(*a, *ooo);
+                // Those who are not at the keyboard were last around a while ago.
+                let last = |minutes| Some(Utc::now() - chrono::Duration::minutes(minutes));
+                if id == MARGARET.0 {
+                    presence = presence.with_last_active(last(7));
+                }
+                if id == KATHERINE.0 {
+                    presence = presence.with_last_active(last(25));
+                }
+                if id == ALAN.0 {
+                    presence = presence.with_last_active(last(3 * 60 + 10));
+                }
                 // A status message with an expiry (with markup, as the service sends it), an out-of-office reply with a
                 // message and an expiry, and one with neither (Alan).
                 let later = |hours| Some(Utc::now() + chrono::Duration::hours(hours));

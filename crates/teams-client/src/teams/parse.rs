@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::text::{clean, html_to_plain};
 use base64::Engine;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -952,6 +952,9 @@ fn normalize_mentions(html: &str, by_itemid: &HashMap<String, String>) -> String
 /// entry with no `presence` (the service answering "unchanged"), one that is not a person's object id and one without
 /// an availability are left out, and an availability this version does not know is `Availability::Unknown`.
 ///
+/// The time they were last active is `presence.lastActiveTime` (RFC 3339); one from before the year 2000, which is how the
+/// service says "never", or ahead of `now` by more than a few minutes, is no time.
+///
 /// The notes are `presence.note` (a status message) and `presence.calendarData.outOfOfficeNote`, each
 /// `{message, expiry, publishTime}` with `message` holding HTML. A note that is not an object, has no text once made
 /// plain, or has expired as of `now` is no note; a time that does not parse, or an expiry more than about five years
@@ -974,6 +977,10 @@ pub(super) fn presence(answer: &Value, now: DateTime<Utc>) -> HashMap<String, Pr
                 .unwrap_or(false);
             let mut presence = Presence::new(availability, out_of_office);
             presence.note = p.get("note").and_then(|n| status_note(n, now));
+            presence.last_active = p.get("lastActiveTime").and_then(note_time).filter(|t| {
+                // The service's "never" is the first day of the year 1; a time ahead of the clock is a skewed one.
+                t.year() >= 2000 && *t <= now + chrono::Duration::minutes(5)
+            });
             // A reply written for a calendar entry that is no longer on is not shown as if it were.
             if out_of_office {
                 presence.out_of_office_note = calendar
@@ -2358,6 +2365,34 @@ mod presence_note_tests {
             .expect("an entry")
     }
 
+    #[test]
+    fn the_time_someone_was_last_active_is_read_and_a_never_or_a_skewed_one_is_dropped() {
+        let at = |value: Value| {
+            one(json!({"availability": "Away", "lastActiveTime": value})).last_active
+        };
+        assert_eq!(
+            at(json!("2026-11-21T11:30:00.123Z")),
+            Some(
+                DateTime::parse_from_rfc3339("2026-11-21T11:30:00.123Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(
+            at(json!("0001-01-01T00:00:00Z")),
+            None,
+            "the service's never"
+        );
+        assert_eq!(
+            at(json!("2026-11-21T13:00:00Z")),
+            None,
+            "ahead of the clock"
+        );
+        assert_eq!(at(json!("yesterday")), None);
+        assert_eq!(at(json!(5)), None);
+        assert_eq!(one(json!({"availability": "Away"})).last_active, None);
+    }
+
     fn note_only(note: Value) -> Option<StatusNote> {
         one(json!({"availability": "Available", "note": note})).note
     }
@@ -2398,6 +2433,7 @@ mod presence_note_tests {
     #[test]
     fn out_of_office_without_a_message_has_no_note_and_no_calendar_means_not_out() {
         let p = one(json!({"availability": "Offline", "calendarData": {"isOutOfOffice": true}}));
+        assert_eq!(p.last_active, None);
         assert!(p.out_of_office);
         assert_eq!(p.out_of_office_note, None);
         let p = one(json!({"availability": "Offline"}));

@@ -3,6 +3,7 @@
 //! font or terminal that draws those badly, as a one-column coloured dot. Pure, so it is tested without a terminal.
 
 use crate::theme::{ACCENT, DIM, ERR, OK, WARN};
+use chrono::{DateTime, Utc};
 use ratatui::style::Color;
 use teams_client::{Availability, Presence};
 
@@ -121,6 +122,26 @@ pub fn describe(p: &Presence) -> String {
     }
 }
 
+/// How long ago they were last active, in words ("last seen 12 min ago"), for a person who is not at the keyboard:
+/// not for one who is available, busy or in do-not-disturb, whose time is only the last thing they did, and not for
+/// less than a minute ago. `None` when the service did not say.
+pub fn last_seen(p: &Presence, now: DateTime<Utc>) -> Option<String> {
+    use Availability::{Available, Busy, DoNotDisturb};
+    if matches!(p.availability, Available | Busy | DoNotDisturb) {
+        return None;
+    }
+    let ago = now.signed_duration_since(p.last_active?);
+    let minutes = ago.num_minutes();
+    let how_long = match minutes {
+        i64::MIN..=0 => return None,
+        1..=59 => format!("{minutes} min"),
+        60..=2879 => format!("{} h", ago.num_hours()),
+        _ if ago.num_days() <= 365 => format!("{} days", ago.num_days()),
+        _ => return Some("last seen over a year ago".to_owned()),
+    };
+    Some(format!("last seen {how_long} ago"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +218,42 @@ mod tests {
             for b in &colours[i + 1..] {
                 assert_ne!(a, b);
             }
+        }
+    }
+
+    #[test]
+    fn last_seen_is_said_for_someone_who_is_not_at_the_keyboard() {
+        use Availability::*;
+        let now = Utc::now();
+        let ago = |minutes: i64, a| {
+            last_seen(
+                &p(a, false).with_last_active(Some(now - chrono::Duration::minutes(minutes))),
+                now,
+            )
+        };
+        assert_eq!(ago(12, Away).as_deref(), Some("last seen 12 min ago"));
+        assert_eq!(ago(59, Offline).as_deref(), Some("last seen 59 min ago"));
+        assert_eq!(ago(60, Offline).as_deref(), Some("last seen 1 h ago"));
+        assert_eq!(ago(5 * 60, BusyIdle).as_deref(), Some("last seen 5 h ago"));
+        assert_eq!(
+            ago(47 * 60, AvailableIdle).as_deref(),
+            Some("last seen 47 h ago")
+        );
+        assert_eq!(
+            ago(3 * 24 * 60, BeRightBack).as_deref(),
+            Some("last seen 3 days ago")
+        );
+        assert_eq!(
+            ago(400 * 24 * 60, Offline).as_deref(),
+            Some("last seen over a year ago")
+        );
+        // Under a minute, in the future, or unsaid: nothing.
+        assert_eq!(ago(0, Away), None);
+        assert_eq!(ago(-3, Away), None);
+        assert_eq!(last_seen(&p(Away, false), now), None);
+        // Someone who is present is not "last seen": the time is only the last thing they did.
+        for present in [Available, Busy, DoNotDisturb] {
+            assert_eq!(ago(30, present), None, "{present:?}");
         }
     }
 

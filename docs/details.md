@@ -426,6 +426,12 @@ A footnote shows the whole address, wrapped over as many rows as it needs, and c
 - **Who is around** (Teams web): a coloured circle as Teams draws it (🟢 available, 🔴 busy, ⛔ do not disturb, 🟡 away or
   back soon, ⚪ offline, 🟣 out of office) in front of the name of each 1:1 chat, and in the conversation's header with its words. A
   one-column `●` instead if your font draws emoji badly (`presence = "dot"`), or none (`presence = "off"`).
+- **Last seen** (Teams web): when the service says when someone was last active, the header adds it after their status
+  in the same dim colour as a message time: `Away · last seen 25 min ago`, in minutes under an hour, then hours up to two
+  days, then days, and "over a year ago" past a year. It is shown for someone who is away, back soon, idle or offline
+  (busy and idle counts) and not for someone who is available, busy or in do-not-disturb, whose time is only the last
+  thing they did and would read as if they had left. Less than a minute ago shows nothing. It is a snapshot from the last
+  presence poll (about a minute), counted from the clock when the header is drawn.
 - **Status messages and out of office** (Teams web): above the message box, a banner of up to two rows says what the
   people in the open 1:1, group or meeting chat have put up: a status message as `Name: words` in grey italics, and an
   out-of-office notice as `Name is out of office until <time>: words` in red (the time is local, with the day when it is
