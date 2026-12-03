@@ -27,9 +27,10 @@ pub enum Kind {
 
 #[derive(Debug)]
 pub struct Plan {
-    /// The popup including its border, as `ui::popup` places it for this size.
+    /// The box `ui::popup` is handed for this size. When the screen has room, `popup` draws its border one cell outside
+    /// this (the margin between border and text), so the border row and column of this box are blank.
     pub outer: Rect,
-    /// Where the text goes: inside the border, with a one-column margin each side.
+    /// Where the text goes: inside this box's border, with a one-column margin each side.
     pub text: Rect,
     pub lines: Vec<(Kind, String)>,
     /// The buttons on the last row of the popup, with the key that does the same.

@@ -542,11 +542,14 @@ pub fn plan(area: Rect, permission: &PermissionRequest) -> Plan {
         .map(|text| UnicodeWidthStr::width(text.as_str()))
         .max()
         .unwrap_or(0);
-    let width = u16::try_from(widest.saturating_add(4))
+    // One blank column each side and one blank row above and below the content, when the screen has room for them.
+    let unpadded = u16::try_from(widest.saturating_add(4))
         .unwrap_or(u16::MAX)
         .clamp(24, 72)
         .min(area.width);
-    let inner_width = usize::from(width.saturating_sub(2));
+    let pad_x = u16::from(unpadded + 2 <= area.width);
+    let width = unpadded + 2 * pad_x;
+    let inner_width = usize::from(width.saturating_sub(2 + 2 * pad_x));
     let title_rows = wrap_label(&title_text, inner_width).len();
     let detail_rows = detail_text.iter().fold(0usize, |rows, detail| {
         rows.saturating_add(wrap_label(detail, inner_width).len())
@@ -555,37 +558,39 @@ pub fn plan(area: Rect, permission: &PermissionRequest) -> Plan {
         .saturating_add(detail_rows)
         .saturating_add(permission.options.len())
         .saturating_add(4);
-    let height = u16::try_from(wanted_height)
+    let unpadded_height = u16::try_from(wanted_height)
         .unwrap_or(u16::MAX)
         .max(4)
         .min(area.height);
+    let pad_y = u16::from(unpadded_height + 2 <= area.height);
+    let height = unpadded_height + 2 * pad_y;
     let outer = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     };
-    let inner_x = outer.x.saturating_add(1);
-    let inner_width = outer.width.saturating_sub(2);
+    let inner_x = outer.x.saturating_add(1 + pad_x);
+    let inner_width = outer.width.saturating_sub(2 + 2 * pad_x);
     let title_lines = wrap_label(&title_text, usize::from(inner_width));
     let title = Rect {
         x: inner_x,
-        y: outer.y.saturating_add(1),
+        y: outer.y.saturating_add(1 + pad_y),
         width: inner_width,
         height: u16::try_from(title_lines.len())
             .unwrap_or(u16::MAX)
-            .min(outer.height.saturating_sub(2)),
+            .min(outer.height.saturating_sub(2 + 2 * pad_y)),
     };
     let cancel = Rect {
         x: inner_x,
-        y: outer.bottom().saturating_sub(2),
+        y: outer.bottom().saturating_sub(2 + pad_y),
         width: inner_width,
-        height: u16::from(outer.height >= 4),
+        height: u16::from(outer.height >= 4 + 2 * pad_y),
     };
     let content_end = if cancel.height > 0 {
         cancel.y
     } else {
-        outer.bottom().saturating_sub(1)
+        outer.bottom().saturating_sub(1 + pad_y)
     };
     let mut cursor = title.y.saturating_add(title.height);
     let mut reviewable =
@@ -702,6 +707,31 @@ mod tests {
             session_approval_unavailable: false,
             preview_coverage: PreviewCoverage::default(),
         }
+    }
+
+    #[test]
+    fn the_permission_dialog_keeps_a_blank_margin_inside_its_border_when_there_is_room_for_one() {
+        let request = permission();
+        let roomy = plan(Rect::new(0, 0, 100, 30), &request);
+        let outer = roomy.outer;
+        assert_eq!(
+            roomy.title.x,
+            outer.x + 2,
+            "a column between border and text"
+        );
+        assert_eq!(roomy.title.y, outer.y + 2, "a row between border and text");
+        assert_eq!(roomy.title.right() + 2, outer.right());
+        assert_eq!(
+            roomy.cancel.y + 2,
+            outer.bottom() - 1,
+            "a blank row above the bottom border"
+        );
+        assert!(roomy.reviewable);
+        // Nothing to spare: the margin goes, and everything is still on screen.
+        let tight = plan(Rect::new(0, 0, 26, 8), &request);
+        assert_eq!(tight.title.x, tight.outer.x + 1);
+        assert_eq!(tight.title.y, tight.outer.y + 1);
+        assert!(tight.cancel.height > 0);
     }
 
     #[test]

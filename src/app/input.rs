@@ -64,6 +64,8 @@ impl App {
             self.search_paste(first_line);
         } else if self.overlay == Overlay::AgentSettings {
             self.on_agent_settings_paste(text);
+        } else if self.overlay == Overlay::AgentWriteEdit {
+            self.on_agent_write_edit_paste(text);
         } else if self.overlay != Overlay::None {
             // A popup owns the keyboard; it has nowhere to put text.
         } else if let Some(c) = &mut self.cmdline {
@@ -363,6 +365,10 @@ impl App {
         }
         if self.overlay == Overlay::AgentSettings {
             self.on_agent_settings_mouse(m);
+            return;
+        }
+        if self.overlay == Overlay::AgentWriteEdit {
+            self.on_agent_write_edit_mouse(m);
             return;
         }
         if let Overlay::AgentWrite(write) = self.overlay.clone() {
@@ -1365,9 +1371,7 @@ impl App {
                 }
             }
             EditorAction::Escape => {
-                if self.write_edit.is_some() {
-                    self.cancel_agent_write_edit();
-                } else if self.assistant_tab_active() {
+                if self.assistant_tab_active() {
                     self.focus = Focus::Messages;
                 } else if self.editing.is_some() {
                     self.cancel_edit(true);

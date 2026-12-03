@@ -412,6 +412,18 @@ impl App {
         prepared: PreparedWrite,
         response: SyncSender<McpResponse>,
     ) {
+        self.queue_prepared_write(session, prepared, response, None);
+    }
+
+    /// [`queue_agent_write`](Self::queue_agent_write), for a write whose text the person changed (`edited`): it is always
+    /// shown to be allowed, whatever the session policy, and the agent is told what was really sent.
+    pub(super) fn queue_prepared_write(
+        &mut self,
+        session: SessionId,
+        prepared: PreparedWrite,
+        response: SyncSender<McpResponse>,
+        edited: Option<String>,
+    ) {
         if let Some(reason) = self.prepared_agent_write_block_reason(&prepared) {
             send_tool_response(response, tools::ToolResult::error(reason));
             return;
@@ -443,7 +455,8 @@ impl App {
         let requires_target_review = crate::convert::outgoing_html_targets(&prepared.payload)
             .is_none_or(|targets| !targets.is_empty());
         let confirm_always = self.assistant_confirm == crate::settings::AssistantConfirm::Always
-            || requires_target_review;
+            || requires_target_review
+            || edited.is_some();
         let registered = agent.confirm.register_aliases(
             session,
             prepared.conversation.clone(),
@@ -466,7 +479,7 @@ impl App {
             session,
             prepared: prepared.clone(),
             response,
-            edited: None,
+            edited,
         };
         agent.pending_writes.insert(id, pending);
         if needs_modal {
@@ -931,25 +944,28 @@ impl App {
         self.answer_agent_write(write.id, allow);
     }
 
+    /// The dialog for write `id`, if it is waiting to be allowed.
+    pub(super) fn write_permit(&self, id: u64) -> Option<WritePermit> {
+        let agent = self.agent.as_ref()?;
+        let pending = agent.pending_writes.get(&id)?;
+        (agent.confirm.state(id) == Some(WriteState::AwaitingApproval)).then(|| {
+            let session_policy =
+                self.assistant_confirm == crate::settings::AssistantConfirm::Session;
+            WritePermit::new(id, &pending.prepared, session_policy)
+                .with_session_approval_unavailable(session_policy && !agent.confirm.can_arm(id))
+        })
+    }
+
     pub(super) fn restore_agent_modal(&mut self) {
         // A draft is being edited: the dialog comes back when that is done.
         if self.write_edit.is_some() {
             return;
         }
         let waiting_write = self.agent.as_ref().and_then(|agent| {
-            agent.pending_writes.iter().find_map(|(id, pending)| {
-                (agent.confirm.state(*id) == Some(WriteState::AwaitingApproval)).then(|| {
-                    WritePermit::new(
-                        *id,
-                        &pending.prepared,
-                        self.assistant_confirm == crate::settings::AssistantConfirm::Session,
-                    )
-                    .with_session_approval_unavailable(
-                        self.assistant_confirm == crate::settings::AssistantConfirm::Session
-                            && !agent.confirm.can_arm(*id),
-                    )
-                })
-            })
+            agent
+                .pending_writes
+                .keys()
+                .find_map(|id| self.write_permit(*id))
         });
         if let Some(write) = waiting_write {
             self.overlay = super::Overlay::AgentWrite(write);

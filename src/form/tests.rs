@@ -1411,6 +1411,26 @@ fn a_roomy_screen_shows_every_field_and_a_small_one_shows_the_focused_one() {
 }
 
 #[test]
+fn a_form_keeps_a_blank_row_inside_its_border_only_when_the_screen_can_spare_it() {
+    let form = sample(Keymap::Standard);
+    let roomy = form.plan(SCREEN);
+    assert_eq!(
+        roomy.inner.y,
+        roomy.outer.y + 2,
+        "a row under the top border"
+    );
+    assert_eq!(
+        roomy.inner.bottom() + 1,
+        roomy.outer.bottom() - 1,
+        "a row above the bottom border"
+    );
+    // A screen that holds the form with nothing over: no padding, and nothing scrolls that did not.
+    let snug = form.plan(Rect::new(0, 0, SCREEN.width, roomy.outer.height));
+    assert_eq!(snug.inner.y, snug.outer.y + 1);
+    assert!(!snug.more_above && !snug.more_below);
+}
+
+#[test]
 fn the_cursor_is_put_in_the_text_being_edited() {
     let mut form = sample(Keymap::Standard);
     let plan = form.plan(SCREEN);

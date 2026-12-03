@@ -890,10 +890,16 @@ fn in_the_write_dialog_left_is_allow_right_is_reject_and_tab_goes_to_the_other()
 }
 
 #[test]
-fn e_in_the_write_dialog_edits_the_draft_in_the_message_box_and_the_edited_text_is_what_is_sent() {
+fn e_in_the_write_dialog_edits_the_draft_in_place_and_the_edited_text_is_what_is_sent() {
     let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    app.set_keymap(Keymap::Standard);
+    // The person is writing a prompt when the assistant's draft comes up for approval.
+    let chat = app.chats.items()[0].id.clone();
     app.show_teams_tab();
-    app.editor.set_text("half-typed message");
+    app.select_chat(&chat);
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    app.editor.set_text("a prompt being typed");
     let prepared = prepared_agent_send(&app, "demo-platform", "draft from the agent");
     let (response, result) = std::sync::mpsc::sync_channel(1);
     let session = app.agent.as_ref().unwrap().session;
@@ -904,61 +910,58 @@ fn e_in_the_write_dialog_edits_the_draft_in_the_message_box_and_the_edited_text_
         "the dialog says it can be edited: {screen}"
     );
 
-    // `e` puts the agent's Markdown in the message box, labelled; what was typed waits.
+    // `e` edits the message where it is, in a form over the dialog; the box and its mode are left alone.
     press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
-    assert_eq!(app.overlay, Overlay::None);
-    assert!(app.editing_agent_write());
-    assert_eq!(app.editor.text(), "draft from the agent");
+    assert_eq!(app.overlay, Overlay::AgentWriteEdit);
     let screen = crate::ui::render_to_string(&mut app, 120, 40);
-    assert!(screen.contains("EDITING DRAFT"), "{screen}");
+    assert!(
+        screen.contains("Edit the draft") && screen.contains("draft from the agent"),
+        "{screen}"
+    );
+    assert!(app.assistant_tab_active(), "still a prompt");
+    assert_eq!(app.editor.text(), "a prompt being typed");
 
-    // Esc goes back to the dialog with the agent's text and gives the box back.
+    // Esc goes back to the dialog with the agent's text.
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.overlay, Overlay::AgentWrite(_)));
-    assert!(!app.editing_agent_write());
-    assert_eq!(app.editor.text(), "half-typed message");
+    assert!(app.assistant_tab_active());
 
-    // Edit it for real: Ctrl-S (Enter in the box) prepares it again and shows the dialog; nothing is sent yet.
+    // Edit it for real, and review: the dialog shows the new text, nothing is sent, the agent has no answer yet.
     press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
-    app.editor.set_text("my own words");
+    type_text(&mut app, " plus my own words");
     press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
     let Overlay::AgentWrite(shown) = app.overlay.clone() else {
-        panic!("the edited write is shown to be allowed again");
+        panic!(
+            "the edited write is shown to be allowed again: {:?}",
+            app.overlay
+        );
     };
-    assert!(shown.preview.contains("my own words"), "{shown:?}");
+    assert!(shown.preview.contains("plus my own words"), "{shown:?}");
     assert!(!shown.allow_selected, "Reject is the default again");
-    assert_eq!(
-        app.editor.text(),
-        "half-typed message",
-        "the box has its own text back"
-    );
-    assert!(
-        sent.lock().unwrap().is_empty(),
-        "nothing was sent by editing"
-    );
-    assert!(
-        result.try_recv().is_err(),
-        "and the agent has no answer yet"
-    );
+    assert!(app.assistant_tab_active(), "and it is still a prompt");
+    assert_eq!(app.editor.text(), "a prompt being typed");
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(result.try_recv().is_err());
 
+    // The edited dialog has to be seen like any other before it can be allowed.
     crate::ui::render_to_string(&mut app, 100, 30);
     let write = age_agent_write_modal(&mut app);
+    crate::ui::render_to_string(&mut app, 100, 30);
     app.confirm_agent_write(write, true);
     app.on_tick();
     let sent_now = sent.lock().unwrap().clone();
     assert_eq!(sent_now.len(), 1, "{sent_now:?}");
-    assert!(sent_now[0].contains("my own words") && !sent_now[0].contains("draft from the agent"));
+    assert!(sent_now[0].contains("plus my own words"), "{sent_now:?}");
     // The agent is told that what it wrote is not what went.
     let answer = match result.try_recv().unwrap() {
         crate::agent::mcp::McpResponse::Result(value) => value.to_string(),
         other => panic!("{other:?}"),
     };
     assert!(
-        answer.contains("edited your draft") && answer.contains("my own words"),
+        answer.contains("edited your draft") && answer.contains("plus my own words"),
         "{answer}"
     );
 }
-
 #[test]
 fn a_write_is_previewed_as_the_message_will_look_without_escape_backslashes() {
     let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
@@ -7997,6 +8000,47 @@ fn a_lost_sign_in_opens_a_popup_with_the_reason_that_can_be_copied_and_closed() 
     assert!(
         screen.contains("did not work") && screen.contains("The last attempt failed"),
         "{screen}"
+    );
+}
+
+#[test]
+fn the_sign_in_popup_has_a_blank_margin_inside_its_border() {
+    let backend = Lapsed::new(true, true);
+    backend.lapse();
+    let (mut app, _fakes) = lapsed_app_and_fakes(&backend);
+    pump(&mut app, |a| matches!(a.sign_in, SignIn::Expired { .. }));
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|r| r.iter().collect::<String>().contains(" Sign in "))
+        .expect("the popup's title row");
+    let at = |needle: &str| {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, r)| {
+                let line: String = r.iter().collect();
+                line.find(needle)
+                    .map(|byte| (y, line[..byte].chars().count()))
+            })
+            .unwrap_or_else(|| panic!("{needle} not drawn:\n{screen}"))
+    };
+    let (text_y, text_x) = at("Your Teams sign-in has expired");
+    let (button_y, _) = at("Enter  Sign in again");
+    let border_x = rows[top].iter().position(|c| *c == '╭').expect("corner");
+    assert_eq!(
+        text_y,
+        top + 2,
+        "a blank row under the top border:\n{screen}"
+    );
+    assert_eq!(text_x, border_x + 3, "two columns in from the border");
+    let bottom = (button_y + 1..rows.len())
+        .find(|y| rows[*y].contains(&'╰'))
+        .expect("bottom border");
+    assert_eq!(
+        bottom,
+        button_y + 2,
+        "a blank row above the bottom border:\n{screen}"
     );
 }
 

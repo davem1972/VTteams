@@ -1,28 +1,29 @@
 //! Changing the text of a Teams write the assistant drafted, before it is allowed.
 //!
-//! `e` in the confirmation dialog puts the Markdown the agent wrote in the message box, which is the editor everything
-//! else is written in (your keymap, Markdown colouring, mentions), labelled EDITING DRAFT. Enter prepares the write
-//! again from the new text, as it would have been prepared from the agent's, and shows the dialog again to be allowed or
-//! rejected: an edited write is never sent without being seen once more. Esc goes back to the dialog with the agent's
-//! text. Whatever was typed in the box before waits where it was and comes back afterwards.
+//! `e` in the confirmation dialog turns its message into an editable one, in a form of its own (the reusable one in
+//! `form/`, so it follows your keymap, vim or standard) laid over where the dialog was. Nothing else moves: the message
+//! box, and whether it is a prompt or a message, are left exactly as they were. "Review" prepares the write again from the
+//! new text, as it would have been prepared from the agent's, and shows the dialog once more to be allowed or rejected:
+//! an edited write is never sent without being seen again. Cancel goes back to the agent's text.
 
-use super::{App, Focus, Overlay, PendingAgentWrite};
+use super::{App, Overlay};
 use crate::agent::confirm::WriteState;
-use crate::agent::permit::WritePermit;
+use crate::form::{Field, Form, FormEvent};
+use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+use ratatui::layout::Rect;
 
-/// A write whose text is being edited in the message box.
+/// A write whose text is being edited.
 pub(super) struct WriteEdit {
     id: u64,
     /// The agent's text, to tell whether anything was changed.
     original: String,
+    pub(super) form: Form,
 }
 
-impl App {
-    /// Whether the message box holds an assistant's draft being edited.
-    pub fn editing_agent_write(&self) -> bool {
-        self.write_edit.is_some()
-    }
+/// The most a message can be, in characters: well over what Teams takes, so the limit is the service's to enforce.
+const MAX_CHARS: usize = 28_000;
 
+impl App {
     /// Start editing the draft of write `id`, which is waiting to be allowed.
     pub(super) fn begin_agent_write_edit(&mut self, id: u64) {
         let Some(agent) = self.agent.as_ref() else {
@@ -31,46 +32,102 @@ impl App {
         if agent.confirm.state(id) != Some(WriteState::AwaitingApproval) {
             return;
         }
-        let Some(body) = agent
-            .pending_writes
-            .get(&id)
-            .and_then(|pending| pending.prepared.editable_body())
-            .map(str::to_owned)
-        else {
+        let Some((body, recipient)) = agent.pending_writes.get(&id).and_then(|pending| {
+            pending
+                .prepared
+                .editable_body()
+                .map(|body| (body.to_owned(), pending.prepared.recipient.clone()))
+        }) else {
             self.set_status("this write has no text to edit", true);
             return;
         };
-        // A message box, not a prompt, with what was being typed put by.
-        self.show_teams_tab();
-        self.park_current_teams_box();
-        self.overlay = Overlay::None;
+        let form = Form::new(
+            &format!("Edit the draft to {recipient}"),
+            self.keymap,
+            vec![
+                Field::multiline("body", "Message")
+                    .value(&body)
+                    .max_chars(MAX_CHARS)
+                    .help("Markdown, as in the message box. It is shown to you once more before it is sent.")
+                    .required(),
+            ],
+        )
+        .with_buttons("Review", "Back");
         self.write_edit = Some(WriteEdit {
             id,
-            original: body.clone(),
+            original: body,
+            form,
         });
-        self.editor.set_text(&body);
-        self.focus = Focus::Editor;
-        self.editor.set_mode(crate::editor::Mode::Insert);
-        self.set_status(
-            "editing the assistant's draft: Enter reviews it again, Esc goes back to the draft as it was",
-            false,
-        );
+        self.overlay = Overlay::AgentWriteEdit;
     }
 
-    /// Enter on the draft: prepare the write again from the text in the box and show it to be allowed.
-    pub(super) fn finish_agent_write_edit(&mut self) {
+    pub(super) fn on_agent_write_edit_key(&mut self, key: KeyEvent) {
+        let clipboard = self.clipboard.get().or_else(|| self.last_yank.clone());
+        let Some(edit) = self.write_edit.as_mut() else {
+            self.overlay = Overlay::None;
+            return;
+        };
+        edit.form.set_clipboard(clipboard);
+        let event = edit.form.handle_key(key);
+        self.after_agent_write_edit_event(event);
+    }
+
+    pub(super) fn on_agent_write_edit_mouse(&mut self, mouse: MouseEvent) {
+        let area = self.view.screen;
+        let Some(edit) = self.write_edit.as_mut() else {
+            self.overlay = Overlay::None;
+            return;
+        };
+        let event = edit.form.handle_mouse(area, mouse);
+        self.after_agent_write_edit_event(event);
+    }
+
+    pub(super) fn on_agent_write_edit_paste(&mut self, text: &str) {
+        if let Some(edit) = self.write_edit.as_mut() {
+            edit.form.paste(text);
+        }
+    }
+
+    fn after_agent_write_edit_event(&mut self, event: FormEvent) {
+        let yanked = self
+            .write_edit
+            .as_mut()
+            .and_then(|edit| edit.form.take_yanked());
+        if let Some(text) = yanked {
+            self.copy_to_clipboard(&text, None);
+        }
+        match event {
+            FormEvent::Pending => {}
+            FormEvent::Cancelled => self.cancel_agent_write_edit(),
+            FormEvent::Accepted => self.finish_agent_write_edit(),
+        }
+    }
+
+    /// Lay the open edit out for `area`, once per frame (drawing only reads it).
+    pub fn fit_agent_write_edit(&mut self, area: Rect) {
+        if self.overlay == Overlay::AgentWriteEdit
+            && let Some(edit) = self.write_edit.as_mut()
+        {
+            edit.form.fit(area);
+        }
+    }
+
+    /// The open edit's form, for drawing.
+    pub fn agent_write_edit_form(&self) -> Option<&Form> {
+        self.write_edit.as_ref().map(|edit| &edit.form)
+    }
+
+    /// "Review": prepare the write again from the new text and show it to be allowed.
+    fn finish_agent_write_edit(&mut self) {
         let Some(edit) = self.write_edit.as_ref() else {
             return;
         };
         let id = edit.id;
-        let text = teams_client::clean(&self.editor.text())
+        let text = teams_client::clean(&edit.form.text("body").unwrap_or_default())
             .trim_end()
             .to_owned();
         if text.trim().is_empty() {
-            self.set_status(
-                "a message cannot be empty; Esc goes back to the draft",
-                true,
-            );
+            self.set_status("a message cannot be empty", true);
             return;
         }
         if text == edit.original {
@@ -94,83 +151,43 @@ impl App {
         let prepared = match self.prepare_agent_write_input(input, None) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.set_status(format!("{} (still editing)", error.text), true);
+                self.set_status(error.text, true);
                 return;
             }
         };
+        // The old write is let go and the new one queued as any write is, with every check it has; being edited, it is
+        // always shown to be allowed. If the checks refuse it the agent is told, as for any refused write.
         let Some(agent) = self.agent.as_mut() else {
-            return;
-        };
-        // The new write is registered before the old one is let go, so a refusal (the same write already in progress)
-        // leaves things as they were.
-        let Ok((new_id, _)) = agent.confirm.register_aliases(
-            session,
-            prepared.conversation.clone(),
-            prepared.fingerprints(),
-            true,
-        ) else {
-            self.set_status(
-                "this exact write is already in progress; change the text or press Esc",
-                true,
-            );
             return;
         };
         agent.confirm.cancel(id);
         let Some(old) = agent.pending_writes.remove(&id) else {
             return;
         };
-        agent.pending_writes.insert(
-            new_id,
-            PendingAgentWrite {
-                session,
-                prepared: prepared.clone(),
-                response: old.response,
-                edited: Some(text),
-            },
-        );
-        let session_approval_unavailable = self.assistant_confirm
-            == crate::settings::AssistantConfirm::Session
-            && !agent.confirm.can_arm(new_id);
         self.write_edit = None;
-        self.editor.clear();
-        self.load_current_teams_box();
-        self.overlay = Overlay::AgentWrite(
-            WritePermit::new(
-                new_id,
-                &prepared,
-                self.assistant_confirm == crate::settings::AssistantConfirm::Session,
-            )
-            .with_session_approval_unavailable(session_approval_unavailable),
-        );
-        self.set_status(
-            "edited draft: read it once more, then allow or reject",
-            false,
-        );
+        self.overlay = Overlay::None;
+        self.queue_prepared_write(session, prepared, old.response, Some(text));
+        if matches!(self.overlay, Overlay::AgentWrite(_)) {
+            self.set_status(
+                "edited draft: read it once more, then allow or reject",
+                false,
+            );
+        } else {
+            self.restore_agent_modal();
+        }
     }
 
-    /// Esc: back to the dialog with the draft as the agent wrote it.
+    /// Back to the dialog with the draft as the agent wrote it.
     pub(super) fn cancel_agent_write_edit(&mut self) {
         let Some(edit) = self.write_edit.take() else {
             return;
         };
-        self.editor.clear();
-        self.load_current_teams_box();
-        let permit = self.agent.as_ref().and_then(|agent| {
-            agent.pending_writes.get(&edit.id).map(|pending| {
-                WritePermit::new(
-                    edit.id,
-                    &pending.prepared,
-                    self.assistant_confirm == crate::settings::AssistantConfirm::Session,
-                )
-                .with_session_approval_unavailable(
-                    self.assistant_confirm == crate::settings::AssistantConfirm::Session
-                        && !agent.confirm.can_arm(edit.id),
-                )
-            })
-        });
-        match permit {
+        match self.write_permit(edit.id) {
             Some(permit) => self.overlay = Overlay::AgentWrite(permit),
-            None => self.restore_agent_modal(),
+            None => {
+                self.overlay = Overlay::None;
+                self.restore_agent_modal();
+            }
         }
     }
 
@@ -187,14 +204,15 @@ impl App {
                 "the write being edited was cancelled; nothing was sent",
                 true,
             );
+            self.restore_agent_modal();
         }
     }
 
     /// Leave the edit without going back to the dialog: the write it was for has gone.
-    pub(super) fn abort_agent_write_edit(&mut self) {
-        if self.write_edit.take().is_some() {
-            self.editor.clear();
-            self.load_current_teams_box();
+    fn abort_agent_write_edit(&mut self) {
+        self.write_edit = None;
+        if self.overlay == Overlay::AgentWriteEdit {
+            self.overlay = Overlay::None;
         }
     }
 }

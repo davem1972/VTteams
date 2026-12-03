@@ -446,7 +446,10 @@ pub fn plan(form: &Form, area: Rect) -> Plan {
     }
     let total = virt.len();
 
-    let h = (total + CHROME).min(max_h);
+    // A blank row between each border and what is shown, but only when the screen has the rows to spare: padding never
+    // makes a form scroll that would have fitted.
+    let pad_v = usize::from(max_h >= total + CHROME + 2);
+    let h = (total + CHROME + 2 * pad_v).min(max_h);
     let h = u16::try_from(h).unwrap_or(u16::MAX);
     let outer = Rect {
         x: area.x + (area.width - w) / 2,
@@ -454,11 +457,17 @@ pub fn plan(form: &Form, area: Rect) -> Plan {
         width: w,
         height: h.min(area.height),
     };
-    let inner = Rect {
+    let raw_inner = Rect {
         x: outer.x + 1.min(outer.width),
         y: outer.y + 1.min(outer.height),
         width: outer.width.saturating_sub(2),
         height: outer.height.saturating_sub(2),
+    };
+    let pad_v = u16::try_from(pad_v).unwrap_or(0);
+    let inner = Rect {
+        y: raw_inner.y + pad_v,
+        height: raw_inner.height.saturating_sub(2 * pad_v),
+        ..raw_inner
     };
     let ih = usize::from(inner.height);
     let has_buttons = ih >= 1;

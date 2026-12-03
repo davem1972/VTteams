@@ -75,6 +75,7 @@ pub fn prepare(app: &mut App, area: Rect) {
     view.geometry = geometry.clone();
     view.screen = area;
     app.fit_agent_settings(area);
+    app.fit_agent_write_edit(area);
 
     if geometry.list_body != Rect::default() {
         let vis = app.visible_chats();
@@ -236,6 +237,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Overlay::AgentWrite(write) => draw_agent_write(frame, app, &write, area),
         Overlay::AgentSettings => {
             if let Some(form) = app.agent_settings_form() {
+                crate::form::draw(frame, form, area);
+            }
+        }
+        Overlay::AgentWriteEdit => {
+            if let Some(form) = app.agent_write_edit_form() {
                 crate::form::draw(frame, form, area);
             }
         }
@@ -1922,9 +1928,6 @@ fn build_editor_rows(
 fn editor_label(app: &App) -> (&'static str, ratatui::style::Color) {
     // A prompt to the assistant is red, so that it cannot be taken for a message to a person; a message keeps the colours
     // it has always had.
-    if app.editing_agent_write() {
-        return ("EDITING DRAFT", WARN);
-    }
     if app.assistant_tab_active() {
         return ("PROMPT", ERR);
     }
@@ -2597,13 +2600,16 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, g: &Geometry) {
 }
 
 fn popup(frame: &mut Frame<'_>, area: Rect, w: u16, h: u16, title: &str) -> Rect {
-    let w = w.min(area.width.saturating_sub(2));
-    let h = h.min(area.height.saturating_sub(2));
+    let (max_w, max_h) = (area.width.saturating_sub(2), area.height.saturating_sub(2));
+    let (w, h) = (w.min(max_w), h.min(max_h));
+    // A blank margin between the border and the content, one column and one row all round, when the screen has room for
+    // it: the box grows by two each way around the same centre, so the content stays exactly where it was.
+    let (grow_w, grow_h) = (u16::from(w + 2 <= max_w) * 2, u16::from(h + 2 <= max_h) * 2);
     let r = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
+        x: area.x + (area.width - w - grow_w) / 2,
+        y: area.y + (area.height - h - grow_h) / 2,
+        width: w + grow_w,
+        height: h + grow_h,
     };
     frame.render_widget(Clear, r);
     let block = Block::new()
@@ -2618,7 +2624,12 @@ fn popup(frame: &mut Frame<'_>, area: Rect, w: u16, h: u16, title: &str) -> Rect
         .style(Style::new().bg(PANEL_BG));
     let inner = block.inner(r);
     frame.render_widget(block, r);
-    inner
+    Rect {
+        x: inner.x + grow_w / 2,
+        y: inner.y + grow_h / 2,
+        width: inner.width - grow_w,
+        height: inner.height - grow_h,
+    }
 }
 
 /// The popup for an expired sign-in: the story, and buttons for the three things to do about it.

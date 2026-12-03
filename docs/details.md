@@ -178,11 +178,10 @@ use the same checks.
 ACP permission dialogs separately show the bounded title, tool-call id, supplied name, kind, status, locations, raw
 input, content and raw output, plus each option's kind. Unknown, malformed, sanitized, or truncated details, or a screen
 too small to show them, block Allow; rejection and cancellation remain possible. `e` edits the draft (the same key as for editing
-a message): the Markdown the agent wrote goes in the message box, in your keymap, with its Markdown colouring and
-mentions, labelled EDITING DRAFT, and what you had typed there waits. Enter prepares the write again from your text and
+a message): the Markdown the agent wrote opens in a small editing dialog in your keymap (the message box, and
+whether you are prompting or writing a message, are left as they were). Review (Ctrl-S) prepares the write again from your text and
 shows the dialog once more (Reject is selected again, and the confirmation pause starts over), so an edited write is never
-sent unseen; Esc goes back to the agent's draft. The agent is told that you edited it and what was actually sent. Opening
-another chat while editing goes back to the dialog. A dispatched
+sent unseen; Back (Esc) returns to the agent's draft. The agent is told that you edited it and what was actually sent. A dispatched
 write is never retried automatically; an unknown delivery result remains visible to the user. Duplicate checks match
 either the validated request or the rendered operation (ignoring generated code-card IDs) while a write is in flight
 and after ambiguous delivery, including across ACP sessions and session replacement. They do not detect every semantically

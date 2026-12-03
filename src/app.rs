@@ -230,6 +230,8 @@ pub enum Overlay {
     AgentWrite(WritePermit),
     /// The settings of the open chat's assistant (`App::agent_settings`, `app/agent_settings.rs`).
     AgentSettings,
+    /// The text of the assistant's draft being edited (`App::write_edit`, `app/agent_write_edit.rs`).
+    AgentWriteEdit,
 }
 
 /// What choosing an emoji in the selector does.
@@ -4141,8 +4143,6 @@ impl App {
             return;
         }
         self.watch_states.remove(id);
-        // Editing an assistant's draft is for the chat it was started in.
-        self.cancel_agent_write_edit();
         // A prompt is to the assistant of the chat it was started in: another chat gets a message box again.
         self.show_teams_tab();
         // What was found in the chat being left, and any hunt for a message in it, is of no use in the next one.
@@ -4498,6 +4498,10 @@ impl App {
                 self.on_agent_settings_key(key);
                 return;
             }
+            Overlay::AgentWriteEdit => {
+                self.on_agent_write_edit_key(key);
+                return;
+            }
             Overlay::AgentWrite(write) => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
@@ -4642,11 +4646,6 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn send(&mut self) {
-        // Enter on an assistant's draft being edited reviews the draft; it is not a message to the chat.
-        if self.write_edit.is_some() {
-            self.finish_agent_write_edit();
-            return;
-        }
         if self.assistant_tab_active() {
             self.set_status(
                 "this box is a prompt to the assistant; Ctrl-G makes it a message again",
