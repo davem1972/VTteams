@@ -1623,7 +1623,32 @@ impl App {
         })
     }
 
-    /// What the open chat's title says of its assistant ("agent working"), when it is on.
+    /// What the open chat's assistant is doing while a turn runs, for the row above the message box: thinking, working
+    /// (nothing said yet, or a tool running) or replying. `None` when it is off, idle or hidden.
+    pub fn agent_activity(&self) -> Option<&'static str> {
+        use crate::agent::transcript::RowKind;
+        if !self.agent_on_here() {
+            return None;
+        }
+        let session = self.bound_session_of(self.current.as_deref()?)?;
+        if !self.agent_session_prompt_open(session) {
+            return None;
+        }
+        let agent = self.agent.as_ref()?;
+        let transcript = if session == agent.session {
+            &agent.transcript
+        } else {
+            &agent.additional_sessions.get(&session)?.transcript
+        };
+        Some(match transcript.newest_row_of_turn().map(|row| row.kind) {
+            Some(RowKind::Thought) => "thinking",
+            Some(RowKind::Assistant) => "replying",
+            _ => "working",
+        })
+    }
+
+    /// What the open chat's title says of its assistant ("agent", "agent offline"), when it is on. What it is doing in a
+    /// turn is said above the message box instead (`agent_activity`).
     pub fn agent_chat_status(&self) -> Option<String> {
         if !self.agent_on_here() {
             return None;
@@ -1634,8 +1659,6 @@ impl App {
             "agent offline".to_owned()
         } else if self.agent_session_restoring(session) {
             format!("agent {spinner} restoring")
-        } else if self.agent_session_prompt_open(session) {
-            format!("agent {spinner} working")
         } else if !self.agent_session_ready(session) {
             "agent starting".to_owned()
         } else {

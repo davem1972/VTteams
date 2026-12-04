@@ -289,7 +289,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   and duration, permission asks, MCP tool calls and their outcome, exit with the size of what the child wrote to stderr). The
   agent's own strings never appear: the program is its file name, a tool is logged only if it is one of ours, and a session
   update only by a name the protocol defines (`update_name`). Arguments, the working directory, prompts, replies, permission
-  titles and stderr text stay out. A turn's `tool_call` updates are not drawn, so their debug line is the only trace of them.
+  titles and stderr text stay out. A turn's `tool_call` updates are not drawn, so their debug line is the only trace of them. How a reply arrived is logged as numbers: at `debug`, one line per kind at the end of a turn (`StreamStats`: chunk count, bytes, when the first and last came, the longest wait between two), at `trace` a line per chunk with its size and time; no text.
 
 ### Settings and keymaps
 
@@ -560,7 +560,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   `:status busy|dnd|brb|away|offline|available|reset`.
 
 - **Status messages and out of office.** `presence.note` (a status message) and `presence.calendarData.outOfOfficeNote` are `{message, expiry, publishTime}`; `message` can hold HTML. `StatusNote::new` makes it plain, one line, at most 300 characters and never empty, private-use characters out. `parse::presence(answer, now)` drops a note that has expired, treats an expiry over about five years away as none, and reads the out-of-office note only when `isOutOfOffice` is true. `Presence` is not `Copy`. `app/presence.rs` also asks for every person of the open group or meeting chat (`GROUP_PEOPLE`, none in a channel); `App::banner_entries(now)` lists whoever has a current note, out-of-office first, never you, and nothing when `presence = off`.
-- **The banner** (`banner.rs`, pure): at most two rows between the transcript and the message box, `Name: words` in grey (`SUBTLE`) and `Name is out of office until <time>: words` in red (`theme::OUT_OF_OFFICE`), `+N more` in the colour of the line it ends, plain text only. `view::layout` takes a banner closure and fills `Geometry.banner`; `ui::prepare` decides the rows and `draw` only draws them, so clicks and scrolling agree. Not verified: whether the Teams client shows a note to people outside your chat, and when; the "show when people message me" choice is not in the answer.
+- **The banner** (`banner.rs`, pure): at most two rows of notes (and a third, under them, for what the open chat's assistant is doing: `Agent is working|thinking|replying…` with a spinner, from `App::agent_activity`, made in `ui::prepare` and gone when the turn ends; the title pill says only "agent", and "agent offline", "starting" or "restoring" when that is so) between the transcript and the message box, `Name: words` in grey (`SUBTLE`) and `Name is out of office until <time>: words` in red (`theme::OUT_OF_OFFICE`), `+N more` in the colour of the line it ends, plain text only. `view::layout` takes a banner closure and fills `Geometry.banner`; `ui::prepare` decides the rows and `draw` only draws them, so clicks and scrolling agree. Not verified: whether the Teams client shows a note to people outside your chat, and when; the "show when people message me" choice is not in the answer.
 ### The assistant in a chat
 
 - The feature is off by default (`assistant` setting); `--demo` and `--dump` keep it off. There are no assistant tabs: an

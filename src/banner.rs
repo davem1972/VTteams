@@ -8,7 +8,7 @@
 
 use crate::inline_style;
 use crate::theme::{OUT_OF_OFFICE, SUBTLE};
-use crate::view::MAX_BANNER_ROWS;
+use crate::view::MAX_NOTE_ROWS;
 use chrono::{DateTime, TimeZone, Utc};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -223,7 +223,7 @@ fn with_count(row: &[Cell], hidden: usize, kind: Kind, room: usize) -> Vec<Cell>
 }
 
 /// The rows of the banner for `entries` in a pane `width` columns wide, at most `max_rows` (and never more than
-/// [`MAX_BANNER_ROWS`]); none when there is nothing to say. Out-of-office notices come first. One person's note may take
+/// [`MAX_NOTE_ROWS`]); none when there is nothing to say. Out-of-office notices come first. One person's note may take
 /// every row there is (and ends in `…` if it still does not fit); with more people each has a row (cut with `…` when too
 /// long) and those that do not fit are a count, `+N more`, at the end of the last row.
 pub fn lines<Tz>(
@@ -238,7 +238,7 @@ where
     Tz::Offset: std::fmt::Display,
 {
     let room = width.saturating_sub(1);
-    let max_rows = max_rows.min(MAX_BANNER_ROWS);
+    let max_rows = max_rows.min(MAX_NOTE_ROWS);
     if entries.is_empty() || room == 0 || max_rows == 0 {
         return Vec::new();
     }
@@ -508,7 +508,7 @@ mod tests {
         for width in 0..90 {
             for take in 1..=3 {
                 let rows = texts(&entries[..take], width);
-                assert!(rows.len() <= MAX_BANNER_ROWS, "{width} {take}");
+                assert!(rows.len() <= MAX_NOTE_ROWS, "{width} {take}");
                 if width >= 4 {
                     for r in &rows {
                         assert!(r.width() <= width, "{r:?} at {width}");

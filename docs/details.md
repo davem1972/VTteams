@@ -695,6 +695,10 @@ What the log shows, from `info` up to `trace`:
   warnings.
 - **How a read was done** (`debug`): a message page or the chat list read in full or as a change since the last read,
   how many items came back, how many were skipped on purpose and how many could not be read.
+- **How an assistant's reply arrived** (`debug`, and `trace` for each chunk): after a turn, how many message and thought chunks came,
+  how many bytes, how long after the prompt the first and the last came and the longest wait between two chunks. A reply
+  that streams is many chunks over a span of time; one that comes whole is a single chunk at the end. Sizes and times
+  only, never the text.
 - **Polling** (`debug`): when the chat list and each open chat are polled, how long each took, failures in a row and
   throttling waits; focus changes; images fetched, decoded and fitted, with times.
 - **Responsiveness** (`debug`/`trace`): frames slower than 25 ms and keystrokes that took 50 ms or more to reach the

@@ -975,6 +975,45 @@ struct ActivePrompt {
     rpc_id: u64,
     turn: u64,
     started: Instant,
+    /// How the answer and the thinking arrived, for the debug log: counts and times, never text.
+    message: StreamStats,
+    thought: StreamStats,
+}
+
+/// How the chunks of one kind of a turn arrived: how many, how many bytes, when the first and the last came (since the
+/// prompt was sent) and the longest wait between two. It tells a reply that streamed from one that came in one piece.
+#[derive(Debug, Default, Clone, Copy)]
+struct StreamStats {
+    chunks: u32,
+    bytes: usize,
+    first: Option<Duration>,
+    last: Option<Duration>,
+    longest_gap: Duration,
+}
+
+impl StreamStats {
+    fn record(&mut self, bytes: usize, at: Duration) {
+        if let Some(last) = self.last {
+            self.longest_gap = self.longest_gap.max(at.saturating_sub(last));
+        }
+        self.first.get_or_insert(at);
+        self.last = Some(at);
+        self.chunks = self.chunks.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// One line for the debug log, or `None` when nothing of this kind came.
+    fn describe(&self, what: &str) -> Option<String> {
+        let (first, last) = (self.first?, self.last?);
+        Some(format!(
+            "{} {what} chunk(s), {} byte(s), first after {} ms, last after {} ms, longest wait between two {} ms",
+            self.chunks,
+            self.bytes,
+            first.as_millis(),
+            last.as_millis(),
+            self.longest_gap.as_millis()
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -1518,6 +1557,8 @@ fn handle_outbound(
                     rpc_id: id,
                     turn,
                     started: Instant::now(),
+                    message: StreamStats::default(),
+                    thought: StreamStats::default(),
                 },
             );
             Ok(())
@@ -1815,11 +1856,19 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                 .prompts
                 .get(&session)
                 .is_some_and(|prompt| prompt.rpc_id == id && prompt.turn == turn)
+                && let Some(prompt) = state.prompts.remove(&session)
             {
-                took = state
-                    .prompts
-                    .remove(&session)
-                    .map(|prompt| prompt.started.elapsed());
+                took = Some(prompt.started.elapsed());
+                // Whether the reply streamed: many chunks spread over time, or one piece at the end.
+                for line in [
+                    prompt.message.describe("message"),
+                    prompt.thought.describe("thought"),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    log::debug!("assistant: session {session:?} turn {turn} streamed {line}");
+                }
             }
             let stop = result
                 .get("stopReason")
@@ -2470,6 +2519,29 @@ fn handle_notification(
     let Some(text) = text else {
         return Ok(());
     };
+    // How the reply arrives, so a reply that streams can be told from one that comes whole (`RUST_LOG`/debug level).
+    if let Some(prompt) = state.prompts.get_mut(&session) {
+        let at = prompt.started.elapsed();
+        let stats = match update_kind {
+            UpdateKind::Message => Some(&mut prompt.message),
+            UpdateKind::Thought => Some(&mut prompt.thought),
+            UpdateKind::User => None,
+        };
+        if let Some(stats) = stats {
+            stats.record(text.len(), at);
+            log::trace!(
+                "assistant: session {session:?} turn {} {} chunk of {} byte(s) at {} ms",
+                prompt.turn,
+                if update_kind == UpdateKind::Message {
+                    "message"
+                } else {
+                    "thought"
+                },
+                text.len(),
+                at.as_millis()
+            );
+        }
+    }
     let turn = state.prompts.get(&session).map(|prompt| prompt.turn);
     let coalesce = turn.map(|turn| CoalesceKey {
         session,
@@ -3209,6 +3281,33 @@ mod tests {
             options,
             announce: true,
         }
+    }
+
+    #[test]
+    fn a_turns_chunks_are_counted_and_timed_without_keeping_any_text() {
+        let ms = Duration::from_millis;
+        let mut stats = StreamStats::default();
+        assert_eq!(stats.describe("message"), None, "nothing came");
+        stats.record(10, ms(1200));
+        stats.record(5, ms(1300));
+        stats.record(7, ms(2500));
+        assert_eq!(
+            stats.describe("message").as_deref(),
+            Some(
+                "3 message chunk(s), 22 byte(s), first after 1200 ms, last after 2500 ms, longest wait between two 1200 ms"
+            )
+        );
+        // One piece at the end: a single chunk, so no wait between two.
+        let mut whole = StreamStats::default();
+        whole.record(900, ms(8000));
+        let line = whole.describe("message").unwrap();
+        assert!(
+            line.starts_with(
+                "1 message chunk(s), 900 byte(s), first after 8000 ms, last after 8000 ms"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with("0 ms"), "{line}");
     }
 
     #[test]

@@ -56,7 +56,9 @@ impl Geometry {
 }
 
 /// The most rows the banner of people's status messages and out-of-office notices takes.
-pub const MAX_BANNER_ROWS: usize = 2;
+pub const MAX_NOTE_ROWS: usize = 2;
+/// The most rows the banner takes: the notes, and one under them for what the assistant is doing while it works.
+pub const MAX_BANNER_ROWS: usize = MAX_NOTE_ROWS + 1;
 /// The transcript keeps at least this many rows whatever the banner or the editor ask for.
 const MIN_TRANSCRIPT_ROWS: u16 = 3;
 /// Lay the screen out. `chats_focused` decides which pane a narrow terminal shows. The editor grows with its content,
@@ -598,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn more_than_two_rows_are_never_given_and_a_short_terminal_shows_none() {
+    fn more_than_three_rows_are_never_given_and_a_short_terminal_shows_none() {
         let g = layout(area(130, 46), false, |_, _| 9, |_| 1);
         assert_eq!(g.banner.height as usize, MAX_BANNER_ROWS);
         // Too short for the title, the editor and the transcript's three rows: no room for the banner.

@@ -1921,6 +1921,59 @@ fn a_reply_is_rendered_as_markdown_and_a_long_wait_shows_what_the_agent_is_doing
     );
 }
 
+#[test]
+fn what_the_assistant_is_doing_is_said_in_a_row_above_the_message_box_and_leaves_with_the_turn() {
+    use crate::agent::{Inbound, PromptStop, SessionUpdate};
+    let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
+    ready_agent(&mut app);
+    bind_a_chat(&mut app);
+    assert_eq!(app.agent_activity(), None, "nothing is running");
+    app.editor.set_text("what was the last build?");
+    app.submit_agent_prompt();
+    let session = app.active_agent_session_id().unwrap();
+    let say = |app: &mut App, update| app.on_agent_event(Inbound::Update { session, update });
+
+    // Sent and nothing back yet: working. The row is directly above the box, and the title says nothing of it.
+    assert_eq!(app.agent_activity(), Some("working"));
+    let frame = crate::ui::render_to_string(&mut app, 120, 30);
+    let g = &app.view.geometry;
+    let row = frame
+        .lines()
+        .nth(usize::from(g.banner.bottom().saturating_sub(1)))
+        .unwrap_or_default();
+    assert!(row.contains("Agent is working…"), "{row:?}\n{frame}");
+    assert_eq!(g.banner.bottom(), g.editor.y, "directly above the box");
+    assert!(!frame.contains("agent working"), "{frame}");
+
+    say(
+        &mut app,
+        SessionUpdate::AgentThoughtChunk {
+            message_id: None,
+            text: "hm".into(),
+        },
+    );
+    assert_eq!(app.agent_activity(), Some("thinking"));
+    say(
+        &mut app,
+        SessionUpdate::AgentMessageChunk {
+            message_id: None,
+            text: "The last".into(),
+        },
+    );
+    assert_eq!(app.agent_activity(), Some("replying"));
+    let frame = crate::ui::render_to_string(&mut app, 120, 30);
+    assert!(frame.contains("Agent is replying…"), "{frame}");
+
+    app.on_agent_event(Inbound::PromptFinished {
+        session,
+        stop: PromptStop::EndTurn,
+    });
+    assert_eq!(app.agent_activity(), None);
+    let frame = crate::ui::render_to_string(&mut app, 120, 30);
+    assert!(!frame.contains("Agent is"), "{frame}");
+    assert_eq!(app.view.geometry.banner.height, 0, "the row goes with it");
+}
+
 /// An app with a ready assistant and one chat loaded, to watch.
 fn watch_app() -> (App, String) {
     let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);

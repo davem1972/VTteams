@@ -185,6 +185,12 @@ impl Transcript {
         }
     }
 
+    /// The newest row of the turn in progress, or `None` when there is no turn running or it has said nothing yet.
+    pub fn newest_row_of_turn(&self) -> Option<&Row> {
+        let turn = self.active_turn?;
+        self.rows.last().filter(|row| row.turn == turn)
+    }
+
     /// Retained rows, oldest first.
     pub fn rows(&self) -> &[Row] {
         &self.rows

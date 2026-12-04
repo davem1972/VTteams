@@ -37,6 +37,14 @@ pub fn prepare(app: &mut App, area: Rect) {
     // What the banner has to say, from the clock as it is now: a note whose time is up leaves at the next frame.
     let now = Utc::now();
     let notes = app.banner_entries(now);
+    // Under the notes, directly above the message box where the eye is: what the open chat's assistant is doing.
+    let activity = app.agent_activity().map(|what| {
+        let spinner = SPINNER[(app.tick / 2) % SPINNER.len()];
+        Line::from(vec![
+            Span::styled(format!(" {spinner} "), Style::new().fg(ACCENT)),
+            Span::styled(format!("Agent is {what}…"), Style::new().fg(DIM)),
+        ])
+    });
     // Only worth working out while there is an `@` to colour (a channel's people are found from its messages).
     let people = if !prompting && app.editor.lines().iter().any(|l| l.contains('@')) {
         MentionPeople::new(app.mention_candidates().into_owned(), app.me_id())
@@ -48,7 +56,14 @@ pub fn prepare(app: &mut App, area: Rect) {
         area,
         chats_focused,
         |width, most| {
-            view.banner = crate::banner::lines(&notes, width, most, now, &Local);
+            view.banner = crate::banner::lines(
+                &notes,
+                width,
+                most.saturating_sub(usize::from(activity.is_some())),
+                now,
+                &Local,
+            );
+            view.banner.extend(activity);
             view.banner.len()
         },
         |width| {
