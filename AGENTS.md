@@ -451,7 +451,7 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   rewrites every other form), Graph `Codeblock` (documented, unverified). Teams colours only six classes but stores inline
   `style="color:#rrggbb"`, so `convert::code_body` sends an equal-luminance palette (`highlight::class_colour`). Reading accepts
   `<codeblock>`, any `<pre>` and a bare `<code>` holding `<br>`; `highlight::guess_language` colours an untagged block as
-  ObjectScript on strong signs. Every fence decision goes through `fence.rs`.
+  ObjectScript on strong signs. Every fence decision goes through `fence.rs`. `highlight::language_for` picks the colouring language: a block with no label (or `text`) that holds a fence line is coloured as Markdown, so the block inside it gets its own language (an extension: by CommonMark the inner fence is plain text); a labelled block is never second-guessed.
 - **Attachments.** `convert::is_image_attachment` judges from `Attachment::content_type`, deliberately "content type or file
   extension" (Graph says `image/png`, Teams web the bare `png`). A picture pasted into Teams is on the sender's OneDrive, where
   neither backend's bearer works: `shares.rs` resolves it through Graph's Shares API.

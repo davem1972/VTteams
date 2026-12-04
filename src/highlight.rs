@@ -574,6 +574,27 @@ pub fn warm_in_background() -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
+/// The language to colour a fenced block as: the label it has, except that a block with no label (or a plain-text one)
+/// that itself holds a fence line is Markdown, so the block inside it is coloured in its own language (an outer fence
+/// of four backticks around a ```` ```objectscript ```` one, as a person writes to show how to write a code block); and
+/// a block with no label at all may be ObjectScript, which Teams drops the tag of ([`guess_language`]). A block that is
+/// labelled as something else is never second-guessed. By CommonMark the inner fence is only text; colouring it is an
+/// extension, and the lines of the fence stay as they are.
+pub fn language_for<'a>(lang: &'a str, code: &str) -> &'a str {
+    let label = lang.trim().to_ascii_lowercase();
+    if matches!(label.as_str(), "" | "text" | "txt" | "plain" | "plaintext")
+        && code
+            .lines()
+            .any(|line| crate::fence::fence_marker(line).is_some())
+    {
+        return "markdown";
+    }
+    if label.is_empty() {
+        return guess_language(code).unwrap_or(lang);
+    }
+    lang
+}
+
 /// A guess at the language of code that arrived without a tag, for the one language Teams cannot carry: it keeps the
 /// tag only for languages it knows, so a block sent as `objectscript` comes back with none. Only ObjectScript is
 /// guessed, and only on signs other languages do not have together: `##class(`, a `$$$macro` or `$System.` anywhere,
@@ -935,6 +956,47 @@ mod tests {
         ] {
             assert_eq!(guess_language(code), None, "{code}");
         }
+    }
+
+    /// How many distinct colours each line of `code` is drawn in, for the label `lang`.
+    fn colours_per_line(code: &str, lang: &str) -> Vec<usize> {
+        highlight(code, language_for(lang, code))
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .filter_map(|s| s.style.fg)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_code_block_inside_an_unlabelled_one_is_coloured_in_its_own_language() {
+        let code = "Here it is:\n```objectscript\nfor i=1:1:100 w i,!\n```\nDone.";
+        for lang in ["", "text", "Plain", "markdown", "md"] {
+            let colours = colours_per_line(code, lang);
+            assert!(
+                colours[2] >= 3,
+                "{lang:?}: the inner code is coloured token by token: {colours:?}"
+            );
+        }
+        // The same words with no fence in them stay as they were: no label means no colour.
+        assert_eq!(language_for("", "just words\nmore words"), "");
+        assert_eq!(language_for("text", "just words"), "text");
+        // A label of its own is never second-guessed.
+        assert_eq!(language_for("rust", code), "rust");
+        assert_eq!(language_for("bash", "cat <<EOF\n```\nEOF"), "bash");
+        // An untagged block that is ObjectScript is still guessed, and one with a fence line is Markdown first.
+        assert_eq!(
+            language_for("", "Set x = $Get(^Counts, 0)\nQuit x"),
+            "objectscript"
+        );
+        assert_eq!(
+            language_for("", "Set x = $Get(^C)\n~~~sql\nselect 1\n~~~"),
+            "markdown"
+        );
     }
 
     #[test]

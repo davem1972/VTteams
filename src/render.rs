@@ -594,11 +594,8 @@ fn code_card(lang: &str, code: &str, width: usize, coloured: bool) -> Vec<Line<'
     let width = width.max(12);
     let inner_max = width - 4;
     // Teams drops the tag of a language it does not know (ObjectScript), so an untagged block may be one.
-    let lang = if lang.trim().is_empty() {
-        highlight::guess_language(code).unwrap_or(lang)
-    } else {
-        lang
-    };
+    // A block that shows how to write one (a fence line inside) is Markdown, so the inner block is coloured too.
+    let lang = highlight::language_for(lang, code);
     let mut body: Vec<Line<'static>> = Vec::new();
     let lines = if coloured {
         highlight::highlight(code, lang)
@@ -1097,6 +1094,43 @@ mod tests {
         // And the next time round, with nothing over the limit, nothing changes again.
         store.evict(3, &kept);
         assert_eq!(store.version, before + 1);
+    }
+
+    #[test]
+    fn a_block_showing_how_to_write_a_code_block_colours_the_one_inside_it() {
+        let store = ImageStore::default();
+        let never = |_: &str| false;
+        let ctx = Ctx {
+            images: &store,
+            mode: ImgMode::Off,
+            spinner: "⠋",
+            fetchable: &never,
+            keymap: crate::editor::Keymap::default(),
+        };
+        let colours_of = |md: &str, needle: &str| -> usize {
+            let lines = render_body(md, 60, &ctx).lines;
+            let row = lines
+                .iter()
+                .find(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("{needle} is drawn"));
+            row.spans
+                .iter()
+                .filter(|s| !s.content.trim().is_empty())
+                .filter_map(|s| s.style.fg)
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        let nested = "````\n```objectscript\nfor i=1:1:100 w i,!\n```\n````";
+        assert!(colours_of(nested, "for i=") >= 3, "coloured token by token");
+        // The same words in a block of their own are coloured as before, and a block that is not about code is plain.
+        assert!(colours_of("```objectscript\nfor i=1:1:100 w i,!\n```", "for i=") >= 3);
+        assert!(colours_of("```\njust some words\n```", "just some") <= 2);
     }
 
     #[test]
