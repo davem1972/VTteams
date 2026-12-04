@@ -546,6 +546,13 @@ impl Editor {
         self.cmd.as_deref()
     }
 
+    /// Replace the text of the open command line (a completion); nothing if none is open.
+    pub fn set_command_line(&mut self, text: String) {
+        if let Some(cmd) = self.cmd.as_mut() {
+            *cmd = text;
+        }
+    }
+
     /// Increases whenever the buffer changes (useful for caching syntax highlighting).
     pub fn version(&self) -> u64 {
         self.version

@@ -35,6 +35,8 @@ pub struct ScriptedLink {
     history: Vec<SessionUpdate>,
     /// Refuse every load, as an agent that no longer has the session does.
     fail_load: bool,
+    /// Whether it says it takes pictures in a prompt.
+    pictures: bool,
     next_session: u64,
     next_request: u64,
     started: bool,
@@ -63,6 +65,7 @@ impl ScriptedLink {
             response: "scripted response".into(),
             history: Vec::new(),
             fail_load: false,
+            pictures: true,
             next_session: 0,
             next_request: 1,
             started: false,
@@ -80,6 +83,12 @@ impl ScriptedLink {
     /// The updates a loaded session replays before it opens.
     pub fn with_history(mut self, history: Vec<SessionUpdate>) -> Self {
         self.history = history;
+        self
+    }
+
+    /// Say at start that pictures are not taken in a prompt.
+    pub fn without_pictures(mut self) -> Self {
+        self.pictures = false;
         self
     }
 
@@ -158,6 +167,7 @@ impl ScriptedLink {
                             protocol_version: 1,
                             name: Some("scripted".into()),
                             version: Some("test".into()),
+                            images: self.pictures,
                         }));
                     }
                 }
@@ -390,6 +400,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "prompt".into(),
+            attachments: Vec::new(),
         })
         .unwrap();
         let events = link.poll(8);
@@ -417,6 +428,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "prompt".into(),
+            attachments: Vec::new(),
         })
         .unwrap();
         let events = link.poll(8);
@@ -503,6 +515,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "prompt".into(),
+            attachments: Vec::new(),
         })
         .unwrap();
         let events = link.poll(8);
@@ -541,6 +554,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "prompt".into(),
+            attachments: Vec::new(),
         })
         .unwrap();
         assert!(matches!(

@@ -25,7 +25,7 @@ fn is_clean_text(text: &str) -> bool {
 
 /// The person's home folder: `USERPROFILE` on Windows and `HOME` elsewhere (each the other's fallback), when it is an
 /// absolute path.
-fn home_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     let names = if cfg!(windows) {
         ["USERPROFILE", "HOME"]
     } else {

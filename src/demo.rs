@@ -45,6 +45,10 @@ pub struct DemoBackend {
     teams: bool,
     /// Whether it takes posts, replies and edits in channels (a service that does not is how the refusal is seen).
     posting: bool,
+    /// Whether it refuses every picture uploaded (tests only: how a refused send gives the pictures back is seen).
+    refuse_uploads: bool,
+    /// The pictures uploaded so far, by the name they came with, and their size in bytes.
+    uploaded: Mutex<Vec<(String, usize)>>,
     /// Queued by `DemoBackend::queue_push` (tests only) for the next [`Backend::poll_pushes`] to return.
     pushes: Mutex<Vec<PushHint>>,
     /// Your own availability: what you chose (if you did), and every report of whether you were at the keyboard.
@@ -744,6 +748,8 @@ impl DemoBackend {
             search: true,
             teams: true,
             posting: true,
+            refuse_uploads: false,
+            uploaded: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 chats,
                 messages,
@@ -848,6 +854,24 @@ impl DemoBackend {
             latency: false,
             ..Self::new()
         }
+    }
+
+    /// A demo whose calls answer at once and which refuses every picture uploaded (for tests).
+    #[cfg(test)]
+    pub fn refusing_uploads() -> Self {
+        Self {
+            refuse_uploads: true,
+            ..Self::instant()
+        }
+    }
+
+    /// The pictures uploaded so far: the name each came with and its size in bytes (for tests).
+    #[cfg(test)]
+    pub fn uploaded(&self) -> Vec<(String, usize)> {
+        self.uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// A demo whose calls answer at once and which cannot search messages (for tests).
@@ -1514,6 +1538,98 @@ impl Backend for DemoBackend {
 
     fn serves_image(&self, url: &str) -> bool {
         url.starts_with("https://demo.invalid/")
+    }
+
+    fn can_download(&self) -> bool {
+        true
+    }
+
+    fn uploads(&self) -> teams_client::UploadSupport {
+        teams_client::UploadSupport::new(true, true, 5_000_000).with_picture_limit(2_000_000)
+    }
+
+    /// A pasted picture or a file is kept only as a number and its name: the message shows one of the demo's own
+    /// pictures in a picture's place, and lists a file by name.
+    fn upload(
+        &self,
+        _chat: &str,
+        file: &teams_client::OutgoingFile,
+    ) -> Result<teams_client::Uploaded> {
+        if self.refuse_uploads {
+            return Err(Error::Status {
+                operation: "upload picture",
+                status: 413,
+                message: "the demo refuses pictures".into(),
+            });
+        }
+        self.pause(300);
+        let mut uploaded = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        uploaded.push((file.name.clone(), file.bytes.len()));
+        Ok(teams_client::Uploaded::new(
+            file.name.clone(),
+            file.inline,
+            format!("uploaded-{}", uploaded.len()),
+        ))
+    }
+
+    fn send_with_files(
+        &self,
+        chat_id: &str,
+        html: &str,
+        mentions: &[OutMention],
+        reply_to: Option<&ReplyTarget>,
+        files: &[teams_client::Uploaded],
+    ) -> Result<Msg> {
+        let pictures: String = files
+            .iter()
+            .filter(|f| f.picture)
+            .map(|f| {
+                format!(
+                    r#"<p><img src="https://demo.invalid/{}" alt="image" width="320" height="200"></p>"#,
+                    f.reference
+                )
+            })
+            .collect();
+        let mut sent = self.send(chat_id, &format!("{html}{pictures}"), mentions, reply_to)?;
+        sent.attachments = files
+            .iter()
+            .filter(|f| !f.picture)
+            .map(|f| teams_client::Attachment {
+                name: f.name.clone(),
+                content_type: f
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_string())
+                    .unwrap_or_default(),
+                url: None,
+            })
+            .collect();
+        Ok(sent)
+    }
+
+    /// The demo's pictures, as PNG files: the same picture the screen shows.
+    fn download(&self, url: &str, _outside: bool) -> Result<teams_client::Download> {
+        if !self.serves_image(url) {
+            return Err(Error::UntrustedUrl {
+                url: url.to_string(),
+            });
+        }
+        let picture = self.image(url)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|_| Error::Unexpected {
+                operation: "download",
+                detail: "the demo picture could not be made a PNG",
+            })?;
+        Ok(teams_client::Download::new(
+            png.into_inner(),
+            Some("image/png".into()),
+            None,
+        ))
     }
 
     fn image(&self, url: &str) -> Result<RgbImage> {

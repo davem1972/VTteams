@@ -6285,7 +6285,7 @@ fn help_hints_and_prompts_follow_the_keymap() {
 
     let (mut vim, _) = app_and_fakes();
     press(&mut vim, KeyCode::F(1), KeyModifiers::NONE);
-    let help = crate::ui::render_to_string(&mut vim, 150, 50);
+    let help = crate::ui::render_to_string(&mut vim, 150, 60);
     assert!(
         help.contains("Editor (vim)") && !help.contains("Message box"),
         "{help}"
@@ -10386,10 +10386,14 @@ fn unread_marker_is_part_of_transcript_key() {
     );
 }
 
+mod attachments;
 mod banner;
 mod gfx;
 mod lanes;
+mod message_files;
+mod message_pictures;
 mod posting;
+mod saving;
 mod search;
 mod settings_dialog;
 mod teams;

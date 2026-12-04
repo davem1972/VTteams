@@ -244,6 +244,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     match app.overlay.clone() {
         Overlay::Help(scroll) => draw_help(frame, area, app, scroll),
         Overlay::Links(links) => draw_links(frame, &links, area),
+        Overlay::Files(view) => draw_files(frame, &view, area),
         Overlay::People { people, sel } => draw_people(frame, app, &people, sel, area),
         Overlay::Status { sel } => draw_status(frame, app, sel, area),
         Overlay::Emoji { target, query, sel } => draw_emoji(frame, app, &target, &query, sel, area),
@@ -1942,6 +1943,42 @@ fn build_editor_rows(
     rows
 }
 
+/// The chips for what is attached to the prompt or message, in at most `width` columns: one per attachment (`📎 name size`), and a
+/// `+N` for those that do not fit. Empty when nothing is attached.
+fn attachment_chips(
+    attached: &[crate::app::attachments::Attached],
+    width: usize,
+    border: ratatui::style::Color,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (i, a) in attached.iter().enumerate() {
+        let chip = format!(" 📎 {} ", a.label());
+        let more = attached.len() - i - 1;
+        // Room for this chip, a gap, and a "+N" for the rest if this is not the last.
+        let reserve = if more > 0 {
+            2 + format!("+{more}").len() + 2
+        } else {
+            0
+        };
+        if used + 1 + chip.width() + reserve > width {
+            let rest = attached.len() - i;
+            spans.push(Span::styled(
+                format!(" +{rest} "),
+                Style::new().fg(TEXT).bg(CHIP_BG),
+            ));
+            break;
+        }
+        spans.push(Span::styled("─", Style::new().fg(border)));
+        spans.push(Span::styled(
+            chip.clone(),
+            Style::new().fg(TEXT).bg(CHIP_BG),
+        ));
+        used += 1 + chip.width();
+    }
+    spans
+}
+
 /// What the message box is for, and its colour: the label of its pill when focused.
 fn editor_label(app: &App) -> (&'static str, ratatui::style::Color) {
     // A prompt to the assistant is red, so that it cannot be taken for a message to a person; a message keeps the colours
@@ -2155,12 +2192,21 @@ fn draw_editor(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Style::new().fg(DIM),
     )];
     right.push(Span::styled("─", Style::new().fg(border_color)));
-    let block = Block::new()
+    let mut block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border_color))
         .title(Line::from(title))
         .title(Line::from(right).right_aligned());
+    // What goes with the prompt or the message, as chips on the bottom border.
+    let chips = attachment_chips(
+        app.box_attachments(),
+        usize::from(area.width).saturating_sub(4),
+        border_color,
+    );
+    if !chips.is_empty() {
+        block = block.title_bottom(Line::from(chips));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2283,6 +2329,22 @@ fn standard_hints(focus: Focus, enter_sends: bool) -> Vec<(&'static str, &'stati
     }
 }
 
+/// `hints` with Alt-V's after the first three, when the message in the box can take a picture or a file.
+fn with_picture_hint(
+    app: &App,
+    mut hints: Vec<(&'static str, &'static str)>,
+) -> Vec<(&'static str, &'static str)> {
+    let label = if app.message_can_take_files() {
+        "attach"
+    } else if app.message_can_take_pictures() {
+        "picture"
+    } else {
+        return hints;
+    };
+    hints.insert(3.min(hints.len()), ("alt+v", label));
+    hints
+}
+
 /// Columns one key hint takes: its key in a chip, then its label and two spaces.
 fn hint_width(&(key, label): &(&str, &str)) -> usize {
     key.width() + 2 + 1 + label.width() + 2
@@ -2347,6 +2409,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     },
                 ),
                 ("^g", "message"),
+                ("alt+v", "attach"),
                 ("F1", "help"),
             ],
         };
@@ -2432,6 +2495,9 @@ fn base_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     }
     if app.keymap == Keymap::Standard {
         let mut hints = standard_hints(app.focus, app.enter_sends);
+        if app.focus == Focus::Editor {
+            hints = with_picture_hint(app, hints);
+        }
         // After a hit was opened, F3 steps through the hits: worth a place near the front while they are there.
         if app.focus == Focus::Messages && app.has_search_hits() {
             hints.insert(1, ("F3", "next hit"));
@@ -2486,15 +2552,18 @@ fn base_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("⏎", "send"),
                 ("esc", "back"),
             ],
-            Mode::Insert => vec![
-                ("esc", "normal"),
-                ("^s ^⏎", "send"),
-                ("⏎", "newline"),
-                ("^w", "del word"),
-                ("^u", "del line"),
-                ("F2", "emoji"),
-                ("^h", "chats"),
-            ],
+            Mode::Insert => with_picture_hint(
+                app,
+                vec![
+                    ("esc", "normal"),
+                    ("^s ^⏎", "send"),
+                    ("⏎", "newline"),
+                    ("^w", "del word"),
+                    ("^u", "del line"),
+                    ("F2", "emoji"),
+                    ("^h", "chats"),
+                ],
+            ),
             Mode::Visual | Mode::VisualLine => vec![
                 ("hjkl", "extend"),
                 ("d", "delete"),
@@ -2925,6 +2994,63 @@ fn draw_agent_write(
             plan.footer,
         );
     }
+}
+
+/// The pictures and files of the selected message: one row each, the chosen one marked, and what the keys do.
+fn draw_files(frame: &mut Frame<'_>, view: &crate::app::saving::FilesView, area: Rect) {
+    let widest = view.rows.iter().map(|r| r.name.width()).max().unwrap_or(10);
+    let w = (widest.max(48) + 12).min(100) as u16;
+    let note = view.confirm.is_some();
+    let inner = popup(
+        frame,
+        area,
+        w,
+        view.rows.len() as u16 + 4 + 3 * u16::from(note),
+        "Pictures and files",
+    );
+    let room = usize::from(inner.width).saturating_sub(10);
+    let mut lines: Vec<Line<'_>> = view
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let here = i == view.sel;
+            let bg = if here { POPUP_SEL_BG } else { PANEL_BG };
+            Line::from(vec![
+                Span::styled(
+                    if here { " ▶ " } else { "   " },
+                    Style::new().fg(gradient(0.5)).bg(bg),
+                ),
+                chip(&(i + 1).to_string()),
+                Span::styled(
+                    format!(" {} ", if row.picture { "🖼" } else { "📄" }),
+                    Style::new().bg(bg),
+                ),
+                Span::styled(
+                    truncate(&row.name, room),
+                    Style::new().fg(if here { WHITE } else { TEXT }).bg(bg),
+                ),
+            ])
+        })
+        .collect();
+    lines.push(Line::default());
+    if note {
+        for line in crate::sign_in_modal::wrap(
+            crate::app::saving::OUTSIDE_NOTE,
+            usize::from(inner.width).saturating_sub(2),
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!(" {line}"),
+                Style::new().fg(WARN),
+            )));
+        }
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled(
+        " ⏎ save to Downloads  ·  c copy the picture  ·  o open  ·  esc close",
+        Style::new().fg(DIM),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_links(frame: &mut Frame<'_>, links: &[String], area: Rect) {
@@ -3487,6 +3613,10 @@ const VIM_HELP: [HelpSection; 4] = [
             ("y", "copy message as Markdown"),
             ("o", "open link (1-9 if several), or the picture"),
             (
+                "s  :files",
+                "its pictures and files: save to Downloads, copy a picture, open",
+            ),
+            (
                 "L",
                 "load unverified images (from outside your organisation)",
             ),
@@ -3514,6 +3644,14 @@ const VIM_HELP: [HelpSection; 4] = [
             ("u  ^r", "undo / redo"),
             ("v  V", "visual / visual line"),
             ("F2", "insert an emoji"),
+            (
+                "alt+v  p  ⌫ (empty)  :detach",
+                "attach the copied picture or files to the message (Teams web; p when no text is copied) / take it off / take all off",
+            ),
+            (
+                ":attach <path>  tab",
+                "attach a file, named from your home folder; tab completes the name (pasting a path attaches too)",
+            ),
             ("⏎ (normal)  ^s", "send message"),
             (
                 "^⏎  shift+⏎  alt+⏎  (insert)",
@@ -3617,6 +3755,10 @@ const STANDARD_HELP: [HelpSection; 5] = [
             ("^c", "copy the message as Markdown"),
             ("^o", "open its links (1-9 if several), or the picture"),
             (
+                "^s  :files",
+                "its pictures and files: save to Downloads, copy a picture, open",
+            ),
+            (
                 "^l",
                 "load unverified images (from outside your organisation)",
             ),
@@ -3642,6 +3784,14 @@ const STANDARD_HELP: [HelpSection; 5] = [
             ("^z  ^y  ^shift+z", "undo, redo"),
             ("tab  shift+tab", "indent / unindent"),
             ("^e", "insert an emoji (type to search)"),
+            (
+                "alt+v  ^v  ⌫ (empty)",
+                "attach a copied picture or files to the message (Teams web; ^v when no text is copied) / take it off",
+            ),
+            (
+                "^p :attach <path>  tab",
+                "attach a file, named from your home folder; tab completes the name (pasting a path attaches too)",
+            ),
             ("^← →  ^bksp  ^del", "move / delete by word"),
             ("home end  ^home ^end", "line / whole message"),
             ("esc", "clear the selection, then back to the conversation"),
@@ -3718,6 +3868,14 @@ pub(crate) fn help_lines_for_assistant(
                 "send a prompt / add a line in the prompt box",
             ),
             ("esc", "cancel a running turn; otherwise leave the box"),
+            (
+                "alt+v  ^v  or paste a path",
+                "attach copied files or a picture (a screenshot) to the prompt; shown as chips under the box",
+            ),
+            (
+                "⌫ in an empty box  :detach",
+                "take the last attachment off / take them all off",
+            ),
             (
                 ":agent on  :agent off  :agent settings",
                 "show / hide this chat's assistant (its conversation is kept) / edit its folders, instructions, model",

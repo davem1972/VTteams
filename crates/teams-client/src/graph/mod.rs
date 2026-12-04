@@ -93,6 +93,19 @@ impl GraphBackend {
     /// Internal implementation for fetching images, with `skip_tenant_check` bypassing the tenant verification for
     /// explicitly requested content from outside the signed-in user's organization.
     fn fetch_image_impl(&self, url: &str, skip_tenant_check: bool) -> Result<RgbImage> {
+        self.fetch_with(url, skip_tenant_check, |from, authorization, allowed| {
+            http::fetch_image(&self.cdn, from, authorization, allowed)
+        })
+    }
+
+    /// Fetch a picture or file named in a message with `fetch`, given the address, the credential and which hosts a
+    /// redirect may go to, by the rules below (for pictures and downloads alike).
+    fn fetch_with<T>(
+        &self,
+        url: &str,
+        skip_tenant_check: bool,
+        fetch: impl FnOnce(&str, &str, &dyn Fn(&str) -> bool) -> Result<T>,
+    ) -> Result<T> {
         // Only Graph-hosted content is fetched: the bearer token must never go to a host named inside message
         // content, and unauthenticated fetches of sender-chosen URLs would leak our IP address.
         url::Url::parse(url).map_err(|_| Error::InvalidInput {
@@ -114,7 +127,16 @@ impl GraphBackend {
                 None,
             )?;
             if !skip_tenant_check {
-                let content_tenant = shares::tenant_id(&v);
+                // Graph leaves `sharepointIds` out unless it is selected: ask for it alone when the answer lacks it.
+                let content_tenant = match shares::tenant_id(&v) {
+                    Some(tenant) => Some(tenant),
+                    None => shares::tenant_id(&self.request(
+                        "resolve shared file's tenant",
+                        "GET",
+                        &shares::shared_driveitem_tenant_url(&self.base, url),
+                        None,
+                    )?),
+                };
                 let my_tenant = lock(&self.tokens).tenant_id();
                 // A missing tenant ID on either side is unverified and not loaded automatically. The signed-in user's
                 // tenant should always be present (it is a JWT claim), but a missing one there is treated the same way:
@@ -127,19 +149,16 @@ impl GraphBackend {
                 }
             }
             let download_url = shares::download_url(&v)?;
-            return http::fetch_image(&self.cdn, &download_url, "", &shares::is_download_url);
+            return fetch(&download_url, "", &shares::is_download_url);
         }
         if !self.serves_image(url) {
             return Err(Error::UntrustedUrl {
                 url: url.to_string(),
             });
         }
-        http::fetch_image(
-            &self.cdn,
-            url,
-            &format!("Bearer {}", self.token(None)?),
-            &|u| u.starts_with(&self.base) || is_media_url(u),
-        )
+        fetch(url, &format!("Bearer {}", self.token(None)?), &|u| {
+            u.starts_with(&self.base) || is_media_url(u)
+        })
     }
 
     /// Record the shape of every exchange (see [`ShapeRecorder`]).
@@ -706,6 +725,16 @@ impl Backend for GraphBackend {
         self.fetch_image_impl(url, true)
     }
 
+    fn can_download(&self) -> bool {
+        true
+    }
+
+    fn download(&self, url: &str, outside: bool) -> Result<crate::model::Download> {
+        self.fetch_with(url, outside, |from, authorization, allowed| {
+            http::download(&self.cdn, from, authorization, allowed)
+        })
+    }
+
     fn take_warnings(&self) -> Vec<Error> {
         let mut warnings = std::mem::take(&mut *lock(&self.warnings));
         warnings.extend(
@@ -985,13 +1014,13 @@ mod tests {
 
     #[test]
     fn a_sharepoint_attachment_with_no_tenant_id_is_refused() {
-        let server =
-            serve(vec![
-                Reply::status(200).json(
-                    &json!({ "@microsoft.graph.downloadUrl": "https://external.example/dl" })
-                        .to_string(),
-                ),
-            ]);
+        let no_tenant = || {
+            Reply::status(200).json(
+                &json!({ "@microsoft.graph.downloadUrl": "https://external.example/dl" })
+                    .to_string(),
+            )
+        };
+        let server = serve(vec![no_tenant(), no_tenant()]);
         let b = backend_with_tenant(&server, "my-tenant");
         let url = "https://unknown-my.sharepoint.com/personal/x/pic.png";
         let err = b.image(url).unwrap_err();
@@ -999,6 +1028,43 @@ mod tests {
             matches!(err, Error::UnverifiedContent { .. }),
             "missing tenant ID should be unverified: {err:?}"
         );
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "asked once more, for the tenant alone");
+        assert!(
+            seen[1].path.contains("select=sharepointIds"),
+            "{}",
+            seen[1].path
+        );
+    }
+
+    /// Graph leaves `sharepointIds` out unless it is selected: the plain answer has none, the selected one has it.
+    #[test]
+    fn a_tenant_only_in_the_selected_answer_still_lets_a_file_of_the_same_tenant_through() {
+        let server = serve(vec![
+            Reply::status(200)
+                .json(&json!({ "@microsoft.graph.downloadUrl": "{origin}/dl" }).to_string()),
+            Reply::status(200)
+                .json(&json!({ "sharepointIds": { "tenantId": "MY-TENANT" } }).to_string()),
+            Reply::status(200).body("PK zip bytes"),
+        ]);
+        shares::allow_download_origin_for_tests(server.origin());
+        let b = backend_with_tenant(&server, "my-tenant");
+        let got = b
+            .download(
+                "https://contoso-my.sharepoint.com/personal/sid/x.zip",
+                false,
+            )
+            .unwrap();
+        assert_eq!(got.bytes, b"PK zip bytes");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen[1].path.contains("select=sharepointIds"),
+            "{}",
+            seen[1].path
+        );
+        assert_eq!(seen[2].path, "/dl");
+        assert!(seen[2].header("authorization").is_none());
     }
 
     /// Graph chooses the download URL and nothing checks it against a list, so it has to be what a public download

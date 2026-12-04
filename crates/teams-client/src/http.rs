@@ -16,6 +16,10 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Largest image download accepted, in bytes.
 const MAX_IMAGE_BYTES: u64 = 10_000_000;
+/// Largest file downloaded to be saved or copied, in bytes: it is held in memory whole.
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 100_000_000;
+/// How long a download to be saved may take altogether (a picture for the screen has the agent's own, shorter, limit).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A decoded image needs at least this many pixels on its shorter side and altogether to be worth showing. A thin
 /// strip (a cropped toolbar, a banner) is fine; a dot or a one-pixel rule is not.
 const MIN_IMAGE_SIDE_PX: u32 = 4;
@@ -325,6 +329,67 @@ pub(crate) fn call_json(
     }
 }
 
+/// [`call_json`] for a body that is not JSON (a file's bytes), sent as `content_type` with `call.method` (`PUT` or
+/// `POST`; `call.body` must be `None`). The answer is parsed as JSON, an empty one being `Null`. The recorder sees the
+/// exchange as for any call, with no request body: the bytes are never recorded.
+#[cfg(feature = "teams")]
+pub(crate) fn call_bytes(
+    call: &Call<'_>,
+    bytes: &[u8],
+    content_type: &str,
+    headers_for: &mut dyn FnMut(bool) -> Result<Headers>,
+) -> Result<Value> {
+    if !matches!(call.method, "PUT" | "POST") || call.body.is_some() {
+        return Err(Error::InvalidInput {
+            what: "HTTP method for this request",
+            value: call.method.to_string(),
+        });
+    }
+    let mut renewed = false;
+    loop {
+        let headers = headers_for(renewed).map_err(Error::not_sent)?;
+        let started = Instant::now();
+        let rb = if call.method == "PUT" {
+            call.agent.put(call.url)
+        } else {
+            call.agent.post(call.url)
+        };
+        let sent = with_headers(rb, &headers)
+            .header("Content-Type", content_type)
+            .send(bytes);
+        let mut resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => {
+                record(call, None, "");
+                let err = Error::transport(call.operation, e);
+                log::warn!(
+                    "{}: {} {} ({} bytes) failed after {} ms: {}",
+                    call.operation,
+                    call.method,
+                    host_of(call.url),
+                    bytes.len(),
+                    started.elapsed().as_millis(),
+                    err.for_log()
+                );
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let wait = retry_after(&resp);
+        let text = body_text(call.operation, &mut resp)?;
+        record(call, Some(status), &text);
+        log_exchange(call, status, started, text.len(), renewed);
+        if status == 401 && !renewed {
+            renewed = true;
+            continue;
+        }
+        if status >= 300 {
+            return Err(status_error(call.operation, status, wait, &text));
+        }
+        return parse_json(call.operation, &text);
+    }
+}
+
 #[cfg(feature = "teams")]
 /// Like [`check`], but also hands the exchange to the recorder first (for endpoints that do not go through
 /// [`call_json`]).
@@ -427,74 +492,25 @@ pub(crate) fn fetch_image(
     allowed: &dyn Fn(&str) -> bool,
 ) -> Result<RgbImage> {
     const OPERATION: &str = "fetch image";
-    if !allowed(url) {
-        log::debug!("{OPERATION}: refused to fetch from {}", host_of(url));
-        return Err(Error::UntrustedUrl {
-            url: url.to_string(),
-        });
-    }
     let started = Instant::now();
-    let mut url = url.to_string();
-    let mut hops = 0;
-    let mut reconnects = 0;
-    let resp = loop {
-        let mut req = agent.get(&url).header(
-            "Accept",
-            "image/png,image/jpeg,image/webp,image/gif;q=0.9,*/*;q=0.1",
-        );
-        // Empty means there is deliberately no credential for this host (a pre-authenticated URL Graph's Shares
-        // API resolved, say): send nothing at all, rather than a header with nothing in it.
-        if !authorization.is_empty() {
-            req = req.header("Authorization", authorization);
-        }
-        let resp = match req.call() {
-            Ok(resp) => resp,
-            // The same read, sent again on a new connection: see `RECONNECTS`. Still the URL that was checked.
-            Err(e) if reconnects < RECONNECTS && connection_dropped(&e) => {
-                reconnects += 1;
-                log::info!(
-                    "{OPERATION}: GET {}: the service had closed the connection; sending the read again on a new one ({reconnects} of {RECONNECTS})",
-                    host_of(&url),
-                );
-                continue;
-            }
-            Err(e) => return Err(Error::transport(OPERATION, e)),
-        };
-        let (status, wait) = (resp.status().as_u16(), retry_after(&resp));
-        if (300..400).contains(&status) {
-            let next = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|l| url::Url::parse(&url).ok()?.join(l).ok())
-                .map(String::from)
-                .ok_or_else(|| status_error(OPERATION, status, wait, ""))?;
-            hops += 1;
-            if hops > MAX_IMAGE_REDIRECTS {
-                return Err(Error::TooManyRedirects {
-                    operation: OPERATION,
-                });
-            }
-            if !allowed(&next) {
-                log::debug!("{OPERATION}: refused a redirect to {}", host_of(&next));
-                return Err(Error::UntrustedUrl { url: next });
-            }
-            url = next;
-            continue;
-        }
-        if status >= 400 {
-            return Err(status_error(OPERATION, status, wait, ""));
-        }
-        break resp;
-    };
-    let mut resp = resp;
-    let bytes = read_decoded(OPERATION, resp.body_mut(), MAX_IMAGE_BYTES)?;
+    let fetched = fetch_bytes(
+        &Fetch {
+            operation: OPERATION,
+            accept: "image/png,image/jpeg,image/webp,image/gif;q=0.9,*/*;q=0.1",
+            max: MAX_IMAGE_BYTES,
+            timeout: None,
+        },
+        agent,
+        url,
+        authorization,
+        allowed,
+    )?;
     let downloaded = started.elapsed();
-    let img = decode_image(&bytes);
+    let img = decode_image(&fetched.bytes);
     log::debug!(
         "{OPERATION}: {} sent {} bytes in {} ms; {}",
-        host_of(&url),
-        bytes.len(),
+        host_of(url),
+        fetched.bytes.len(),
         downloaded.as_millis(),
         match &img {
             Ok(i) => format!(
@@ -507,6 +523,177 @@ pub(crate) fn fetch_image(
         }
     );
     img
+}
+
+/// Download a picture or a file as the service stores it, to be saved or copied: the same rules for hosts, redirects
+/// and the credential as [`fetch_image`], up to [`MAX_DOWNLOAD_BYTES`].
+pub(crate) fn download(
+    agent: &Agent,
+    url: &str,
+    authorization: &str,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<crate::model::Download> {
+    const OPERATION: &str = "download";
+    let started = Instant::now();
+    let fetched = fetch_bytes(
+        &Fetch {
+            operation: OPERATION,
+            accept: "*/*",
+            max: MAX_DOWNLOAD_BYTES,
+            timeout: Some(DOWNLOAD_TIMEOUT),
+        },
+        agent,
+        url,
+        authorization,
+        allowed,
+    )?;
+    log::debug!(
+        "{OPERATION}: {} sent {} bytes in {} ms",
+        host_of(url),
+        fetched.bytes.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(fetched)
+}
+
+/// The file name a `Content-Disposition` header gives: `filename*` (RFC 5987, `UTF-8''` and percent-encoded) before
+/// `filename`, made one line of plain text. `None` when it names none.
+pub(crate) fn disposition_name(header: &str) -> Option<String> {
+    let mut plain = None;
+    for part in header.split(';').map(str::trim) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                let encoded = value.split_once("''").map_or(value, |(_, rest)| rest);
+                if let Some(name) = percent_decoded(encoded) {
+                    let name = clean(&name);
+                    if !name.trim().is_empty() {
+                        return Some(name);
+                    }
+                }
+            }
+            "filename" => {
+                let name = clean(value.trim_matches('"'));
+                if !name.trim().is_empty() {
+                    plain = Some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    plain
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(text.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What a fetch is for and its limits.
+struct Fetch<'a> {
+    operation: &'static str,
+    /// The `Accept` header.
+    accept: &'a str,
+    /// The most decoded bytes read.
+    max: u64,
+    /// A limit for the whole request other than the agent's own.
+    timeout: Option<Duration>,
+}
+
+/// GET `url` with `authorization` (none when empty), following up to [`MAX_IMAGE_REDIRECTS`] redirects that `allowed`
+/// accepts, and read at most `spec.max` decoded bytes.
+fn fetch_bytes(
+    spec: &Fetch<'_>,
+    agent: &Agent,
+    url: &str,
+    authorization: &str,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<crate::model::Download> {
+    let (operation, accept, max, timeout) = (spec.operation, spec.accept, spec.max, spec.timeout);
+    if !allowed(url) {
+        log::debug!("{operation}: refused to fetch from {}", host_of(url));
+        return Err(Error::UntrustedUrl {
+            url: url.to_string(),
+        });
+    }
+    let mut url = url.to_string();
+    let mut hops = 0;
+    let mut reconnects = 0;
+    let resp = loop {
+        let mut req = agent.get(&url).header("Accept", accept);
+        if let Some(timeout) = timeout {
+            req = req.config().timeout_global(Some(timeout)).build();
+        }
+        // Empty means there is deliberately no credential for this host (a pre-authenticated URL Graph's Shares
+        // API resolved, say): send nothing at all, rather than a header with nothing in it.
+        if !authorization.is_empty() {
+            req = req.header("Authorization", authorization);
+        }
+        let resp = match req.call() {
+            Ok(resp) => resp,
+            // The same read, sent again on a new connection: see `RECONNECTS`. Still the URL that was checked.
+            Err(e) if reconnects < RECONNECTS && connection_dropped(&e) => {
+                reconnects += 1;
+                log::info!(
+                    "{operation}: GET {}: the service had closed the connection; sending the read again on a new one ({reconnects} of {RECONNECTS})",
+                    host_of(&url),
+                );
+                continue;
+            }
+            Err(e) => return Err(Error::transport(operation, e)),
+        };
+        let (status, wait) = (resp.status().as_u16(), retry_after(&resp));
+        if (300..400).contains(&status) {
+            let next = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|l| url::Url::parse(&url).ok()?.join(l).ok())
+                .map(String::from)
+                .ok_or_else(|| status_error(operation, status, wait, ""))?;
+            hops += 1;
+            if hops > MAX_IMAGE_REDIRECTS {
+                return Err(Error::TooManyRedirects { operation });
+            }
+            if !allowed(&next) {
+                log::debug!("{operation}: refused a redirect to {}", host_of(&next));
+                return Err(Error::UntrustedUrl { url: next });
+            }
+            url = next;
+            continue;
+        }
+        if status >= 400 {
+            return Err(status_error(operation, status, wait, ""));
+        }
+        break resp;
+    };
+    let mut resp = resp;
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let mime = header("content-type")
+        .and_then(|t| t.split(';').next().map(|t| t.trim().to_ascii_lowercase()))
+        .filter(|t| !t.is_empty() && t.len() <= 128 && t.is_ascii());
+    let name = header("content-disposition").and_then(|d| disposition_name(&d));
+    let bytes = read_decoded(operation, resp.body_mut(), max)?;
+    Ok(crate::model::Download::new(bytes, mime, name))
 }
 
 /// Decode image bytes within fixed dimension and memory limits, and scale them down to fit in 1.7 million pixels and
@@ -864,6 +1051,57 @@ mod tests {
         assert!(
             elsewhere.seen().is_empty(),
             "nothing was sent to the redirect target"
+        );
+    }
+
+    #[test]
+    fn a_download_keeps_the_bytes_as_sent_with_the_type_and_name_the_service_gave() {
+        let agent = agent(Duration::from_secs(5));
+        let bytes = vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3];
+        let server = serve(vec![
+            Reply::status(200)
+                .header("Content-Type", "image/PNG; charset=binary")
+                .header(
+                    "Content-Disposition",
+                    "attachment; filename=\"fallback.png\"; filename*=UTF-8''Sch%C3%B6n%20shot.png",
+                )
+                .bytes(bytes.clone()),
+        ]);
+        let got = download(&agent, &server.url("/f"), "skype_token t", &|_| true).unwrap();
+        assert_eq!(got.bytes, bytes, "not decoded or changed");
+        assert_eq!(got.mime.as_deref(), Some("image/png"));
+        assert_eq!(got.name.as_deref(), Some("Schön shot.png"));
+        assert_eq!(
+            server.seen()[0].header("authorization"),
+            Some("skype_token t")
+        );
+        // The same host rule as for pictures: a refused address is never asked.
+        let err = download(&agent, &server.url("/g"), "t", &|_| false).unwrap_err();
+        assert!(matches!(err, Error::UntrustedUrl { .. }), "{err:?}");
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_file_name_is_read_from_either_form_of_content_disposition_and_made_plain() {
+        assert_eq!(
+            disposition_name("attachment; filename=\"a b.txt\"").as_deref(),
+            Some("a b.txt")
+        );
+        assert_eq!(
+            disposition_name("inline; filename*=UTF-8''%E2%82%AC.pdf").as_deref(),
+            Some("€.pdf")
+        );
+        assert_eq!(
+            disposition_name("attachment; filename=\"x\u{1b}[31m.txt\"").as_deref(),
+            Some("x[31m.txt"),
+            "no control character reaches the caller"
+        );
+        assert_eq!(disposition_name("attachment"), None);
+        assert_eq!(disposition_name("attachment; filename=\"\""), None);
+        assert_eq!(
+            disposition_name("attachment; filename*=UTF-8''%zz; filename=b.txt").as_deref(),
+            Some("b.txt"),
+            "a bad encoded name falls back to the plain one"
         );
     }
 

@@ -126,7 +126,7 @@ const READ_STORAGE: &str = r#"(async () => {
       } catch (e) {}
     }
   }
-  return JSON.stringify({ storage, encrypted, decrypted });
+  return JSON.stringify({ storage, encrypted, decrypted, userAgent: navigator.userAgent });
 })()"#;
 
 /// Which browser to drive and where it keeps its profile.
@@ -215,7 +215,7 @@ fn connection(
     }
 }
 
-struct Cdp {
+pub(crate) struct Cdp {
     ws: WebSocket<TcpStream>,
     next: u64,
     /// Nothing done over this connection goes on past this.
@@ -223,7 +223,7 @@ struct Cdp {
 }
 
 impl Cdp {
-    fn open(port: u16, path: &str, by: Deadline) -> Result<Self, BrowserError> {
+    pub(crate) fn open(port: u16, path: &str, by: Deadline) -> Result<Self, BrowserError> {
         let stream = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
             by.cap(Duration::from_secs(5)),
@@ -293,6 +293,40 @@ impl Cdp {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Send one message as it is (a command whose `id` the caller chose), without waiting for its answer.
+    pub(crate) fn send_raw(&mut self, message: &Value) -> Result<(), BrowserError> {
+        self.ws
+            .send(Message::text(message.to_string()))
+            .map_err(|e| connection("send", e))
+    }
+
+    /// The next message from the browser, an event or an answer, waiting at most `wait`; `None` when nothing came.
+    pub(crate) fn next_message(&mut self, wait: Duration) -> Result<Option<Value>, BrowserError> {
+        self.ws
+            .get_ref()
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .map_err(|e| connection("configure", e))?;
+        match self.ws.read() {
+            Ok(Message::Text(t)) => serde_json::from_str(t.as_str())
+                .map(Some)
+                .map_err(|e| connection("read", e)),
+            Ok(Message::Close(_)) => Err(connection(
+                "read",
+                std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "connection closed"),
+            )),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(connection("read", e)),
         }
     }
 }
@@ -570,6 +604,16 @@ impl Browser {
         look(&self.agent, self.port, &self.last_counts, by)
     }
 
+    /// The browser's own DevTools endpoint: its port and websocket path.
+    pub(crate) fn endpoint(&self) -> (u16, &str) {
+        (self.port, &self.browser_path)
+    }
+
+    /// Whether the browser process has ended.
+    pub(crate) fn exited(&self) -> bool {
+        matches!(try_wait(&self.child), None | Some(Ok(Some(_))))
+    }
+
     /// Ask the browser to quit (so the profile is flushed to disk), then make sure it is gone: all within
     /// [`CLOSE_BUDGET`], after which it is stopped.
     pub(crate) fn close(self) {
@@ -600,8 +644,9 @@ impl Drop for Browser {
 
 /// What one look at a browser found (see [`Browser::poll`]).
 pub(crate) enum Poll {
-    /// A Teams page with a `localStorage` to read, and that page's origin.
-    Storage(String, Map<String, Value>),
+    /// A Teams page with a `localStorage` to read, that page's origin, and the browser's `User-Agent` as a page sees it
+    /// (see [`page_user_agent`]; empty if unusable).
+    Storage(String, Map<String, Value>, String),
     /// The browser is there but there is nothing to read yet: the page is still loading, or the browser did
     /// not answer this time.
     Waiting,
@@ -697,6 +742,10 @@ fn look(
             return Poll::Storage(
                 format!("https://{}", page.host_str().unwrap_or("")),
                 map.clone(),
+                read["userAgent"]
+                    .as_str()
+                    .map(page_user_agent)
+                    .unwrap_or_default(),
             );
         }
     }
@@ -706,6 +755,20 @@ fn look(
         Poll::Waiting
     }
 }
+
+/// The `User-Agent` a Teams page reports, as the browser sends it when it is in a window: a headless browser names
+/// itself `HeadlessChrome`, which the same browser in a window does not. Empty unless it is one line of printable
+/// ASCII in the form every Chromium browser uses, at most [`MAX_USER_AGENT`] long.
+pub(crate) fn page_user_agent(reported: &str) -> String {
+    let agent = reported.replace("HeadlessChrome/", "Chrome/");
+    let usable = agent.starts_with("Mozilla/5.0 (")
+        && agent.len() <= MAX_USER_AGENT
+        && agent.bytes().all(|b| (0x20..0x7f).contains(&b));
+    if usable { agent } else { String::new() }
+}
+
+/// The longest `User-Agent` taken from a page; a browser's is about 130 characters.
+const MAX_USER_AGENT: usize = 512;
 
 /// A browser from an earlier run may still be open on the profile: vtteams was killed (its window closed, say) while one was
 /// running, and the browser carries on without it. It holds the profile, so the new one would exit at once ("profile in
@@ -795,7 +858,7 @@ fn wait_for_sign_in<T>(
                 at_sign_in = 0;
             }
             match looked {
-                Poll::Storage(origin, storage) => {
+                Poll::Storage(origin, storage, _) => {
                     without_window = 0;
                     let checking = Instant::now();
                     let found = ready(&origin, &storage);
@@ -843,13 +906,14 @@ fn wait_for_sign_in<T>(
 
 /// Run the browser until `ready` accepts the Teams page's localStorage (or `by` passes, or the browser is closed by
 /// whoever is signing in), then close it. Launching and waiting keep to `by`; closing takes at most [`CLOSE_BUDGET`]
-/// more. The time of each part is logged at debug, so a slow renewal says which part was slow.
+/// more. The time of each part is logged at debug, so a slow renewal says which part was slow. Gives back what `ready`
+/// found and the browser's `User-Agent` as the page last reported it ([`page_user_agent`]; empty if unusable).
 pub(crate) fn capture<T>(
     options: &BrowserOptions,
     headless: bool,
     by: Deadline,
     ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
-) -> Result<T> {
+) -> Result<(T, String)> {
     let exe = find_browser(options.executable.as_deref())?;
     let started = Instant::now();
     let mut browser =
@@ -863,14 +927,22 @@ pub(crate) fn capture<T>(
         "browser sign-in: the browser was up after {} ms",
         started.elapsed().as_millis()
     );
+    let mut user_agent = String::new();
     let result = wait_for_sign_in(
         by,
         Duration::from_secs(1),
         headless,
         QUIET_LIMIT,
-        || browser.poll(by),
+        || {
+            let looked = browser.poll(by);
+            if let Poll::Storage(_, _, agent) = &looked {
+                user_agent.clone_from(agent);
+            }
+            looked
+        },
         ready,
-    );
+    )
+    .map(|found| (found, user_agent));
     let closing = Instant::now();
     browser.close();
     log::debug!(
@@ -1237,16 +1309,40 @@ mod tests {
 
     #[test]
     fn a_teams_page_with_storage_is_read_through_devtools() {
-        let value =
-            json!({"storage": {"key": "value"}, "encrypted": 2, "decrypted": 2}).to_string();
+        let value = json!({"storage": {"key": "value"}, "encrypted": 2, "decrypted": 2,
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36"})
+        .to_string();
         let port = fake_devtools(teams_page, Some(value), 2);
         match look_at(port) {
-            Poll::Storage(origin, storage) => {
+            Poll::Storage(origin, storage, user_agent) => {
                 assert_eq!(origin, "https://teams.cloud.microsoft");
                 assert_eq!(storage["key"], "value");
+                assert_eq!(
+                    user_agent,
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+                    "the browser as it is in a window"
+                );
             }
             _ => panic!("expected the storage to be read"),
         }
+    }
+
+    #[test]
+    fn a_user_agent_that_is_not_a_browsers_is_not_taken() {
+        let long = format!("Mozilla/5.0 ({})", "x".repeat(MAX_USER_AGENT));
+        for odd in [
+            "",
+            "curl/8.0",
+            "Mozilla/5.0 (X11)\r\nX-Injected: 1",
+            "Mozilla/5.0 (X11) caf\u{e9}",
+            &long,
+        ] {
+            assert_eq!(page_user_agent(odd), "", "{odd:?}");
+        }
+        assert_eq!(
+            page_user_agent("Mozilla/5.0 (X11) Chrome/1"),
+            "Mozilla/5.0 (X11) Chrome/1"
+        );
     }
 
     #[test]
@@ -1352,7 +1448,11 @@ mod tests {
                     n if n < NO_WINDOW_POLLS => Poll::NoWindow,
                     n if n == NO_WINDOW_POLLS => Poll::Waiting,
                     n if n < 2 * NO_WINDOW_POLLS => Poll::NoWindow,
-                    _ => Poll::Storage("https://teams.cloud.microsoft".into(), Map::new()),
+                    _ => Poll::Storage(
+                        "https://teams.cloud.microsoft".into(),
+                        Map::new(),
+                        String::new(),
+                    ),
                 }
             },
             |origin, _| Some(origin.to_string()),
@@ -1388,7 +1488,11 @@ mod tests {
                     n if n < SIGN_IN_PAGE_POLLS => Poll::SignInPage,
                     n if n == SIGN_IN_PAGE_POLLS => Poll::Waiting,
                     n if n < 2 * SIGN_IN_PAGE_POLLS => Poll::SignInPage,
-                    _ => Poll::Storage("https://teams.cloud.microsoft".into(), Map::new()),
+                    _ => Poll::Storage(
+                        "https://teams.cloud.microsoft".into(),
+                        Map::new(),
+                        String::new(),
+                    ),
                 }
             },
             |origin, _| Some(origin.to_string()),
@@ -1413,7 +1517,7 @@ mod tests {
         let map = (0..entries)
             .map(|i| (format!("key{i}"), json!("value")))
             .collect::<Map<String, Value>>();
-        Poll::Storage("https://teams.microsoft.com".into(), map)
+        Poll::Storage("https://teams.microsoft.com".into(), map, String::new())
     }
 
     #[test]

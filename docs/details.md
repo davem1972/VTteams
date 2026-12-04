@@ -662,6 +662,75 @@ one is about 45 columns by 22 rows; a wide strip is up to 110 columns and a few 
 up to 28 rows), and never more than the pane is wide. To see one properly, press `o` (vim keys) or `Ctrl-o` (standard
 keys) on its message, or click it: the full-size picture opens in your browser.
 
+### Saving pictures and files
+
+`Ctrl-s` (standard keys) or `s` (vim keys) on a selected message, or `:files`, lists its pictures (in the order they
+appear) and then its attached files. `Up`/`Down` (or `j`/`k`, or `1`-`9`) choose one; `Enter` saves it, `c` copies a
+picture to the clipboard, `o` opens it, `Esc` closes the list. A message with nothing to save says so instead.
+
+- **What is fetched** is the file as the service stores it, not the picture as drawn, at most 100 MB and within 5
+  minutes. vtteams fetches it by the same rules as pictures on the screen: only from the service's own hosts, with the
+  service's own credential. A picture you have loaded with `L` / `Ctrl-l` is fetched even if it is from outside your
+  organisation. For any other file whose organisation is another, or is not said, the list comes back on that one file
+  with a warning: `Enter` (or `c`) pressed there fetches it anyway, and `Esc` leaves it, so the next attempt asks again.
+- **Where it goes:** your Downloads folder: `%USERPROFILE%\Downloads` on Windows (a Downloads folder moved elsewhere in
+  its properties is not followed), `~/Downloads` on macOS, and on Linux `XDG_DOWNLOAD_DIR`, else the folder
+  `~/.config/user-dirs.dirs` names, else `~/Downloads`. vtteams creates it if it does not exist.
+- **The name** is the one the service gave the file, else the attachment's name, else `picture N`, made safe to save:
+  only its last part (no folders), with control characters, `<>:"/\|?*` and leading or trailing dots and spaces taken
+  out, a name Windows keeps for devices (`CON`, `NUL`, `COM1` ...) prefixed with `_`, and at most 120 characters with the
+  extension kept. A name with no extension gets the one its bytes call for (`.png`, `.jpg`, `.gif`, `.webp`).
+- **Nothing is written over:** a name already taken gets ` (1)`, ` (2)` ... before its extension, and the file is created
+  new, so one that appears meanwhile is not replaced either.
+- **Over SSH** the file is saved on the machine vtteams runs on, and the status line says so. A picture cannot be copied
+  then: the clipboard vtteams can reach is that machine's, and a terminal's clipboard (OSC 52) takes only text.
+
+### Sending pictures and files
+
+With the Teams web backend a chat message can carry pictures shown in it, as a picture pasted into Teams is, and files
+attached to it, as Teams' paperclip attaches them. Each is a chip on the box's bottom border: `pasted picture N.png` for
+a picture, the file's name for a file, with its size.
+
+- **A picture:** `Alt-V` in the message box (either keymap) attaches the picture data on the clipboard (a screenshot, a
+  browser's "Copy image"), as a PNG. When the clipboard holds a picture and no text, `Ctrl-V` in the standard keymap and
+  `p` or `P` in vim's normal mode attach it too.
+- **A file:** `:attach <path>` attaches one file. A name that is not absolute is from your home folder, never from the
+  folder vtteams was started in: `:attach Documents/report.pdf`, `:attach ~/report.pdf` and
+  `:attach C:\Users\me\Documents\report.pdf` are the same file. Quotes around the name are allowed, and spaces in it need
+  none. `Tab` completes the name: one match is completed whole (a folder with a separator after it), several are
+  completed as far as they agree and listed in the status line, and names starting with `.` are offered only when you
+  type the `.`.
+- **Other ways in for files:** pasting the paths of existing files into the message box (Explorer's "Copy as path", or
+  dragging files onto the terminal) attaches them instead of typing the paths. A paste counts only when it is nothing
+  but absolute paths, one per line or each in quotes, and every one of them is an existing file; anything else is
+  typed as text, so a sentence that mentions a path stays a sentence. Files copied in a file manager attach with
+  `Alt-V`, or with `Ctrl-V` or `p` when no text is copied.
+- **A picture file is a file:** a `.png` attached with `:attach`, a pasted path or a copy in a file manager is sent as a
+  file, with a preview, as Teams sends one attached with its paperclip. Only picture data on the clipboard is shown in
+  the message as a picture.
+
+Windows Terminal keeps `Ctrl-V` as its own paste key, so vtteams never sees it there, and with no text on the clipboard
+the terminal pastes nothing. Use `Alt-V`, or unbind `Ctrl+V` in the terminal's settings.
+
+- **Limits:** at most 8 pictures and files a message; 20 MB for a picture and 100 MB for a file, vtteams's own limits
+  (the service's are larger). A channel post takes none, and a message being edited cannot gain one. Over SSH the
+  clipboard is not read, so only `:attach` and pasted paths work, for files on the machine vtteams runs on.
+- **Taking them off:** `Backspace` in an empty box takes the last one off, `:detach` all of them. Each chat keeps its own,
+  so switching chats and back finds them still there.
+- **Sending:** `Enter` (or whatever sends in your keymap) sends the message with what is attached, with or without text.
+  Nothing leaves the machine before that, and a file is read only then. The message shows "picture: ..." or "file: ..."
+  until the service has it.
+  - A picture is uploaded to Teams' media service, readable by that chat only, and shown after the text.
+  - A file is uploaded to your OneDrive, in the "Microsoft Teams Chat Files" folder; a file of the same name already there
+    is kept, and the new one is named `<name> 1.<ext>`. Just before the message is sent, everyone else in the chat is
+    given edit access to it, as Teams does. In notes to self nobody is.
+- **When it fails:** an upload or grant that fails means the message was not sent: the status line says "send failed",
+  and the text and the attachments come back to the box (unless you have typed something else there meanwhile). A file
+  that was uploaded stays in your OneDrive, in "Microsoft Teams Chat Files", and sending again uploads it again under
+  the next free name (`README 1.md`, `README 2.md` ...): delete the leftovers there if you want them gone. A
+  throttled read of the chat's members is tried again up to twice when Teams asks for a wait of 5 seconds or less. A file deleted or grown past 100 MB since it was attached fails the same way,
+  naming it. A send whose answer was lost is "not confirmed", as for any message, and the attachments are not put back,
+  since the message may have arrived.
 ## Clipboard
 
 Copy and cut work in the message box with the keys of the keymap you use (standard: `Ctrl-C` / `Ctrl-X` / `Ctrl-V`;
@@ -739,8 +808,30 @@ is the part a slow link makes long.
 host, the URL path with identifiers masked, the query keys, the status, and the *structure* of the request and response.
 Letters, digits and unusual characters become `a`, `A`, `9` and `x` (punctuation is kept, so an id's format and length
 are visible); values under keys that look like secrets are replaced outright; JSON embedded in a string keeps its field
-names. Tokens, names and message text never reach the files, so the directory can be shared to explain how a tenant
-differs from what vtteams expects.
+names, and HTML keeps its element and attribute names with every value and run of text masked. Tokens, names and message
+text never reach the files, so the directory can be shared to explain how a tenant differs from what vtteams expects.
+
+`vtteams record-web --record-shapes DIR` records what the Teams web app itself sends, for finding out how Teams does
+something vtteams does not do yet. It opens vtteams's private browser profile in a visible window on Teams (signed in
+already, if vtteams is), and writes one file per request the app's pages, frames and workers make with `fetch` or
+`XMLHttpRequest`, until you press `Enter` in the terminal, close the window, or two hours pass. Telemetry and anything
+that is not `https` are left out; at most 5,000 exchanges are written. Each file holds the same masked shapes as above,
+and also:
+
+- `target` (`page`, `iframe`, `worker`, `service_worker`) and `resource` (`Fetch`, `XHR`, `Other`), and `ms`, the time to
+  the answer;
+- the request and response header names, their values masked; credential headers (`Authorization`, cookies, anything
+  named like a token, a key or a signature) are replaced, showing only the length and, for a bearer token, whom it is
+  for (its `aud` and `scp` claims). Values that only say how a body is framed (`Content-Type` without its parameters,
+  `Content-Length`, `Content-Range`, `Accept`) are kept;
+- a body that is not JSON (a file being uploaded, a picture) as its size and media type only, and a form as its key
+  names only;
+- a tenant's own name in a SharePoint or storage host masked (`aaaaaaa-aa.sharepoint.com`).
+
+Nothing is sent by the recorder: Teams is used as usual in the window. Quit any vtteams that uses the Teams web sign-in
+first, since one that renews its sign-in closes the recording window. While the window is open its debugging port is
+reachable by every user of the computer, as during a sign-in. Read the files before sharing them: masking keeps the
+length and format of every value.
 
 ## Finding out what a service says about its connections
 

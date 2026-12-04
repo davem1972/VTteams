@@ -15,12 +15,26 @@
 //! the UI gives up waiting for an answer after [`TIMEOUT`] instead of freezing.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long the UI waits for the system clipboard.
 const TIMEOUT: Duration = Duration::from_millis(400);
+/// How long the UI waits for a picture or a file list: a screenshot is read in full and made a PNG.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
+/// The largest picture read off the clipboard, in pixels (a little over two 4K screens).
+const MAX_PICTURE_PIXELS: usize = 20_000_000;
+
+/// What the clipboard holds besides text, when that is something to attach to a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attachable {
+    /// Files copied in a file manager (Windows' `CF_HDROP`), in order.
+    Files(Vec<PathBuf>),
+    /// A picture with no file behind it (a screenshot, a browser's "Copy image"), as PNG bytes.
+    Png(Vec<u8>),
+}
 
 /// The most text sent through the terminal in one copy. Terminals cap the whole sequence (xterm at 100,000 bytes) and
 /// some drop an oversize one without a word, so a larger copy is refused here, where it can be said.
@@ -75,11 +89,30 @@ pub trait Clipboard: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// A message describing why the clipboard could not be written.
     fn set(&self, text: &str) -> Result<Via, String>;
+
+    /// Files or a picture on the clipboard, if it holds either. `None` for a clipboard that cannot have them (the
+    /// terminal's) and for one that is not in front of the person (vtteams running over SSH).
+    fn attachable(&self) -> Option<Attachable> {
+        None
+    }
+
+    /// Put a picture on the clipboard, given as its file's bytes (PNG, JPEG, GIF, WebP), so it can be pasted into
+    /// another program.
+    ///
+    /// # Errors
+    /// A message saying why not: this clipboard takes text only, or it is not the one in front of the person, or the
+    /// picture could not be read or put there.
+    fn set_picture(&self, encoded: &[u8]) -> Result<(), String> {
+        let _ = encoded;
+        Err("this clipboard takes text only".to_owned())
+    }
 }
 
 enum Request {
     Get(Sender<Option<String>>),
     Set(String, Sender<Result<(), String>>),
+    Attachable(Sender<Option<Attachable>>),
+    SetPicture(Vec<u8>, Sender<Result<(), String>>),
 }
 
 /// A clipboard worker on a dedicated thread, holding a store `S` for its lifetime. The store is created on that thread
@@ -119,6 +152,19 @@ impl<S: ClipboardStore + 'static> Worker<S> {
                             });
                             let _ = reply.send(result);
                         }
+                        Request::Attachable(reply) => {
+                            let result = open(&mut store)
+                                .ok()
+                                .and_then(|()| store.as_mut().and_then(|s| s.attachable()));
+                            let _ = reply.send(result);
+                        }
+                        Request::SetPicture(encoded, reply) => {
+                            let result = open(&mut store).and_then(|()| match store.as_mut() {
+                                Some(s) => s.set_picture(&encoded),
+                                None => Err("the clipboard could not be opened".to_string()),
+                            });
+                            let _ = reply.send(result);
+                        }
                     }
                 }
             })
@@ -144,6 +190,22 @@ impl<S: ClipboardStore + 'static> Worker<S> {
             .recv_timeout(TIMEOUT)
             .map_err(|_| "the clipboard did not answer".to_string())?
     }
+
+    fn attachable(&self) -> Option<Attachable> {
+        let (reply_tx, reply_rx) = channel();
+        self.tx.send(Request::Attachable(reply_tx)).ok()?;
+        reply_rx.recv_timeout(ATTACH_TIMEOUT).ok().flatten()
+    }
+
+    fn set_picture(&self, encoded: &[u8]) -> Result<(), String> {
+        let (reply_tx, reply_rx) = channel();
+        self.tx
+            .send(Request::SetPicture(encoded.to_vec(), reply_tx))
+            .map_err(|_| "clipboard thread ended".to_string())?;
+        reply_rx
+            .recv_timeout(ATTACH_TIMEOUT)
+            .map_err(|_| "the clipboard did not answer".to_string())?
+    }
 }
 
 trait ClipboardStore {
@@ -152,6 +214,13 @@ trait ClipboardStore {
         Self: Sized;
     fn get(&mut self) -> Option<String>;
     fn set(&mut self, text: String) -> Result<(), String>;
+    fn attachable(&mut self) -> Option<Attachable> {
+        None
+    }
+    fn set_picture(&mut self, encoded: &[u8]) -> Result<(), String> {
+        let _ = encoded;
+        Err("this clipboard takes text only".to_owned())
+    }
 }
 
 struct ArboardStore(arboard::Clipboard);
@@ -175,6 +244,47 @@ impl ClipboardStore for ArboardStore {
 
     fn set(&mut self, text: String) -> Result<(), String> {
         self.0.set_text(text).map_err(|e| e.to_string())
+    }
+
+    /// Files first (a file manager's copy carries no picture), then a picture, re-encoded as PNG: `arboard` hands it
+    /// over as raw pixels (on Windows read from the registered "PNG" format when there is one, else `CF_DIBV5`).
+    fn attachable(&mut self) -> Option<Attachable> {
+        if let Ok(files) = self.0.get().file_list()
+            && !files.is_empty()
+        {
+            return Some(Attachable::Files(files));
+        }
+        let picture = self.0.get_image().ok()?;
+        if picture.width.saturating_mul(picture.height) > MAX_PICTURE_PIXELS {
+            return None;
+        }
+        let rgba = image::RgbaImage::from_raw(
+            u32::try_from(picture.width).ok()?,
+            u32::try_from(picture.height).ok()?,
+            picture.bytes.into_owned(),
+        )?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(Attachable::Png(png.into_inner()))
+    }
+
+    /// The picture decoded to pixels, which is what `arboard` puts on the clipboard (as a bitmap and, on Windows, PNG).
+    fn set_picture(&mut self, encoded: &[u8]) -> Result<(), String> {
+        let picture = image::load_from_memory(encoded)
+            .map_err(|_| "the picture could not be read".to_owned())?
+            .to_rgba8();
+        let (width, height) = picture.dimensions();
+        let pixels = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(usize::MAX);
+        if pixels > MAX_PICTURE_PIXELS {
+            return Err("the picture is too large for the clipboard".to_owned());
+        }
+        self.0
+            .set_image(arboard::ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: std::borrow::Cow::Owned(picture.into_raw()),
+            })
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -205,6 +315,14 @@ impl Clipboard for System {
 
     fn set(&self, text: &str) -> Result<Via, String> {
         self.worker.set(text).map(|()| Via::System)
+    }
+
+    fn attachable(&self) -> Option<Attachable> {
+        self.worker.attachable()
+    }
+
+    fn set_picture(&self, encoded: &[u8]) -> Result<(), String> {
+        self.worker.set_picture(encoded)
     }
 }
 
@@ -319,6 +437,27 @@ impl Clipboard for Layered {
         }
     }
 
+    /// As [`Self::get`]: only the system clipboard, and only when it is the one in front of the person.
+    fn attachable(&self) -> Option<Attachable> {
+        match self.mode {
+            Mode::Osc52 => None,
+            Mode::Auto if self.remote => None,
+            _ => self.system.attachable(),
+        }
+    }
+
+    /// Only the system clipboard can hold a picture, and only one in front of the person is worth putting it on.
+    fn set_picture(&self, encoded: &[u8]) -> Result<(), String> {
+        match self.mode {
+            Mode::Osc52 => Err("the terminal's clipboard takes text only".to_owned()),
+            Mode::Auto if self.remote => Err(
+                "vtteams runs on another machine, so its clipboard is not the one you paste from"
+                    .to_owned(),
+            ),
+            _ => self.system.set_picture(encoded),
+        }
+    }
+
     fn set(&self, text: &str) -> Result<Via, String> {
         match (self.mode, self.terminal_first()) {
             (Mode::System, _) => self.system.set(text),
@@ -336,25 +475,50 @@ impl Clipboard for Layered {
 /// A clipboard held in memory, for tests.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub struct Memory(std::sync::Mutex<Option<String>>);
+pub struct Memory {
+    text: std::sync::Mutex<Option<String>>,
+    attachable: std::sync::Mutex<Option<Attachable>>,
+    picture: std::sync::Mutex<Option<Vec<u8>>>,
+}
 
 #[cfg(test)]
 impl Memory {
-    /// Put `text` on the clipboard as another program would.
+    /// Put `text` on the clipboard as another program would (and nothing else).
     pub fn put(&self, text: &str) {
-        *self.0.lock().unwrap() = Some(text.to_string());
+        *self.text.lock().unwrap() = Some(text.to_string());
+        *self.attachable.lock().unwrap() = None;
+    }
+
+    /// The picture last put on the clipboard, as given.
+    pub fn picture(&self) -> Option<Vec<u8>> {
+        self.picture.lock().unwrap().clone()
+    }
+
+    /// Put files or a picture on the clipboard as a file manager or a screenshot tool would: no text with it.
+    pub fn put_attachable(&self, what: Attachable) {
+        *self.text.lock().unwrap() = None;
+        *self.attachable.lock().unwrap() = Some(what);
     }
 }
 
 #[cfg(test)]
 impl Clipboard for Memory {
     fn get(&self) -> Option<String> {
-        self.0.lock().unwrap().clone()
+        self.text.lock().unwrap().clone()
     }
 
     fn set(&self, text: &str) -> Result<Via, String> {
         self.put(text);
         Ok(Via::System)
+    }
+
+    fn attachable(&self) -> Option<Attachable> {
+        self.attachable.lock().unwrap().clone()
+    }
+
+    fn set_picture(&self, encoded: &[u8]) -> Result<(), String> {
+        *self.picture.lock().unwrap() = Some(encoded.to_vec());
+        Ok(())
     }
 }
 
@@ -555,6 +719,23 @@ mod tests {
             "not written"
         );
         assert_eq!(clip.get(), None, "not read either");
+    }
+
+    #[test]
+    fn files_and_pictures_are_read_only_from_a_clipboard_in_front_of_the_person() {
+        let files = Attachable::Files(vec![PathBuf::from("C:\\a.png")]);
+        let (local, memory, _) = layered(Mode::Auto, false, true);
+        memory.put_attachable(files.clone());
+        assert_eq!(local.attachable(), Some(files.clone()));
+        // Over SSH the system clipboard is the server's; through the terminal there is nothing to read.
+        for (mode, remote) in [(Mode::Auto, true), (Mode::Osc52, false)] {
+            let (clip, memory, _) = layered(mode, remote, true);
+            memory.put_attachable(files.clone());
+            assert_eq!(clip.attachable(), None, "{mode:?} remote={remote}");
+        }
+        // The terminal's own clipboard never has any.
+        let terminal = Terminal::new(Vec::<u8>::new());
+        assert_eq!(terminal.attachable(), None);
     }
 
     #[test]

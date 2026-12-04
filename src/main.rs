@@ -2,6 +2,7 @@ mod agent;
 mod agent_layout;
 mod app;
 mod assistant_state;
+mod attach;
 mod banner;
 mod bell;
 mod cache;
@@ -15,6 +16,7 @@ mod diag;
 mod editor;
 mod emoji;
 mod fence;
+mod files;
 mod form;
 mod gfx;
 mod highlight;
@@ -69,6 +71,10 @@ USAGE:
     vtteams logout          forget the stored sign-ins, the encryption key, the cache and the Teams browser profile
     vtteams config          show the settings in effect and where each came from
     vtteams config init     write a commented starter settings file (never replaces one)
+    vtteams record-web --record-shapes <DIR>
+                            open the Teams web app in the sign-in browser and write the masked structure of every
+                            request it makes to DIR until you press Enter or close the window; for finding out how
+                            Teams does something vtteams does not do yet
 
 OPTIONS:
     --demo                  use built-in demo conversations; no account needed
@@ -241,7 +247,7 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         match flag.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
-            "login" | "logout" | "config" => args.command = Some(flag),
+            "login" | "logout" | "config" | "record-web" => args.command = Some(flag),
             "init" if args.command.as_deref() == Some("config") => args.config_init = true,
             "--backend" => {
                 args.backend = Some(value(&mut it, &flag)?);
@@ -831,6 +837,9 @@ fn run(args: Args) -> Result<(), String> {
         loaded.path.display(),
         if loaded.found { "read" } else { "not found" }
     );
+    if args.command.as_deref() == Some("record-web") {
+        return record_web(&args, settings.browser.as_deref());
+    }
     let login = args.command.as_deref() == Some("login");
     let use_teams = settings.backend == settings::BackendKind::Teams;
     // The demo makes no API exchanges, so there is nothing to record.
@@ -1040,6 +1049,7 @@ fn run(args: Args) -> Result<(), String> {
     if !args.dump {
         app.set_clipboard(config::clipboard(settings.clipboard));
     }
+    app.set_remote(config::runs_remotely());
     // A one-frame dump draws no graphics, and asks the terminal nothing: block art, in the glyph set asked for.
     if args.dump {
         app.set_image_choice(gfx::ImageChoice::Art(settings.images.art_mode()));
@@ -1084,6 +1094,60 @@ fn tell_once(notes: &[String]) {
         log::warn!("{note}");
         eprintln!("{}", clean_terminal_output(&format!("warning: {note}")));
     }
+}
+
+/// `vtteams record-web`: open the Teams web app in the sign-in browser and record the masked shape of what it sends, to
+/// learn how Teams does something vtteams does not do yet. It ends when Enter is pressed or the window is closed.
+fn record_web(args: &Args, browser: Option<&str>) -> Result<(), String> {
+    let recorder = config::shape_recorder(args.record_shapes.clone())?.ok_or(
+        "record-web needs --record-shapes DIR (or VTTEAMS_RECORD_SHAPES): the folder the masked shapes are written to",
+    )?;
+    let options = config::browser_options(browser)?;
+    println!(
+        "{}",
+        clean_terminal_output(&format!(
+            "\
+A browser window is opening on Teams with vtteams's own sign-in profile. Use Teams there as usual; the masked
+structure of every request it makes is written to {}. Values are reduced to character classes and credentials are
+left out, but read the files before you share them.
+
+Quit any vtteams that uses the Teams web sign-in first: it would close this window when it renews its sign-in.
+While the window is open, its debugging port is reachable by every user of this computer.
+
+Press Enter here, or close the window, to stop.",
+            recorder.dir().display()
+        ))
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = Arc::clone(&stop);
+        // Left blocked on the console if the window is closed instead; the process exits anyway.
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let done = teams::record_web_traffic(&options, &recorder, &stop).map_err(|e| describe(&e))?;
+    println!(
+        "{}",
+        clean_terminal_output(&format!(
+            "recorded {} exchange(s) in {}{}",
+            done.recorded,
+            recorder.dir().display(),
+            if done.dropped > 0 {
+                format!(
+                    " ({} not recorded: over the limit, or unanswered at the end)",
+                    done.dropped
+                )
+            } else {
+                String::new()
+            }
+        ))
+    );
+    if let Some(e) = recorder.take_failure() {
+        return Err(format!("some exchanges could not be written: {e}"));
+    }
+    Ok(())
 }
 
 /// Forget every stored sign-in (plain or encrypted), the key that encrypts them, the cache, and the browser profile that

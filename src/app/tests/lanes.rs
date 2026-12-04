@@ -16,6 +16,8 @@ fn real_app_on(backend: Arc<dyn Backend>) -> App {
         clipboard: Arc::new(clipboard::Memory::default()),
         opener: Arc::new(opener::Recorder::default()),
         image_dir: Ok(scratch.to_path_buf()),
+        downloads_dir: Ok(scratch.join("downloads")),
+        home_dir: None,
         open_dwell: Duration::ZERO,
     };
     let mut app = App::with_parts(Arc::clone(&backend), Workers::new(&backend), desktop);

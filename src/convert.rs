@@ -722,7 +722,7 @@ fn plain_to_markdown(text: &str) -> String {
 /// the name, followed by the destination's own `](`, would still read as the start of a second, attacker-chosen link.
 /// The ASCII brackets are swapped for fullwidth look-alikes instead, which keep the name legible but are invisible to
 /// that search.
-fn escape_name(name: &str) -> String {
+pub(crate) fn escape_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in inline_style::strip(name).chars() {
         match c {
@@ -763,7 +763,7 @@ fn escape_link_destination(url: &str) -> String {
 /// sender's OneDrive and arrives as a file attachment, `properties.files[].fileType`, not an inline `<img>`).
 /// Limited to the formats `image`'s own enabled features (`Cargo.toml`) can actually decode, so this agrees with
 /// what a successful fetch would produce.
-fn is_image_attachment(content_type: &str) -> bool {
+pub(crate) fn is_image_attachment(content_type: &str) -> bool {
     content_type.starts_with("image/")
         || matches!(
             content_type.to_ascii_lowercase().as_str(),

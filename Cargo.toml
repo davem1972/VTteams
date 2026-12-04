@@ -52,8 +52,9 @@ acp-probe = []
 teams-client = { path = "crates/teams-client" }
 interprocess = { version = "=2.4.10", default-features = false }
 
-# Text-only clipboard: the default `image-data` feature pulls in image and platform bindings we do not use.
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# `image-data` reads a picture on the clipboard (a screenshot) to attach to an assistant prompt; files copied in a file
+# manager come without it.
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 chrono.workspace = true
 # Sealing the stored sign-in and the start-up cache (src/vault.rs). XChaCha20-Poly1305 with a random 192-bit nonce for
 # each write; `zeroize` wipes the key when it is dropped. No default features: nothing else of the crate is used.

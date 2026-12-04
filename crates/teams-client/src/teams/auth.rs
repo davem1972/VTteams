@@ -53,6 +53,18 @@ const AUTHZ_URL: &str = "https://authsvc.teams.microsoft.com/v1.0/authz";
 /// How long one sign-in or renewal request may take altogether.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_ORIGIN: &str = "https://teams.microsoft.com";
+
+/// A Chromium browser's `User-Agent` on this platform, in the reduced form browsers send (only the major version
+/// shown), for a session signed in before the browser's own was read. A sign-in or renewal replaces it.
+const FALLBACK_USER_AGENT: &str = if cfg!(windows) {
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 \
+     Safari/537.36 Edg/142.0.0.0"
+} else if cfg!(target_os = "macos") {
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 \
+     Safari/537.36"
+} else {
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+};
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(1800);
 const SILENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// After a failed silent renewal, wait this long before launching the browser again.
@@ -100,6 +112,10 @@ struct Stored {
     refresh_token: String,
     /// Origin the SPA tokens were issued to; Entra insists on it in the refresh request.
     origin: String,
+    /// The `User-Agent` of the browser that signed in, as its Teams page reported it; empty until a sign-in or renewal
+    /// has read it. Sent where a service insists on a browser's (see `TeamsAuth::user_agent`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user_agent: String,
 }
 
 /// A Teams web sign-in: who the user is, and the refresh token that keeps them signed in. Obtain one with
@@ -129,6 +145,7 @@ impl TeamsSession {
             name: name.into(),
             refresh_token: "test-refresh".into(),
             origin: DEFAULT_ORIGIN.into(),
+            user_agent: String::new(),
         })
     }
 
@@ -194,6 +211,12 @@ pub(crate) struct Live {
     pub(crate) mt_base: String,
     /// `https://<host>/api/csa/<region>`, the chat service aggregator; empty if the service did not name a trusted one.
     pub(crate) csa_base: String,
+    /// `https://<region>-prod.asyncgw.teams.microsoft.com`, the media service pictures are uploaded to
+    /// (`regionGtms.amsV2`); empty if the service did not name a trusted one.
+    pub(crate) ams_upload: String,
+    /// `https://<region>-api.asm.skype.com`, the media host a sent picture's address names (`regionGtms.ams`); empty if
+    /// the service did not name a media host. No credential is ever sent to it by naming it here.
+    pub(crate) ams_view: String,
 }
 
 impl fmt::Debug for Live {
@@ -202,6 +225,8 @@ impl fmt::Debug for Live {
             .field("chat_base", &self.chat_base)
             .field("mt_base", &self.mt_base)
             .field("csa_base", &self.csa_base)
+            .field("ams_upload", &self.ams_upload)
+            .field("ams_view", &self.ams_view)
             .finish_non_exhaustive()
     }
 }
@@ -238,7 +263,23 @@ pub(crate) fn trusted_url(url: &str) -> bool {
         .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
-fn jwt_claims(token: &str) -> Option<Value> {
+/// A media service origin named in `regionGtms`: `https://<host>` with no path, port or user, passing `allowed`, or empty.
+pub(crate) fn ams_host(value: &Value, allowed: fn(&str) -> bool) -> String {
+    let text = value.as_str().unwrap_or("").trim_end_matches('/');
+    url::Url::parse(text)
+        .ok()
+        .filter(|u| {
+            u.path() == "/"
+                && u.query().is_none()
+                && u.port().is_none()
+                && u.username().is_empty()
+                && allowed(text)
+        })
+        .and_then(|u| u.host_str().map(|h| format!("https://{h}")))
+        .unwrap_or_default()
+}
+
+pub(crate) fn jwt_claims(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?).ok()
 }
@@ -325,6 +366,7 @@ pub(crate) fn sessions_from_storage(
                 name: crate::clean(&name),
                 refresh_token: field(refresh, "secret")?,
                 origin: origin.to_string(),
+                user_agent: String::new(),
             }))
         })
         .collect()
@@ -342,12 +384,13 @@ pub fn sign_in(
 ) -> Result<TeamsSession> {
     find_browser(options.executable.as_deref())?;
     announce();
-    let session = capture(
+    let (mut session, user_agent) = capture(
         options,
         false,
         Deadline::after(INTERACTIVE_TIMEOUT),
         session_from_storage,
     )?;
+    session.0.user_agent = user_agent;
     session.save(store)?;
     Ok(session)
 }
@@ -443,6 +486,17 @@ impl TeamsAuth {
     /// The user's tenant id.
     pub(crate) fn tenant_id(&self) -> String {
         lock(&self.session).0.tenant.clone()
+    }
+
+    /// The `User-Agent` to send where a service refuses anything but a browser's: the signed-in browser's own, else
+    /// [`FALLBACK_USER_AGENT`] until a sign-in or renewal has read it.
+    pub(crate) fn user_agent(&self) -> String {
+        let s = lock(&self.session);
+        if s.0.user_agent.is_empty() {
+            FALLBACK_USER_AGENT.to_string()
+        } else {
+            s.0.user_agent.clone()
+        }
     }
 
     pub(crate) fn take_warnings(&self) -> Vec<Error> {
@@ -676,6 +730,13 @@ impl TeamsAuth {
         self.token(GRAPH_SCOPE)
     }
 
+    /// Access token for the OneDrive on `host` (`<tenant>-my.sharepoint.com`, which the caller has checked) and its
+    /// lifetime in seconds: uploading a file to it and sharing the file. The scope is the host's own, as the web client
+    /// asks for it.
+    pub(crate) fn sharepoint_token(&self, host: &str) -> Result<(String, i64)> {
+        self.token(&format!("https://{host}/.default offline_access"))
+    }
+
     /// Access token for sending a message (see [`IC3_SCOPE`]) and its lifetime in seconds.
     pub(crate) fn ic3_token(&self) -> Result<(String, i64)> {
         self.token(IC3_SCOPE)
@@ -846,6 +907,8 @@ impl TeamsAuth {
             } else {
                 String::new()
             },
+            ams_upload: ams_host(&v["regionGtms"]["amsV2"], trusted_url),
+            ams_view: ams_host(&v["regionGtms"]["ams"], super::is_media_url),
         })
     }
 
@@ -879,7 +942,7 @@ impl TeamsAuth {
         let renewed = capture(&self.browser, true, by, |origin, storage| {
             self.working_session(&mut dead, origin, storage, by)
         })
-        .and_then(|fresh| self.adopt(fresh));
+        .and_then(|(fresh, user_agent)| self.adopt(fresh, user_agent));
         *lock(&self.paused_until) = renewed.is_err().then(|| Instant::now() + RENEWAL_PAUSE);
         renewed
     }
@@ -903,10 +966,10 @@ impl TeamsAuth {
         find_browser(self.browser.executable.as_deref())?;
         let mut dead = HashSet::from([lock(&self.session).0.refresh_token.clone()]);
         let by = Deadline::after(INTERACTIVE_TIMEOUT);
-        let fresh = capture(&self.browser, false, by, |origin, storage| {
+        let (fresh, user_agent) = capture(&self.browser, false, by, |origin, storage| {
             self.working_session(&mut dead, origin, storage, by)
         })?;
-        self.adopt(fresh)?;
+        self.adopt(fresh, user_agent)?;
         *lock(&self.paused_until) = None;
         Ok(())
     }
@@ -953,8 +1016,9 @@ impl TeamsAuth {
         }
         None
     }
-    /// Take over a session read from the browser, if it is the same person; the name is kept if it has none.
-    fn adopt(&self, fresh: TeamsSession) -> Result<()> {
+    /// Take over a session read from the browser, if it is the same person, with the `User-Agent` its page reported;
+    /// the name and the `User-Agent` already known are kept where the browser gave none.
+    fn adopt(&self, fresh: TeamsSession, user_agent: String) -> Result<()> {
         let mut cur = lock(&self.session);
         if fresh.0.oid != cur.0.oid {
             return Err(AuthError::WrongAccount.into());
@@ -964,7 +1028,16 @@ impl TeamsAuth {
         } else {
             fresh.0.name.clone()
         };
-        *cur = TeamsSession(Stored { name, ..fresh.0 });
+        let user_agent = if user_agent.is_empty() {
+            cur.0.user_agent.clone()
+        } else {
+            user_agent
+        };
+        *cur = TeamsSession(Stored {
+            name,
+            user_agent,
+            ..fresh.0
+        });
         self.persist(&cur);
         // A new grant: whatever was refused before may be good now.
         lock(&self.refusals).clear();
@@ -997,6 +1070,7 @@ mod tests {
             name: "Ada".into(),
             refresh_token: "old-refresh".into(),
             origin: DEFAULT_ORIGIN.into(),
+            user_agent: String::new(),
         })
     }
 
@@ -1658,10 +1732,35 @@ mod tests {
         // A session adopted from the browser (a sign-in again) forgets every refusal at once.
         let _ = auth.ic3_token();
         assert_eq!(lock(&auth.refusals).len(), 2);
-        auth.adopt(session()).unwrap();
+        auth.adopt(session(), String::new()).unwrap();
         assert!(lock(&auth.refusals).is_empty());
     }
 
+    #[test]
+    fn the_browsers_user_agent_is_kept_with_the_sign_in_until_a_browser_reports_another() {
+        let server = serve(vec![]);
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryStore::default());
+        let auth = auth_against(&server, store.clone());
+        assert_eq!(auth.user_agent(), FALLBACK_USER_AGENT, "none read yet");
+        let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0 Edg/150.0.0.0";
+        auth.adopt(session(), edge.to_string()).unwrap();
+        assert_eq!(auth.user_agent(), edge);
+        auth.adopt(session(), String::new()).unwrap();
+        assert_eq!(auth.user_agent(), edge, "a renewal that read none keeps it");
+        let saved = TeamsSession::load(store.as_ref()).unwrap().unwrap();
+        assert_eq!(saved.0.user_agent, edge, "saved with the sign-in");
+    }
+
+    #[test]
+    fn a_sign_in_saved_before_the_user_agent_was_kept_still_loads() {
+        let stored: Stored = serde_json::from_str(
+            r#"{"client_id":"c","tenant":"t","oid":"o","name":"n","refresh_token":"r","origin":"https://teams.microsoft.com"}"#,
+        )
+        .unwrap();
+        assert!(stored.user_agent.is_empty());
+        let written = serde_json::to_string(&stored).unwrap();
+        assert!(!written.contains("user_agent"), "{written}");
+    }
     /// Only a refused grant is remembered. Throttling and server errors say nothing about the grant, and a
     /// configuration problem is not fixed by waiting: the callers' own back-off deals with those.
     #[test]
@@ -1747,7 +1846,9 @@ mod tests {
             good_token("presence"), // presence again
         ]);
         let auth = auth_against(&server, Arc::new(MemoryStore::new()));
-        *lock(&auth.recover_hook) = Some(Box::new(|a: &TeamsAuth| a.adopt(renewed_session())));
+        *lock(&auth.recover_hook) = Some(Box::new(|a: &TeamsAuth| {
+            a.adopt(renewed_session(), String::new())
+        }));
         assert_eq!(
             auth.presence_token().unwrap().0,
             "presence",
@@ -1797,7 +1898,7 @@ mod tests {
         assert!(auth.ic3_token().is_err());
         assert_eq!(server.seen().len(), before + 1);
         // Signing in again clears it.
-        auth.adopt(renewed_session()).unwrap();
+        auth.adopt(renewed_session(), String::new()).unwrap();
         assert!(!auth.sign_in_lost());
     }
 

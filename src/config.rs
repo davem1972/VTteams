@@ -105,6 +105,67 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     cache_dir_from(|var| std::env::var_os(var), os)
 }
 
+/// Where a file saved from a message goes: the person's Downloads folder. `%USERPROFILE%\Downloads` on Windows (a
+/// Downloads folder moved elsewhere in its properties is not followed: that needs a Windows call this workspace's no-unsafe
+/// rule rules out), `~/Downloads` on macOS, and on Linux `XDG_DOWNLOAD_DIR`, else the one `user-dirs.dirs` names, else
+/// `~/Downloads`. Never relative to the current directory.
+pub fn downloads_dir() -> Result<PathBuf, String> {
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else {
+        Os::Other
+    };
+    downloads_dir_from(|var| std::env::var_os(var), os, &|path| {
+        std::fs::read_to_string(path).ok()
+    })
+}
+
+/// [`downloads_dir`] over any environment, system and file reader.
+fn downloads_dir_from(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    os: Os,
+    read: &dyn Fn(&Path) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let absolute = |var: &str| {
+        env(var)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let found = match os {
+        Os::Windows => absolute("USERPROFILE")
+            .or_else(|| absolute("HOME"))
+            .map(|home| home.join("Downloads")),
+        Os::Mac => absolute("HOME").map(|home| home.join("Downloads")),
+        Os::Other => absolute("XDG_DOWNLOAD_DIR").or_else(|| {
+            let home = absolute("HOME")?;
+            let dirs = absolute("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("user-dirs.dirs");
+            let named = read(&dirs).and_then(|text| {
+                text.lines().find_map(|line| {
+                    let value = line
+                        .trim()
+                        .strip_prefix("XDG_DOWNLOAD_DIR=")?
+                        .trim()
+                        .trim_matches('"');
+                    let path = match value.strip_prefix("$HOME") {
+                        Some(rest) => home.join(rest.trim_start_matches('/')),
+                        None => PathBuf::from(value),
+                    };
+                    // `$HOME/` alone is the home folder itself, which user-dirs uses to mean "none".
+                    (path.is_absolute() && path != home).then_some(path)
+                })
+            });
+            Some(named.unwrap_or_else(|| home.join("Downloads")))
+        }),
+    };
+    found.ok_or_else(|| {
+        "cannot find the Downloads folder: no home directory is set to an absolute path".to_string()
+    })
+}
+
 /// The runtime directory for private transient sockets, when the platform provides an absolute one.
 #[cfg(unix)]
 pub fn runtime_dir() -> Option<PathBuf> {
@@ -838,6 +899,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_downloads_folder_is_found_the_way_each_system_keeps_it() {
+        let env = |pairs: Vec<(&'static str, String)>| {
+            move |var: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == var)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let no_file = |_: &Path| None;
+        let home = PathBuf::from(ABS);
+        assert_eq!(
+            downloads_dir_from(
+                env(vec![("USERPROFILE", ABS.into())]),
+                Os::Windows,
+                &no_file
+            )
+            .unwrap(),
+            home.join("Downloads")
+        );
+        assert_eq!(
+            downloads_dir_from(env(vec![("HOME", ABS.into())]), Os::Mac, &no_file).unwrap(),
+            home.join("Downloads")
+        );
+        // Linux: the variable, then user-dirs.dirs, then ~/Downloads.
+        let named = format!("{ABS}/Telechargements");
+        assert_eq!(
+            downloads_dir_from(
+                env(vec![
+                    ("XDG_DOWNLOAD_DIR", named.clone()),
+                    ("HOME", ABS.into())
+                ]),
+                Os::Other,
+                &no_file
+            )
+            .unwrap(),
+            PathBuf::from(&named)
+        );
+        let user_dirs = |_: &Path| {
+            Some("# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Telechargements\"\n".to_owned())
+        };
+        assert_eq!(
+            downloads_dir_from(env(vec![("HOME", ABS.into())]), Os::Other, &user_dirs).unwrap(),
+            home.join("Telechargements")
+        );
+        let home_itself = |_: &Path| Some("XDG_DOWNLOAD_DIR=\"$HOME/\"\n".to_owned());
+        assert_eq!(
+            downloads_dir_from(env(vec![("HOME", ABS.into())]), Os::Other, &home_itself).unwrap(),
+            home.join("Downloads"),
+            "the home folder itself means none was chosen"
+        );
+        // Nothing absolute: an error, never the current directory.
+        for os in [Os::Windows, Os::Mac, Os::Other] {
+            let relative = env(vec![
+                ("HOME", "relative".into()),
+                ("USERPROFILE", String::new()),
+            ]);
+            assert!(
+                downloads_dir_from(relative, os, &no_file).is_err(),
+                "{os:?}"
+            );
+        }
+    }
     #[test]
     fn empty_and_relative_values_never_put_credentials_in_the_current_directory() {
         let xdg = format!("{ABS}/xdg");

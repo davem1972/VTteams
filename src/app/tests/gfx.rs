@@ -421,6 +421,8 @@ fn encoding_on_a_thread_of_its_own_reaches_the_screen_with_real_workers_too() {
         clipboard: Arc::new(clipboard::Memory::default()),
         opener: Arc::new(opener::Recorder::default()),
         image_dir: Ok(scratch.to_path_buf()),
+        downloads_dir: Ok(scratch.join("downloads")),
+        home_dir: None,
         open_dwell: Duration::ZERO,
     };
     let mut app = App::with_parts(Arc::clone(&demo), Workers::new(&demo), desktop);

@@ -72,7 +72,7 @@ impl App {
             append_limited(c, first_line);
         } else if self.filtering {
             append_limited(&mut self.filter, first_line);
-        } else if self.focus == Focus::Editor {
+        } else if self.focus == Focus::Editor && !self.paste_paths(text) {
             self.editor.paste(text);
         }
     }
@@ -612,6 +612,12 @@ impl App {
                 let cmd = self.cmdline.take().unwrap_or_default();
                 self.run_command(cmd.trim());
             }
+            KeyCode::Tab => {
+                let line = buf.clone();
+                if let Some(done) = self.complete_command_line(&line) {
+                    self.cmdline = Some(done);
+                }
+            }
             KeyCode::Backspace => {
                 if buf.pop().is_none() {
                     self.cmdline = None;
@@ -736,6 +742,9 @@ impl App {
             ),
             "w" | "send" => self.send(),
             "agent" => self.run_agent_command(arg),
+            "attach" => self.attach_command(arg),
+            "detach" => self.detach_all(),
+            "files" | "save" => self.open_files(),
             "signin" | "login" => self.sign_in_again(),
             "status" => self.run_status_command(arg),
             "subject" => self.run_subject_command(arg),
@@ -936,6 +945,7 @@ impl App {
             KeyCode::Char('r') if ctrl && !alt => self.reply_to_selected(),
             KeyCode::Char('o') if ctrl && !alt => self.open_links_of_selected(),
             KeyCode::Char('l') if ctrl && !alt => self.load_unverified_images(),
+            KeyCode::Char('s') if ctrl && !alt => self.open_files(),
             // The next and previous hit of the last search.
             KeyCode::F(3) => self.step_hit(!key.modifiers.contains(KeyModifiers::SHIFT)),
             // Typing anywhere in the conversation starts a message, as in a chat window.
@@ -987,6 +997,7 @@ impl App {
             KeyCode::Char('y') => self.yank_selected(),
             KeyCode::Char('o') => self.open_links_of_selected(),
             KeyCode::Char('L') => self.load_unverified_images(),
+            KeyCode::Char('s') => self.open_files(),
             KeyCode::Char('O') => self.open_current_in_web(),
             KeyCode::Char('I') => self.cycle_images(),
             KeyCode::Char('R') => self.run_command("refresh"),
@@ -1347,6 +1358,39 @@ impl App {
             self.edit_last_own();
             return;
         }
+        // Alt-V attaches what the clipboard holds (files or a picture to a prompt, a picture to a message); Backspace in an
+        // empty box takes the last attachment off again.
+        if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::ALT {
+            self.attach_from_clipboard(true);
+            return;
+        }
+        // Tab on vim's own `:attach <name>` completes the name.
+        if key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && let Some(line) = self.editor.command_line().map(str::to_string)
+        {
+            if let Some(done) = self.complete_command_line(&line) {
+                self.editor.set_command_line(done);
+            }
+            return;
+        }
+        // Vim's `p` puts the editor's register, which follows the clipboard only while it holds text; when it holds a
+        // picture or files instead, `p` attaches them like Ctrl-V does, rather than putting text copied long before.
+        if normal_idle
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('p' | 'P'))
+            && self.clipboard.get().is_none_or(|text| text.is_empty())
+            && self.attach_from_clipboard(false)
+        {
+            return;
+        }
+        if key.code == KeyCode::Backspace
+            && key.modifiers == KeyModifiers::NONE
+            && self.editor.is_empty()
+            && self.detach_last()
+        {
+            return;
+        }
         // Up and Down go by rows of the screen, so a long line that wraps can be walked through; the editor only knows
         // lines of the text.
         if let Some((rows, extend)) = self.row_step(&key, vim, normal_idle)
@@ -1393,9 +1437,19 @@ impl App {
                 }
             }
             EditorAction::Command(cmd) => self.run_command(cmd.trim()),
-            EditorAction::Paste => match self.clipboard.get().or_else(|| self.last_yank.clone()) {
-                Some(text) if !text.is_empty() => self.editor.paste(&text),
-                _ => self.set_status("the clipboard is empty", true),
+            // Text first (a path that names files attaches them to a prompt), then, in a prompt, files or a picture the
+            // clipboard holds instead of text, then what was last copied in vtteams.
+            EditorAction::Paste => match self.clipboard.get().filter(|t| !t.is_empty()) {
+                Some(text) => {
+                    if !self.paste_paths(&text) {
+                        self.editor.paste(&text);
+                    }
+                }
+                None if self.attach_from_clipboard(false) => {}
+                None => match self.last_yank.clone().filter(|t| !t.is_empty()) {
+                    Some(text) => self.editor.paste(&text),
+                    None => self.set_status("the clipboard is empty", true),
+                },
             },
         }
     }

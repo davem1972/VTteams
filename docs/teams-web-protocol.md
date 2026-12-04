@@ -190,7 +190,10 @@ The `authz` answer's `regionGtms` has well over a hundred service URLs; vtteams 
 (`chatServiceAfd`/`middleTier`/`chatSvcAggAfd`, used for `chat_base`/`mt_base`/`csa_base`) and ignores the rest as opaque
 JSON. A handful of the ignored ones name a real-time channel: `calling_trouterUrl`, `teamsPushServiceAfd`,
 `notificationFilteringService`, plus the separate `presenceUPS`/`unifiedPresence` (presence, not chat) and
-`calling_registrarUrl` (call signalling, not chat). Teams' push-notification service is called "Trouter".
+`calling_registrarUrl` (call signalling, not chat). Teams' push-notification service is called "Trouter". Two name the
+media service (AMS): `amsV2`, the async gateway pictures are uploaded to (`https://<region>-prod.asyncgw.teams.microsoft.com`),
+and `ams`, the host a sent picture's address names (`https://<region>-api.asm.skype.com`); see "Sending pictures and
+files".
 
 **The whole lifecycle works headless.** None of it needs a new credential: registration, the socket.io handshake and the
 WebSocket dial use only `Live.skype_token`, as a raw `X-Skypetoken` header (not `Authentication: skypetoken=...`, the form
@@ -689,7 +692,8 @@ The service stores the HTML it is given, plus a line break (`\r\n`) after block 
 - Emoji: `<emoji alt=...>` or `<img itemtype=".../Emoji" ...>`.
 - Images: hosted on `*.asm.skype.com` and, in newer tenants, on the async gateway `<region>-prod.asyncgw.teams.microsoft.com`
   (same `/v1/objects/<id>/views/...` paths); vtteams treats any https subdomain of `teams.microsoft.com` as a media host,
-  fetched with `Authorization: skype_token <token>`. **(unverified)**: the fetch itself, and for the gateway.
+  fetched with `Authorization: skype_token <token>`. The async gateway returns the picture to that fetch.
+  **(unverified)**: the same for `*.asm.skype.com`.
 - A pasted or shared picture or file is instead uploaded to the sender's OneDrive and arrives as a file attachment
   (`properties.files`, `fileType` the bare extension, `objectUrl`/`fileInfo.fileUrl` a `*.sharepoint.com` URL), not an inline
   `<img>`. Fetching it needs a Microsoft Graph bearer (a tenant may withhold that scope; vtteams's own refresh token already
@@ -701,12 +705,16 @@ The service stores the HTML it is given, plus a line break (`\r\n`) after block 
   not known (and not listed in the client), so it is fetched only if it is `https`, names a host that is a DNS name (not an
   IP address, not `localhost` or another name meaning this computer or a private network), has no user name and the default
   port, and every redirect it follows has to be the same. Other open-source clients resolve a SharePoint attachment this way
-  too, one of them as a fallback behind a more direct, more fragile internal SharePoint endpoint. **The Graph call itself is
-  (unverified).** The driveItem answer is expected to carry `sharepointIds.tenantId`, which vtteams compares with the
-  signed-in user's own tenant (the Teams session's stored tenant; for Graph, the `tid` claim of the access token) so that
-  only pictures from the user's own tenant are drawn without being asked for **(unverified)**: that Graph returns that field
-  and that it matches the sign-in's tenant. A tenant that withholds the Graph scope (as restricted clouds do) fails only that
-  one picture.
+  too, one of them as a fallback behind a more direct, more fragile internal SharePoint endpoint. With the Teams web
+  sign-in's Graph-scoped token the call answers 200 for a file in the user's own tenant, and its `downloadUrl` serves the
+  file with no credential. The tenant comes from `sharepointIds.tenantId`, which vtteams compares with the signed-in
+  user's own tenant (the Teams session's stored tenant; for Graph, the `tid` claim of the access token): only the user's
+  own tenant's pictures are drawn, and its files saved, without the person being asked. The plain driveItem answer has no
+  `sharepointIds`: Graph returns that property only when it is selected. So when the first answer lacks it, vtteams asks
+  `GET /v1.0/shares/{id}/driveItem?$select=sharepointIds` for it alone (the first answer still gives the download URL);
+  that answer carries `tenantId`, and for a file of the user's own tenant it matches the Teams session's tenant.
+  **(unverified)**: the same through a Graph sign-in, and for a file from another tenant. A tenant that withholds the
+  Graph scope (as restricted clouds do) fails only that one picture or file.
 
 ### Code blocks
 
@@ -804,8 +812,8 @@ the request has to match what the real client sends:
   `X-Ms-Request-Priority: 0`, `BehaviorOverride: redirectAs404`, `X-Ms-Test-User: False`, `X-Ms-Migration: True`, `DNT: 1`.
   The real client's `clientinfo` header (`os=...; osVer=...; proc=...; lcid=...; deviceType=1; country=...;
   clientName=skypeteams; clientVer=...; utcOffset=...; timezone=...`) is **not** sent: it is an explicit claim to be a
-  particular other client and build, and the service does not need it. vtteams's own `User-Agent` is the honest
-  `teams-client/<version>`.
+  particular other client and build, and the service does not need it. The chat service accepts vtteams's own
+  `User-Agent`, `teams-client/<version>`; the media service does not (see "Sending pictures and files").
 - The quoted name is the sender's real name and id, including for your own message (your real name, not the "You" the
   transcript shows only to you).
 
@@ -814,6 +822,86 @@ party and no `members`) the "isn't verified" badge appears on every reply, whate
 badge shows in Teams for the web as in the desktop app). In an ordinary 1:1 or group chat a reply built as above shows no
 badge. So reply quotes are never judged in that conversation. **Unverified:** whether a reply sent to notes-to-self still
 shows the badge now.
+
+### Sending pictures and files
+
+The web client sends a picture in one of two ways, and a file in one. A picture pasted into the message box (picture data
+on the clipboard) is shown in the message; anything attached with the paperclip, a picture file included, is sent as a
+file. Each ends with the ordinary send (see the table above) carrying what was uploaded.
+
+**A pasted picture** is stored in Teams' media service (AMS) on the async gateway, the host that also
+serves pictures (`regionGtms.amsV2`, `<region>-prod.asyncgw.teams.microsoft.com`):
+
+1. `POST /v1/objects/` with `{type: "pish/image", filename, sharingMode: "Inline", permissions: {"<conversation id>":
+   ["read"]}}` and the header `X-Ams-Post-Sharing-Mode` repeating the sharing mode. The answer is `201` with `{id}`, and
+   `Location` names the object.
+2. `PUT /v1/objects/{id}/content/imgpsh` with the picture's bytes as `application/octet-stream`. The answer is `201` with
+   an empty body.
+3. The send lists the object in `amsreferences: ["<id>"]`, puts an `<img>` whose `src` is
+   `{regionGtms.ams}/v1/objects/{id}/views/imgo` (`https://<region>-api.asm.skype.com/...`) in `content`, and adds `properties.blurHash`, a JSON
+   string of `[{blurhash, imageId: "<id>"}]`. The content starts `<p><img src="..." itemtype="...`, and the stored
+   message holds `<img src="{ams}/v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage"
+   width="<pixels>" height="<pixels>" alt="image" id="x_{id}" itemid="{id}">`, the service adding the `x_` prefix to
+   `id` as it does for other ids. The send is accepted (`201`) without `blurHash`; what other clients show while the
+   picture loads without it is **(unverified)**.
+
+Both AMS calls take the IC3-scoped bearer the send uses (`aud https://ic3.teams.office.com`, scope
+`Teams.AccessAsUser.All`) and no skypetoken. Access is granted to the conversation, not to people, so no other call is
+needed for the other members to see it.
+
+AMS checks which client a request comes from after the bearer: a request with no bearer is `401` whatever its
+headers. An authorised create with only `Authorization`, `Accept`, `Content-Type` and `X-Ams-Post-Sharing-Mode` is
+`400` with `The 'User-Agent' header is missing or invalid`, whether `User-Agent` is `teams-client/<version>` or a
+Chromium browser's (`Mozilla/5.0 (<platform>) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<major>.0.0.0
+Safari/537.36 Edg/<major>.0.0.0`). The web client also sends `X-Ms-Client-Version`, `Referer`, `Origin`, `ms-cv`, the
+`sec-ch-ua` client hints, `X-Ms-Migration` and `X-Ms-Test-User`. vtteams adds the browser's `User-Agent` (the signed-in
+browser's, read from the Teams page's `navigator.userAgent`), `X-Ms-Client-Version`, `Origin` and `Referer`, and with
+those the create and the upload are both `201`. Which of the four AMS requires is **(unverified)**.
+
+**An attached file**, a picture file included, is stored in the sender's OneDrive:
+
+1. `PUT https://<tenant>-my.sharepoint.com/personal/<user>/_api/v2.0/drive/root:/Microsoft Teams Chat Files/<name>:/content`
+   with the query keys `@name.conflictBehavior` and `$select` and the bytes as `application/octet-stream`. The answer is
+   `201` with the driveItem: `id`, `name`, `webUrl`, `parentReference.driveId` and `sharepointIds` (`listId`,
+   `listItemUniqueId`, `siteId`, `siteUrl`, `webId`, `tenantId`). The folder name is as shown in an English-language
+   account; in another language it is **(unverified)**. The conflict behaviour's value is **(unverified)**; Graph's
+   values are `fail`, `replace` and `rename`.
+2. For each other member of the chat,
+   `POST .../_api/v2.0/sites/root/items/{listItemUniqueId}/driveItem/invite` with
+   `{recipients: [{objectId: "<Entra object id>"}], roles: ["<role>"], requireSignIn: true, sendInvitation: false}`.
+   The answer is `200` with a `value` holding one permission whose `link` is a sharing link for those people
+   (`link.webUrl`) and whose `id` is the share's id. The role is a five-letter word, `write` by its length
+   **(unverified)**. An invite with neither `requireSignIn` nor `sendInvitation` true, or with both left out, is `400`
+   "RequireSignIn and SendInvitation cannot both be false"; the web client's own values are **(unverified)**. In a
+   conversation with no other member no invite is made.
+3. For a picture file, an AMS object as above but with an eight-letter `sharingMode` (`Attached` by its length,
+   **(unverified)**), used only as the attachment's preview.
+4. The send carries `properties.files`, a JSON string holding one entry per file: `@type:
+   "http://schema.skype.com/File"`, `id` and `itemid` (both the `listItemUniqueId`), `title`, `fileName`, `fileType` and
+   `type` (the bare extension), `state: "active"`, `version`, `permissionScope` (fourteen letters, `SpecificPeople` by
+   its length, **(unverified)**), `baseUrl` and `fileInfo.siteUrl` (the OneDrive root ending in `/`), `objectUrl` and
+   `fileInfo.fileUrl` (the item's `webUrl`), `fileInfo.itemId` (the driveItem `id`), `fileInfo.shareId` and
+   `fileInfo.shareUrl` (from the invite; `null` with no invite), `fileInfo.serverRelativeUrl: ""`, `sharepointIds`
+   (`driveId`, `listId`, `listItemUniqueId`, `siteId`, `siteUrl`, `webId`), `fileChicletState: {serviceName: "p2p",
+   state: "active"}`, `filePreview: {previewUrl, previewWidth, previewHeight}` (the AMS `imgo` view of the preview
+   object for a picture; `""` and zeros otherwise), and `altText`, `chicletBreadcrumbs`, `isUploadError`, `openUrl`,
+   `progressComplete`, `publication` and `site` all `null`, `botFileProperties: {}`, `providerData: ""`. The preview
+   object, if any, is in `amsreferences`. `content` is the message's text, empty when there is none.
+
+The OneDrive calls take a SharePoint bearer (`aud 00000003-0000-0ff1-ce00-000000000000`, SharePoint Online, with
+`MyFiles.Write` among its scopes), not the Graph one. The token answer lists scopes on the OneDrive's own host
+(`https://<tenant>-my.sharepoint.com/<scope>`). The client learns the sender's OneDrive from the middle tier
+(`POST /api/mt/part/<region>/v1/mcps/initArtifactFolder` with `{Folder: "<name>"}`, answering
+`{isSuccess, sharePointUrl}`); that call names a folder to create, and the folder name it sends is **(unverified)**.
+The `version` of a `properties.files` entry is one digit; which one is **(unverified)**.
+
+vtteams does the same with these differences. It finds the OneDrive through Graph instead, with the Teams web
+sign-in's Graph token: `GET /v1.0/me/drive/root?$select=sharepointIds,webUrl`, whose `sharepointIds.siteUrl` is
+`https://<tenant>-my.sharepoint.com/personal/<user>`. It mints the SharePoint token from the stored refresh token
+with the scope `https://<tenant>-my.sharepoint.com/.default`. It sends `@name.conflictBehavior=rename` (a file of the
+same name is kept, and the new one is named `<name> 1.<ext>`), selects `id,name,webUrl,sharepointIds,parentReference`,
+and writes `version: 2`. Whether that token is issued, whether the grant and the send are accepted as built, and how
+other clients show the result, are **(unverified)**: no file has been sent this way yet.
 
 ## 4. Behaviours worth knowing
 

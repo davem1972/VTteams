@@ -121,6 +121,12 @@ pub(crate) fn shared_driveitem_url(base: &str, url: &str) -> String {
     )
 }
 
+/// The same driveItem asked for its `sharepointIds` alone: Graph leaves that property out unless it is selected, so the
+/// plain answer has no tenant to compare (Microsoft's documentation of the driveItem resource).
+pub(crate) fn shared_driveitem_tenant_url(base: &str, url: &str) -> String {
+    format!("{}?$select=sharepointIds", shared_driveitem_url(base, url))
+}
+
 /// Pull the pre-authenticated download URL out of a resolved driveItem answer.
 pub(crate) fn download_url(v: &Value) -> Result<String> {
     const OPERATION: &str = "resolve shared file";

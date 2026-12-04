@@ -102,16 +102,20 @@ impl ShapeRecorder {
             "request": e.request.map(mask_value),
             "response": response,
         });
+        self.write(e.operation, &doc);
+    }
+
+    /// Write `doc`, already masked, as the next numbered file, named after `operation`.
+    pub(crate) fn write(&self, operation: &str, doc: &Value) {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let name: String = e
-            .operation
+        let name: String = operation
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let file = self.dir.join(format!("{n:03}-{name}.json"));
         // The directory is made again if it has disappeared since the recorder started (cleaned up, or on a drive that
         // was reconnected), so a recording in progress is not lost.
-        let written = serde_json::to_vec_pretty(&doc)
+        let written = serde_json::to_vec_pretty(doc)
             .map_err(|err| StoreError::Encode {
                 what: "a recorded exchange",
                 source: Box::new(err),
@@ -152,7 +156,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-fn split_url(url: &str) -> (&str, &str) {
+pub(crate) fn split_url(url: &str) -> (&str, &str) {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let path_and_query = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
     path_and_query
@@ -166,7 +170,7 @@ fn host_of(url: &str) -> &str {
 }
 
 /// Keep path words (`v1`, `users`, `ME`, `messages`) and mask everything else, which is an identifier.
-fn mask_path(path: &str) -> String {
+pub(crate) fn mask_path(path: &str) -> String {
     path.split('/')
         .map(|seg| {
             if is_word(seg) {
@@ -186,7 +190,8 @@ fn is_word(s: &str) -> bool {
 }
 
 /// Reduce a string to its character classes, keeping ASCII punctuation. JSON embedded in a string is masked
-/// structurally (so its field names survive) rather than character by character.
+/// structurally (so its field names survive) rather than character by character, and HTML keeps its element and
+/// attribute names.
 pub(crate) fn mask_string(s: &str) -> String {
     let trimmed = s.trim_start();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
@@ -194,6 +199,96 @@ pub(crate) fn mask_string(s: &str) -> String {
     {
         return format!("<json {}>", mask_value(&v));
     }
+    if trimmed.starts_with('<') && s.trim_end().ends_with('>') {
+        return mask_html(s);
+    }
+    mask_plain(s)
+}
+
+/// Masked HTML is cut at this many characters.
+const MAX_SHAPE_HTML: usize = 2_000;
+
+/// HTML with its element and attribute names kept and every attribute value and run of text masked, so the markup a
+/// service expects shows while what it says does not. A name that is not a short plain word is masked too.
+fn mask_html(s: &str) -> String {
+    let name = |n: &str| {
+        if !n.is_empty()
+            && n.len() <= 24
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '/'))
+        {
+            n.to_string()
+        } else {
+            mask_plain(n)
+        }
+    };
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() && out.chars().count() < MAX_SHAPE_HTML {
+        let Some(open) = rest.find('<') else {
+            out.push_str(&mask_plain(rest));
+            rest = "";
+            break;
+        };
+        out.push_str(&mask_plain(&rest[..open]));
+        let Some(close) = rest[open..].find('>') else {
+            out.push_str(&mask_plain(&rest[open..]));
+            rest = "";
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        rest = &rest[open + close + 1..];
+        // A comment or declaration is free text, not names.
+        if tag.starts_with(['!', '?']) {
+            out.push_str(&format!("<{}>", mask_plain(tag)));
+            continue;
+        }
+        let (tag_name, mut attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        out.push('<');
+        out.push_str(&name(tag_name));
+        // Attributes: `name`, `name=value`, `name="value"` or `name='value'`.
+        loop {
+            attrs = attrs.trim_start();
+            if attrs.is_empty() {
+                break;
+            }
+            if attrs == "/" {
+                out.push_str(" /");
+                break;
+            }
+            let end = attrs
+                .find(|c: char| c == '=' || c.is_whitespace())
+                .unwrap_or(attrs.len());
+            out.push(' ');
+            out.push_str(&name(&attrs[..end]));
+            attrs = &attrs[end..];
+            if let Some(after) = attrs.strip_prefix('=') {
+                let (value, left) = match after.chars().next() {
+                    Some(q @ ('"' | '\'')) => {
+                        let inner = &after[1..];
+                        let stop = inner.find(q).unwrap_or(inner.len());
+                        (&inner[..stop], inner.get(stop + 1..).unwrap_or(""))
+                    }
+                    _ => {
+                        let stop = after.find(char::is_whitespace).unwrap_or(after.len());
+                        (&after[..stop], &after[stop..])
+                    }
+                };
+                out.push_str(&format!("=\"{}\"", mask_plain(value)));
+                attrs = left;
+            }
+        }
+        out.push('>');
+    }
+    let total = s.chars().count();
+    if !rest.is_empty() {
+        out.push_str(&format!("…(length {total})"));
+    }
+    out
+}
+
+/// [`mask_string`] for a string that is not to be read as JSON or HTML.
+fn mask_plain(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(MAX_SHAPE_STRING)
@@ -212,7 +307,7 @@ pub(crate) fn mask_string(s: &str) -> String {
     out
 }
 
-fn secret_key(key: &str) -> bool {
+pub(crate) fn secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     [
         "token",
@@ -227,7 +322,7 @@ fn secret_key(key: &str) -> bool {
 }
 
 /// A key worth keeping: a plain field name. Anything with long digit runs or odd characters is data used as a key.
-fn plain_key(key: &str) -> bool {
+pub(crate) fn plain_key(key: &str) -> bool {
     key.len() <= 40
         && key
             .chars()
@@ -284,6 +379,22 @@ mod tests {
         assert!(
             mask_string(&long).ends_with("(length 500)")
                 && mask_string(&long).chars().count() < 160
+        );
+    }
+
+    #[test]
+    fn html_keeps_its_element_and_attribute_names_and_nothing_it_says() {
+        let html = r#"<p>Ada's plan<img src="https://us-api.asm.skype.com/v1/objects/0-wus-d1/views/imgo" itemscope=png width=250 /></p><!-- secret note -->"#;
+        assert_eq!(
+            mask_string(html),
+            r#"<p>Aaa'a aaaa<img src="aaaaa://aa-aaa.aaa.aaaaa.aaa/a9/aaaaaaa/9-aaa-a9/aaaaa/aaaa" itemscope="aaa" width="999" /></p><!-- aaaaaa aaaa -->"#
+        );
+        let long = format!("<p>{}</p>", "<b>x</b>".repeat(2_000));
+        let masked = mask_string(&long);
+        assert!(
+            masked.ends_with(&format!("…(length {})", long.len())) && masked.len() < 2_100,
+            "{}",
+            masked.len()
         );
     }
 

@@ -4,7 +4,7 @@ use super::guard::AgentGuard;
 use super::link::{
     AgentError, AgentInfo, AgentLink, ConfigChoice, Inbound, IoOperation, Launch, NewSession,
     Outbound, PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResult,
-    PromptStop, RequestHandle, SessionId, SessionUpdate, ToolStatus,
+    PromptAttachment, PromptStop, RequestHandle, SessionId, SessionUpdate, ToolStatus,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,13 +14,17 @@ use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// The largest frame read from the agent.
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// The largest frame written to the agent: a prompt with its pictures (see `app/attachments.rs` for their limits), whose
+/// base64 is a third bigger than the pictures.
+const MAX_OUTBOUND_FRAME_BYTES: usize = 10 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 64;
-const OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
+const OUTBOUND_BYTES: usize = 12 * 1024 * 1024;
 const CONTROL_CAPACITY: usize = 8;
 const CONTROL_BYTES: usize = 64 * 1024;
 const WIRE_CAPACITY: usize = 64;
-const WIRE_BYTES: usize = 2 * 1024 * 1024;
+const WIRE_BYTES: usize = 12 * 1024 * 1024;
 const WIRE_CONTROL_CAPACITY: usize = 16;
 const WIRE_CONTROL_BYTES: usize = 512 * 1024;
 const PIPE_FRAME_CAPACITY: usize = 4;
@@ -578,7 +582,12 @@ fn request_weight(request: &Outbound) -> usize {
                 + 64
         }
         Outbound::NewSession(session) => session.cwd.as_os_str().len().saturating_add(128),
-        Outbound::Prompt { text, .. } => text.len().saturating_add(128),
+        Outbound::Prompt {
+            text, attachments, ..
+        } => attachments
+            .iter()
+            .map(attachment_weight)
+            .fold(text.len().saturating_add(128), usize::saturating_add),
         Outbound::Configure { .. } => 256,
         Outbound::Reply { result, .. } => match result {
             PermissionResult::Selected { option_id } => option_id.len().saturating_add(128),
@@ -586,6 +595,44 @@ fn request_weight(request: &Outbound) -> usize {
         },
         Outbound::Cancel { .. } | Outbound::Stop => 128,
     }
+}
+
+/// About how many bytes an attachment adds to a prompt frame: a picture's base64, or a link's address and name.
+fn attachment_weight(attachment: &PromptAttachment) -> usize {
+    match attachment {
+        PromptAttachment::Image { data, .. } => {
+            data.len().div_ceil(3).saturating_mul(4).saturating_add(64)
+        }
+        PromptAttachment::Link { uri, name, .. } => {
+            uri.len().saturating_add(name.len()).saturating_add(96)
+        }
+    }
+}
+
+/// The content blocks of a prompt: its text (left out when empty and there are attachments), then each attachment in
+/// order, as ACP spells them (`image` with base64 `data`, `resource_link` with `uri`, `name` and `size`).
+fn prompt_blocks(text: &str, attachments: &[PromptAttachment]) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(attachments.len() + 1);
+    if !text.is_empty() || attachments.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    for attachment in attachments {
+        blocks.push(match attachment {
+            PromptAttachment::Image { mime, data } => json!({
+                "type": "image",
+                "mimeType": mime,
+                "data": crate::clipboard::base64(data),
+            }),
+            PromptAttachment::Link { uri, name, size } => {
+                let mut link = json!({ "type": "resource_link", "uri": uri, "name": name });
+                if let Some(size) = size {
+                    link["size"] = json!(size);
+                }
+                link
+            }
+        });
+    }
+    blocks
 }
 
 fn event_weight(event: &Inbound) -> usize {
@@ -653,7 +700,7 @@ impl WireQueue {
     }
 
     fn try_push(&self, bytes: Vec<u8>, control: bool) -> Result<(), AgentError> {
-        if bytes.len() > MAX_FRAME_BYTES + 1 {
+        if bytes.len() > MAX_OUTBOUND_FRAME_BYTES + 1 {
             return Err(AgentError::Busy);
         }
         let mut state = self
@@ -824,7 +871,7 @@ impl ProcessRuntime {
     fn send_json(&self, value: Value, control: bool) -> Result<(), AgentError> {
         let mut bytes =
             serde_json::to_vec(&value).map_err(|_| AgentError::Protocol { code: None })?;
-        if bytes.len() > MAX_FRAME_BYTES {
+        if bytes.len() > MAX_OUTBOUND_FRAME_BYTES {
             return Err(AgentError::Busy);
         }
         bytes.push(b'\n');
@@ -1515,7 +1562,11 @@ fn handle_outbound(
             };
             run_setup(shared, state, session, setup)
         }
-        Outbound::Prompt { session, text } => {
+        Outbound::Prompt {
+            session,
+            text,
+            attachments,
+        } => {
             let remote = state
                 .sessions
                 .get(&session)
@@ -1524,7 +1575,11 @@ fn handle_outbound(
             if state.prompts.contains_key(&session) {
                 return Err(AgentError::Busy);
             }
-            if text.len().saturating_add(512) > MAX_FRAME_BYTES {
+            let weight = attachments
+                .iter()
+                .map(attachment_weight)
+                .fold(text.len().saturating_add(512), usize::saturating_add);
+            if weight > MAX_OUTBOUND_FRAME_BYTES {
                 return Err(AgentError::Busy);
             }
             let id = state.alloc_id()?;
@@ -1541,14 +1596,22 @@ fn handle_outbound(
                     "method": "session/prompt",
                     "params": {
                         "sessionId": remote,
-                        "prompt": [{ "type": "text", "text": text }]
+                        "prompt": prompt_blocks(&text, &attachments)
                     }
                 }),
                 false,
             )?;
             log::debug!(
-                "assistant: session {session:?} turn {turn} prompt sent ({} byte(s))",
-                text.len()
+                "assistant: session {session:?} turn {turn} prompt sent ({} byte(s), {} picture(s), {} file link(s))",
+                text.len(),
+                attachments
+                    .iter()
+                    .filter(|a| matches!(a, PromptAttachment::Image { .. }))
+                    .count(),
+                attachments
+                    .iter()
+                    .filter(|a| matches!(a, PromptAttachment::Link { .. }))
+                    .count()
             );
             state.pending.insert(id, Pending::Prompt { session, turn });
             state.prompts.insert(
@@ -1764,6 +1827,10 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             state.auth_methods = parse_auth_methods(result.get("authMethods"));
+            let images = result
+                .pointer("/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             state.initialized = true;
             log::info!(
                 "assistant: initialized (protocol {protocol_version}, agent {} {}, {} auth method(s), session close {}, load {})",
@@ -1786,6 +1853,7 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                     protocol_version,
                     name,
                     version,
+                    images,
                 }),
                 None,
             );
@@ -3040,6 +3108,7 @@ mod tests {
         request_until_accepted(&mut link, || Outbound::Prompt {
             session,
             text: "request the fixture permission".to_owned(),
+            attachments: Vec::new(),
         });
 
         let pending = poll_until(&mut link, TEST_DEADLINE, |event| {
@@ -3092,6 +3161,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "p".repeat(700_000),
+            attachments: Vec::new(),
         })
         .unwrap();
 
@@ -3146,6 +3216,7 @@ mod tests {
         link.request(Outbound::Prompt {
             session,
             text: "exit while pending".to_owned(),
+            attachments: Vec::new(),
         })
         .unwrap();
         let events = poll_until(&mut link, TEST_DEADLINE, |event| {
@@ -3177,6 +3248,7 @@ mod tests {
         request_until_accepted(&mut link, || Outbound::Prompt {
             session,
             text: "p".repeat(900_000),
+            attachments: Vec::new(),
         });
         thread::sleep(Duration::from_millis(100));
         request_until_accepted(&mut link, || Outbound::Cancel { session });
@@ -3281,6 +3353,38 @@ mod tests {
             options,
             announce: true,
         }
+    }
+
+    #[test]
+    fn a_prompts_blocks_are_its_text_then_each_attachment_as_acp_spells_it() {
+        let attachments = vec![
+            PromptAttachment::Image {
+                mime: "image/png",
+                data: std::sync::Arc::new(vec![1, 2, 3]),
+            },
+            PromptAttachment::Link {
+                uri: "file:///C:/a%20b.txt".into(),
+                name: "a b.txt".into(),
+                size: Some(5),
+            },
+        ];
+        let blocks = prompt_blocks("look", &attachments);
+        assert_eq!(
+            Value::Array(blocks),
+            json!([
+                { "type": "text", "text": "look" },
+                { "type": "image", "mimeType": "image/png", "data": "AQID" },
+                { "type": "resource_link", "uri": "file:///C:/a%20b.txt", "name": "a b.txt", "size": 5 }
+            ])
+        );
+        // Only attachments: no empty text block. Nothing at all: the text block, empty, as before.
+        assert_eq!(prompt_blocks("", &attachments).len(), 2);
+        assert_eq!(
+            prompt_blocks("", &[]),
+            vec![json!({ "type": "text", "text": "" })]
+        );
+        // A picture's weight is its base64.
+        assert!(attachment_weight(&attachments[0]) >= 4);
     }
 
     #[test]

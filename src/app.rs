@@ -3,6 +3,7 @@
 mod agent_settings;
 mod agent_write;
 mod agent_write_edit;
+pub(crate) mod attachments;
 mod cache;
 mod chat;
 mod chats;
@@ -19,6 +20,7 @@ mod reactions;
 mod read;
 mod reply;
 mod roster;
+pub(crate) mod saving;
 mod search;
 mod sign_in;
 mod status;
@@ -232,6 +234,8 @@ pub enum Overlay {
     AgentSettings,
     /// The text of the assistant's draft being edited (`App::write_edit`, `app/agent_write_edit.rs`).
     AgentWriteEdit,
+    /// The pictures and files of the selected message, to save, copy or open (`app/saving.rs`).
+    Files(saving::FilesView),
 }
 
 /// What choosing an emoji in the selector does.
@@ -349,6 +353,11 @@ pub enum Ev {
         text: String,
         error: bool,
     },
+    /// A file the person chose to save or copy could not be verified as from their organisation (`app/saving.rs`).
+    DownloadOutside {
+        row: saving::FileRow,
+        intent: saving::Intent,
+    },
     /// The browser sign-in that was started to replace an expired one ended.
     SignedIn(Result<(), Error>),
     /// The start-up cache was written (its size), or could not be. Only logged: nobody asked for it.
@@ -431,6 +440,10 @@ struct Desktop {
     clipboard: Arc<dyn Clipboard>,
     opener: Arc<dyn Opener>,
     image_dir: Result<PathBuf, String>,
+    /// Where a file saved from a message goes (the person's Downloads folder; a scratch folder in tests).
+    downloads_dir: Result<PathBuf, String>,
+    /// What a file name typed or pasted is relative to (the person's home folder; a scratch folder in tests).
+    home_dir: Option<PathBuf>,
     open_dwell: Duration,
 }
 
@@ -441,6 +454,10 @@ struct AgentHost {
     mode: Option<String>,
     /// What the main session reports for them (its own defaults where the profile asks for nothing), once it is set up.
     reported: agent_settings::Reported,
+    /// The agent takes pictures in a prompt (said when it starts).
+    takes_pictures: bool,
+    /// What is attached to each session's prompt, not yet sent (`app/attachments.rs`).
+    attachments: HashMap<SessionId, Vec<attachments::Attached>>,
     link: Box<dyn AgentLink>,
     launch: Launch,
     session_cwd: PathBuf,
@@ -609,6 +626,9 @@ pub struct App {
     opener: Arc<dyn Opener>,
     /// Where pictures are saved to be opened in the browser.
     image_dir: Result<PathBuf, String>,
+    downloads_dir: Result<PathBuf, String>,
+    /// See [`Desktop::home_dir`].
+    home_dir: Option<PathBuf>,
     /// Removes a test app's picture directory when the app is dropped.
     #[cfg(test)]
     scratch: Option<crate::testdir::TestDir>,
@@ -638,6 +658,8 @@ pub struct App {
     gfx: Gfx,
     /// URLs the user explicitly requested to load (unverified images from outside the organisation).
     explicit_loads: HashSet<String>,
+    /// vtteams runs on another machine than the person (SSH), so its Downloads and clipboard are not theirs.
+    remote: bool,
     pub img_mode: ImgMode,
     tx: Sender<Ev>,
     rx: Receiver<Ev>,
@@ -689,6 +711,10 @@ pub struct App {
     team_cursor: Option<RowKey>,
     local_n: u64,
     last_yank: Option<String>,
+    /// Pictures attached to the message being written, by chat (see `attachments.rs`).
+    message_attachments: HashMap<String, Vec<attachments::Attached>>,
+    /// Pictures of messages being sent, by local id, to put back on the box if the send is refused.
+    sending_attachments: HashMap<String, Vec<attachments::Attached>>,
     /// Where things were drawn and how far each pane is scrolled; mouse events are matched against it.
     pub view: View,
     /// Directory lookups / chat creations in flight.
@@ -823,6 +849,8 @@ impl App {
             clipboard: Arc::new(clipboard::System::new()),
             opener: Arc::new(opener::Browser),
             image_dir: config::images_dir(),
+            downloads_dir: config::downloads_dir(),
+            home_dir: crate::chat_settings::home_dir(),
             open_dwell: OPEN_DWELL,
         };
         Self::with_parts(backend, workers, desktop)
@@ -874,11 +902,18 @@ impl App {
             clipboard: fakes.clipboard.clone(),
             opener: fakes.opener.clone(),
             image_dir: Ok(scratch.to_path_buf()),
+            downloads_dir: Ok(scratch.join("downloads")),
+            home_dir: Some(scratch.join("home")),
             open_dwell: Duration::ZERO,
         };
         let mut app = Self::with_parts(backend, Workers::inline(), desktop);
         app.scratch = Some(scratch);
         (app, fakes)
+    }
+
+    /// Say that vtteams runs on another machine than the person (`config::runs_remotely`).
+    pub fn set_remote(&mut self, remote: bool) {
+        self.remote = remote;
     }
 
     /// Use `clipboard` for copying and pasting (the one `App::new` starts with is the system clipboard alone).
@@ -966,6 +1001,8 @@ impl App {
             effort,
             mode,
             reported: agent_settings::Reported::default(),
+            takes_pictures: false,
+            attachments: HashMap::new(),
             link,
             launch,
             session_cwd,
@@ -1807,7 +1844,7 @@ impl App {
             return;
         };
         let text = teams_client::clean(&self.editor.text());
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.prompt_attachments().is_empty() {
             self.set_status("nothing to send to the assistant", true);
             return;
         }
@@ -1866,12 +1903,29 @@ impl App {
             Some(briefing) => format!("{briefing}{text}"),
             None => text.clone(),
         };
+        let attached = self.take_attachments(session);
+        // What the transcript shows of the prompt: what was typed, then what went with it.
+        let shown = if attached.is_empty() {
+            text.clone()
+        } else {
+            let names = attached
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{text}\n\n📎 {names}").trim_start().to_owned()
+        };
         let result = self.agent.as_mut().map(|agent| {
             agent.link.request(Outbound::Prompt {
                 session,
                 text: wire_text,
+                attachments: attached.iter().map(|a| a.what.clone()).collect(),
             })
         });
+        if !matches!(result, Some(Ok(()))) {
+            self.restore_attachments(session, attached);
+        }
+        let text = shown;
         match result {
             Some(Ok(())) => {
                 // The first prompt makes the session one the agent keeps, so it is worth loading next time.
@@ -2167,6 +2221,8 @@ impl App {
             clipboard: desktop.clipboard,
             opener: desktop.opener,
             image_dir: desktop.image_dir,
+            downloads_dir: desktop.downloads_dir,
+            home_dir: desktop.home_dir,
             #[cfg(test)]
             scratch: None,
             open_dwell: desktop.open_dwell,
@@ -2194,6 +2250,7 @@ impl App {
             images: Images::default(),
             gfx: Gfx::default(),
             explicit_loads: HashSet::new(),
+            remote: false,
             img_mode: ImgMode::DEFAULT,
             tx,
             rx,
@@ -2221,6 +2278,8 @@ impl App {
             team_cursor: None,
             local_n: 0,
             last_yank: None,
+            message_attachments: HashMap::new(),
+            sending_attachments: HashMap::new(),
             view: View::default(),
             lookups: 0,
             reactions: Reactions::new(),
@@ -3052,6 +3111,11 @@ impl App {
                         && self.editing.is_none()
                         && self.replying.is_none()
                 };
+                // The pictures the message carried: they come back with its text, or not at all.
+                let pictures = self
+                    .sending_attachments
+                    .remove(&local_id)
+                    .unwrap_or_default();
                 let Some(st) = self.states.get_mut(&chat_id) else {
                     return;
                 };
@@ -3089,6 +3153,7 @@ impl App {
                                     self.subject = subject;
                                 }
                             }
+                            self.restore_message_attachments(&chat_id, pictures);
                         }
 
                         let what = if unconfirmed {
@@ -3128,6 +3193,7 @@ impl App {
             Ev::StatusSet { choice, result } => self.on_status_set(choice, result),
             Ev::Warning(e) => self.set_status(describe_side(&e), true),
             Ev::Notice { text, error } => self.set_status(text, error),
+            Ev::DownloadOutside { row, intent } => self.on_download_outside(row, intent),
             Ev::CacheWritten(result) => match result {
                 Ok(bytes) => log::debug!("start-up cache: written ({bytes} bytes)"),
                 Err(why) => log::warn!("start-up cache: not written: {why}"),
@@ -3248,15 +3314,20 @@ impl App {
 
     fn on_agent_event(&mut self, event: AgentInbound) {
         match event {
-            AgentInbound::Initialized(info) => self.set_status(
-                format!(
-                    "assistant connected{}",
-                    info.name.map_or_else(String::new, |name| {
-                        format!(": {}", teams_client::clean(&name))
-                    })
-                ),
-                false,
-            ),
+            AgentInbound::Initialized(info) => {
+                if let Some(agent) = self.agent.as_mut() {
+                    agent.takes_pictures = info.images;
+                }
+                self.set_status(
+                    format!(
+                        "assistant connected{}",
+                        info.name.map_or_else(String::new, |name| {
+                            format!(": {}", teams_client::clean(&name))
+                        })
+                    ),
+                    false,
+                );
+            }
             AgentInbound::SessionOpened {
                 local_id,
                 remote_id,
@@ -4579,6 +4650,10 @@ impl App {
                 self.on_agent_write_edit_key(key);
                 return;
             }
+            Overlay::Files(view) => {
+                self.on_files_key(key, view);
+                return;
+            }
             Overlay::AgentWrite(write) => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
@@ -4746,7 +4821,9 @@ impl App {
             return;
         };
         let md = self.editor.text();
-        if md.trim().is_empty() {
+        // Pictures and files go to chats only (`attach_to_message` never puts one on a channel's box).
+        let with_attachments = !in_channel && !self.message_attachments().is_empty();
+        if md.trim().is_empty() && !with_attachments {
             self.set_status("nothing to send", true);
             return;
         }
@@ -4778,6 +4855,19 @@ impl App {
         };
         self.local_n += 1;
         let local_id = format!("local-{}", self.local_n);
+        let attached = if with_attachments {
+            self.take_message_attachments(&id)
+        } else {
+            Vec::new()
+        };
+        // Until the service has them, the message shows what it carries by name.
+        let shown: String = attached
+            .iter()
+            .map(|a| {
+                let kind = if a.path.is_some() { "file" } else { "picture" };
+                format!("<p><em>{kind}: {}</em></p>", convert::escape_name(&a.name))
+            })
+            .collect();
         let now = Utc::now();
         let pending = Msg {
             root_id: thread.clone(),
@@ -4790,7 +4880,7 @@ impl App {
             system: false,
             deleted: false,
             html: true,
-            body: html.clone(),
+            body: format!("{html}{shown}"),
             subject: subject.clone(),
             attachments: vec![],
             reactions: vec![],
@@ -4812,7 +4902,7 @@ impl App {
             self.drafts.remove(&id);
         }
         self.sending += 1;
-        let (cid, lid) = (id.clone(), local_id);
+        let (cid, lid) = (id.clone(), local_id.clone());
         let sent_to = cid.clone();
         let wrap = move |result| Ev::Sent {
             chat_id: sent_to,
@@ -4834,9 +4924,68 @@ impl App {
                 },
                 wrap,
             );
-        } else {
+        } else if attached.is_empty() {
             self.spawn_action(
                 move |b| b.send(&cid, &html, &mentions, reply_to.as_ref()),
+                wrap,
+            );
+        } else {
+            use crate::agent::PromptAttachment;
+            use teams_client::OutgoingFile;
+            /// What goes with the message: a pasted picture's bytes, or a file to read when it is sent.
+            enum Part {
+                Picture(OutgoingFile),
+                File {
+                    name: String,
+                    path: std::path::PathBuf,
+                },
+            }
+            let parts: Vec<Part> = attached
+                .iter()
+                .filter_map(|a| match (&a.what, &a.path) {
+                    (PromptAttachment::Image { mime, data }, None) => Some(Part::Picture(
+                        OutgoingFile::new(
+                            a.name.clone(),
+                            Some((*mime).to_string()),
+                            Arc::clone(data),
+                        )
+                        .shown_inline(),
+                    )),
+                    (_, Some(path)) => Some(Part::File {
+                        // The file's own name, not the chip's shortened one; the service makes it safe.
+                        name: path
+                            .file_name()
+                            .map(|n| teams_client::clean(&n.to_string_lossy()))
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| a.name.clone()),
+                        path: path.clone(),
+                    }),
+                    (PromptAttachment::Link { .. }, None) => None,
+                })
+                .collect();
+            let limit = self.backend.uploads().max_bytes;
+            self.sending_attachments.insert(local_id, attached);
+            // Several requests, each as large as a file: the background lane, not the interactive one.
+            self.spawn_call(
+                move |b| {
+                    // Anything that did not go up means the message was not sent at all.
+                    let mut uploaded = Vec::new();
+                    for part in parts {
+                        let file = match part {
+                            Part::Picture(file) => file,
+                            Part::File { name, path } => {
+                                let bytes = attachments::read_message_file(&path, &name, limit)
+                                    .map_err(teams_client::Error::not_sent)?;
+                                OutgoingFile::new(name, None, Arc::new(bytes))
+                            }
+                        };
+                        uploaded.push(
+                            b.upload(&cid, &file)
+                                .map_err(teams_client::Error::not_sent)?,
+                        );
+                    }
+                    b.send_with_files(&cid, &html, &mentions, reply_to.as_ref(), &uploaded)
+                },
                 wrap,
             );
         }

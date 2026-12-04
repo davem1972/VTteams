@@ -216,6 +216,30 @@ pub struct AgentInfo {
     pub name: Option<String>,
     /// Agent version when supplied.
     pub version: Option<String>,
+    /// The agent takes pictures in a prompt (`agentCapabilities.promptCapabilities.image`). Every agent takes links to
+    /// files.
+    pub images: bool,
+}
+
+/// Something sent with a prompt besides its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptAttachment {
+    /// A picture, sent in the prompt itself (an ACP `image` block); only for an agent that takes them.
+    Image {
+        /// Its media type (`image/png`).
+        mime: &'static str,
+        /// The picture's bytes.
+        data: std::sync::Arc<Vec<u8>>,
+    },
+    /// A file the agent may open itself, by its address (an ACP `resource_link` block).
+    Link {
+        /// A `file://` address.
+        uri: String,
+        /// The file's name.
+        name: String,
+        /// Its size in bytes, when known.
+        size: Option<u64>,
+    },
 }
 
 /// An error from the agent side, not a Teams backend error.
@@ -303,8 +327,12 @@ pub enum Outbound {
     Start(Launch),
     /// Open a fresh ACP session.
     NewSession(NewSession),
-    /// Submit one text prompt.
-    Prompt { session: SessionId, text: String },
+    /// Submit one prompt: its text, then what is attached to it.
+    Prompt {
+        session: SessionId,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
     /// Change settings of a session that is open: the model, the reasoning effort and the permission mode, each only
     /// when `Some`. What the agent cannot take is told as a notice and skipped, as when a session is set up.
     Configure {

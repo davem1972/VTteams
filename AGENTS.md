@@ -23,7 +23,9 @@ terminal graphics. MIT licensed.
   not recommended, own risk, Graph is the official way), `--help`, the `backend` setting's doc, `SECURITY.md`, the crate
   README and the `teams-client` module docs say the same thing. There is deliberately no runtime warning. Keep that
   wording, credit prior art, never copy code or data from AGPL projects (mautrix-teams is AGPL-3.0: read it for
-  behaviour only), and never add anything that hides the client from Microsoft or an administrator.
+  behaviour only), and never add anything that hides the client from Microsoft or an administrator. The exception is
+  the `User-Agent`: requests name `teams-client/<version>`, except to Teams' media service, which refuses anything but
+  a browser's and gets the signed-in browser's own (`TeamsAuth::user_agent`).
 - **Teams web sign-in drives a Chromium browser over DevTools.** Do not make device code its only path: a tenant's
   Conditional Access can refuse to complete it. Safari and Firefox cannot be driven (no DevTools protocol, and a
   WebDriver session starts clean, losing silent renewal). The pipe transport would avoid the unauthenticated loopback
@@ -43,7 +45,7 @@ terminal graphics. MIT licensed.
   Notes-to-self (`48:notes`) shows "quoted message isn't verified" on every reply: never judge reply quotes there.
   `EntitySets[].IsPartial` is true on ordinary search answers. `properties.edittime` can precede a never-edited
   message's creation. A client that does not hear back resends with one `clientmessageid` and the service stores every
-  copy.
+  copy. Graph returns a driveItem's `sharepointIds` only when it is selected.
 - **The environment:** the Windows console delivers a paste as typing and terminal replies as key events with the ESC
   lost; a throttling service refuses every request of a burst; a dead grant shows first in presence and sends while
   cached tokens keep reads working; a console program vtteams starts shares its console unless told otherwise.
@@ -61,18 +63,20 @@ Workspace: the binary `vtteams` (`src/`) and the reusable library `crates/teams-
   become one `Event::Paste`.
 - `app.rs` coordinates polling, routing of background events (`Ev`), global key precedence (`App::on_key`), chat
   selection and send dispatch. Everything it uses of the machine comes in through `Desktop` (workers, `Clipboard`,
-  `Opener`, picture folder), so `App::for_test` replaces all of it.
+  `Opener`, picture and Downloads folders), so `App::for_test` replaces all of it.
 - `app/` components each own their transitions: `chat.rs` (messages, pending sends and render caches are private; one
   `Option<Fetch>` is the request in flight), `chats.rs`, `reactions.rs`, `read.rs`, `reply.rs`, `edit.rs`, `post.rs`,
   `sign_in.rs`, `images.rs`, `favorites.rs`, `roster.rs`, `mention.rs`, `notify.rs`, `presence.rs`, `status.rs`,
-  `search.rs`, `teams.rs` (the TEAMS tab), `gfx.rs`, `cache.rs`, the assistant's `agent_*.rs`, and `input.rs` (popup,
+  `search.rs`, `teams.rs` (the TEAMS tab), `gfx.rs`, `cache.rs`, `attachments.rs` (files for a prompt, pictures and
+  files for a message), `saving.rs` (saving a message's files), the assistant's `agent_*.rs`, and `input.rs` (popup,
   pane, editor, command and mouse handlers). Integration tests: `app/tests.rs` and `app/tests/*.rs`.
 - `agent/`: the optional ACP client. `link.rs` and `scripted.rs` are the transport boundary and a deterministic peer,
   `acp.rs` supervises the child and the protocol, `guard.rs` owns the child process, `mcp.rs` serves session-scoped tool
   connections, `tools.rs` defines Teams capabilities and jobs, `confirm.rs` gates writes, `permit.rs` lays out
   approvals, `transcript.rs` stores cleaned assistant rows, `briefing.rs` writes a session's first prompt.
 - Pure policy: `cadence.rs` (polling), `status.rs` (own availability), `presence.rs` (how availability is drawn),
-  `bell.rs`, `banner.rs`, `sign_in_modal.rs` (`plan` is the one layout for drawing and hit-testing).
+  `bell.rs`, `banner.rs`, `sign_in_modal.rs` (`plan` is the one layout for drawing and hit-testing), `attach.rs` (what a
+  paste of files is; std-only and shared with ai-core's AI shell, so keep it so), `files.rs` (safe file names).
 - Drawing: `view.rs` (pure layout; `Geometry` is shared by drawing, scrolling and mouse hit-testing), `ui.rs`
   (`prepare`, the only code that changes drawing state, then `draw`, which takes `&App`), `transcript.rs` (messages to
   lines; a per-message cache keyed by `message_key`), `render.rs` (a Markdown body to lines; `ImageStore`), `theme.rs`
@@ -100,8 +104,10 @@ environment and picks no paths (browser discovery consults `PATH`, skipping rela
   `emoji.rs`: reaction keys. Diagnostics: `record.rs` (`ShapeRecorder`), `headerlog.rs` (`HeaderLog`), `watch.rs`.
 - `graph/`: `auth.rs`, `mod.rs` (`GraphBackend`). `teams/`: `mod.rs` (`TeamsBackend`, the largest file), `auth.rs` (MSAL
   refresh token to spaces token to skypetoken), `browser.rs`, `parse.rs` (pure JSON <-> model;
-  `Parsed::{Item, Skipped, Malformed}`), `incremental.rs`, `favourites.rs`, `search.rs`, `teams.rs`, `channels.rs`,
-  `emoji_catalog.rs`, `trouter.rs` (push). `testserver.rs`: the test-only scripted loopback server.
+  `Parsed::{Item, Skipped, Malformed}`), `incremental.rs`, `favourites.rs`, `files.rs` (a file for a message:
+  OneDrive, grant, `properties.files`), `search.rs`, `teams.rs`, `channels.rs`, `emoji_catalog.rs`, `trouter.rs` (push),
+  `webrecord.rs` (`record-web`: the web app's own requests, masked).
+  `testserver.rs`: the test-only scripted loopback server.
 
 ### Documents
 
@@ -117,11 +123,12 @@ environment and picks no paths (browser discovery consults `PATH`, skipping rela
 ## Architecture and design decisions
 
 `teams_client::Backend` is the one seam: Graph, Teams web and the demo implement it, the app never sees service JSON,
-and a capability is a method with a "cannot" default (`can_edit`, `can_search_messages`), so another messaging service
-could implement it. Everything the app does to the machine is injected (`Desktop`, `Clipboard`, `Opener`, `Workers`,
-`CredentialStore`, credential-store keys), so tests are deterministic. Drawing is `ui::prepare` (mutates) then
-`ui::draw` (read-only) over the pure layout. `App` coordinates components that each own their transitions, so a change
-to messages cannot forget to invalidate the transcript, request flags cannot overlap and retry policies have one owner.
+and a capability is a method with a "cannot" default (`can_edit`, `can_download`, `uploads`), so another messaging
+service could implement it. Everything the app does to the machine is injected (`Desktop`, `Clipboard`, `Opener`,
+`Workers`, `CredentialStore`, credential-store keys), so tests are deterministic. Drawing is `ui::prepare` (mutates)
+then `ui::draw` (read-only) over the pure layout. `App` coordinates components that each own their transitions, so a
+change to messages cannot forget to invalidate the transcript, request flags cannot overlap and retry policies have one
+owner.
 
 | Decision | Reason |
 |----------|--------|
@@ -173,8 +180,8 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
   `docs/internals.md`, "Renewing credentials under lock" and "Sign-in and renewal".
 - **Side calls never mean "signed out".** Only calls on the main chat credentials can declare the sign-in lost
   (`Ev::sign_in_error`: profile, chat list, messages, send, edit, open chat). A picture, people search, favourites,
-  teams, reactions list, read marker, search, presence or status can each be refused on a permission of its own while
-  chat reading works, so their errors are shown as they are (`describe_side`) and change nothing.
+  teams, reactions list, read marker, search, presence, status or download can each be refused on a permission of its
+  own while chat reading works, so their errors are shown as they are (`describe_side`) and change nothing.
   `Backend::take_warnings` carries non-fatal problems to the status line and log; errors become text only at the UI
   boundary (`app::describe`).
 - **On the first evidence of a problem, try to fix it or tell the person; backing off is the last step.** A failure that
@@ -188,10 +195,11 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
   polling, lookups, pictures from scrolling, presence, marking read, reporting activity, and anything that can run for
   minutes such as `sign_in_again`) or `App::spawn_action` (interactive: 2 `vtteams-action-N` threads with their own
   queue, for what a person has just asked for: send, post, edit, react, favourite, status, `find_people`, `open_chat`,
-  searches, an explicit picture load, and a message fetch with a spinner; see `Fetch::lane`). Only a call that ends
-  after about one request belongs on the interactive lane, and a lane's threads are never added to. A panic in either
-  lane becomes an error result, so request states always clear. Browser launches and cache writes run as `spawn_task`,
-  picture encoding on its own thread (`spawn_cpu_task`). `App::settled()` requires `Workers::in_flight()` to be 0.
+  searches, an explicit picture load, a download, and a message fetch with a spinner; see `Fetch::lane`). Only a call
+  that ends after about one request belongs on the interactive lane, and a lane's threads are never added to. A panic in
+  either lane becomes an error result, so request states always clear. Browser launches and cache writes run as
+  `spawn_task`, picture encoding on its own thread (`spawn_cpu_task`). `App::settled()` requires `Workers::in_flight()`
+  to be 0.
 - **Quiet refreshes.** The spinner is for what a person asked for or waits on. A scheduled refresh of something already
   loaded, an automatic older-page fetch and a seek run `quiet` and show nothing unless they fail. Every message fetch
   honours the service's hold-off and refuses while offline (`start_message_fetch`).
@@ -207,26 +215,28 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
 - **Credentials go only to their own service.** Graph's bearer to `graph.microsoft.com`; the Teams bearer and skypetoken
   to hosts that pass `teams/auth.rs::trusted_url`; the skypetoken as `Authorization: skype_token` for pictures on Teams'
   media hosts (`teams::is_media_url`: `*.asm.skype.com` and https subdomains of `teams.microsoft.com`); the Substrate
-  token only to `substrate.office.com`; Trouter hosts must be `https` and on an allowlist. Paging links and `authz`
+  token only to `substrate.office.com`; the SharePoint token only to the OneDrive site Graph names, if it passes
+  `files::is_onedrive_site`; Trouter hosts must be `https` and on an allowlist. Paging links and `authz`
   answers naming other hosts are `Error::UntrustedUrl`. Ids given to the app are bare Entra object ids (`8:orgid:`
   stripped); other ids, URLs and cursors are opaque; stored tenant and account ids pass `is_valid_id`.
 - **The ACP child is not sandboxed.** vtteams gives it no bearer, skypetoken, vault key or session file, but it inherits
   the environment and runs as the user, so it may reach what that account can. It gets its own console
-  (`CREATE_NO_WINDOW`). It receives chat text from prompts or tools and may send them to its provider: document that,
-  and keep assistant logs free of content.
+  (`CREATE_NO_WINDOW`). It receives chat text and attached files from prompts or tools and may send them to its
+  provider: document that, and keep assistant logs free of content.
 - **Assistant approvals fail closed:** an unverifiable destination cannot be approved, links always need review, Allow
   needs every preview row shown for the current content and layout, and bounded state never weakens a safeguard. See
   `docs/internals.md`, "Assistant write approvals".
 - **No redirects, bounded bodies.** `http::agent` sets `max_redirects(0)` (ureq would forward every header but
   `Authorization` to an unchecked host), so a 3xx from an API call is `Error::Status`. Every read goes through
-  `http::read_decoded`, which caps decoded bytes (ureq's own limit counts compressed bytes). Picture downloads follow up
-  to three redirects themselves, only to URLs the backend's rule accepts; a Graph-resolved download must pass
+  `http::read_decoded`, which caps decoded bytes (ureq's own limit counts compressed bytes). Picture and file downloads
+  follow up to three redirects themselves, only to URLs the backend's rule accepts; a Graph-resolved download must pass
   `shares::is_download_url` (https, a DNS name, no userinfo, default port, no local names) at every hop.
   `http::local_agent` (DevTools on loopback) uses no proxy.
 - **Remote content is hostile input.** All free text from the network passes `teams_client::clean` at the library
   boundary and `html_to_plain`/`convert::tidy`; never render remote text without that. `inline_style::strip` removes the
   private-use marker range from anything remote, copied or quoted, including attachment and card names
-  (`convert::escape_name`).
+  (`convert::escape_name`). A name from a sender is made safe before it is a path (`files::safe_file_name`), and a file
+  saved from a message never writes over another (`files::save_new`). A picture is judged by its bytes, never its name.
 - **Hostile HTML cannot overflow the stack.** html5ever recurses per nesting level and an overflow cannot be caught, so
   there are three layers: `nests_too_deeply`, `has_more_elements_than` (`MAX_HTML_ELEMENTS`), and the conversion on its
   own large-stack thread (`CONVERT_STACK`) with the panic contained. Rendering is cut at `MAX_RENDERED_CHARS`.
@@ -242,8 +252,8 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
   is the one plaintext opt-in, and assistant state is plaintext only when no key provider exists and no sealed state
   does. Credential, profile, picture and log folders are created private (`teams_client::create_private_dir`); `config`
   ignores an empty or relative environment variable, so nothing lands in the current directory.
-- **The local machine only.** The system clipboard is read only when vtteams runs in front of the person
-  (`config::runs_remotely`, `Layered`); over SSH a copy goes through the terminal (OSC 52).
+- **The local machine only.** The system clipboard is read and written, and attachments read from it, only when vtteams
+  runs in front of the person (`config::runs_remotely`, `Layered`); over SSH say what cannot be done instead.
 
 ### Logging
 
@@ -279,8 +289,9 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
 
 - **App tests are deterministic.** `App::for_test(DemoBackend::instant())` runs jobs on the calling thread, delivers
   results by `on_tick`, and uses an in-memory clipboard, a recording `Opener` and scratch folders. Nothing sleeps or
-  touches the real clipboard, browser, config folder, OS credential store or terminal. Tests that need a folder use
-  `testdir::TestDir` (the library has its own) and leave nothing behind; credential tests use `vault::MemoryKeys`.
+  touches the real clipboard, browser, config folder, Downloads, OS credential store or terminal. Tests that need a
+  folder use `testdir::TestDir` (the library has its own) and leave nothing behind; credential tests use
+  `vault::MemoryKeys`.
 - HTTP tests use the scripted loopback server (`testserver.rs`; `{origin}` in a body is its address;
   `teams::auth::trust_for_tests` and `allow_download_origin_for_tests` let the backends accept it; `Reply::hang_up()`
   closes without answering). The browser is replaced by `recover_hook`.
@@ -290,8 +301,9 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
 ### Files and platform
 
 - Settings and credentials live in `config::config_dir` (`%APPDATA%\vtteams`, `$XDG_CONFIG_HOME/vtteams` or
-  `~/.config/vtteams`), with `images/` and `vtteams.log`; the start-up cache in `config::cache_dir`. `vtteams logout`
-  (`config::forget_all`) deletes credentials, browser profile, cache and key and reports every failure.
+  `~/.config/vtteams`), with `images/` and `vtteams.log`; the start-up cache in `config::cache_dir`; saved files in
+  `config::downloads_dir`. `vtteams logout` (`config::forget_all`) deletes credentials, browser profile, cache and key
+  and reports every failure.
 - **Windows.** No `unsafe` anywhere, so no `SetConsoleMode`: a paste arrives as key events (`paste::Coalescer`) and
   terminal replies as key events with the ESC lost (`probe::bytes_from_keys`, compiled for Windows and tests only).
   Mouse capture is on, so terminal text selection needs Shift. Start a console child with `CREATE_NO_WINDOW`, or it
@@ -306,3 +318,5 @@ to messages cannot forget to invalidate the transcript, request flags cannot ove
 - A full name shared by two different ids is never sent as a mention; it stays text and the person is told.
 - Nothing is dropped silently when copying or editing: yank copies `message_markdown_in_full`, and editing a message
   holding private-use characters says they will be lost on saving.
+- Nothing from a person's machine leaves it unasked: a file reaches an agent or a chat only when attached explicitly,
+  and a file that cannot be verified as from the person's organisation is fetched only after a second, deliberate press.

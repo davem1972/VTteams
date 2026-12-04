@@ -190,6 +190,128 @@ pub struct Attachment {
     pub url: Option<String>,
 }
 
+/// A picture or file fetched from the service as it is stored, for saving or copying (see [`Backend::download`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Download {
+    /// The bytes, as the service sent them.
+    pub bytes: Vec<u8>,
+    /// The media type the service gave (`image/png`), if it gave one.
+    pub mime: Option<String>,
+    /// The file name the service gave (`Content-Disposition`), if it gave one. It is the sender's choice: a caller
+    /// saving it must make it safe first.
+    pub name: Option<String>,
+}
+
+impl Download {
+    /// A download of `bytes`, with what the service said of them.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>, mime: Option<String>, name: Option<String>) -> Self {
+        Self { bytes, mime, name }
+    }
+}
+
+/// What files a backend can send with a message (see [`Backend::uploads`]). The default is none, which is what a
+/// service without uploads (IRC, say) has; the app then never offers to attach anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UploadSupport {
+    /// Pictures shown in the message itself ([`OutgoingFile::inline`]).
+    pub pictures: bool,
+    /// Files attached to the message, pictures among them.
+    pub files: bool,
+    /// The largest file it takes, in bytes.
+    pub max_bytes: u64,
+    /// The largest picture shown in a message it takes, in bytes.
+    pub max_picture_bytes: u64,
+}
+
+impl UploadSupport {
+    /// Support for pictures and/or files up to `max_bytes`, pictures included.
+    #[must_use]
+    pub fn new(pictures: bool, files: bool, max_bytes: u64) -> Self {
+        Self {
+            pictures,
+            files,
+            max_bytes,
+            max_picture_bytes: max_bytes,
+        }
+    }
+
+    /// The same, with a smaller limit for pictures shown in a message.
+    #[must_use]
+    pub fn with_picture_limit(mut self, max_picture_bytes: u64) -> Self {
+        self.max_picture_bytes = max_picture_bytes.min(self.max_bytes);
+        self
+    }
+
+    /// Whether anything can be sent at all.
+    #[must_use]
+    pub fn any(self) -> bool {
+        (self.pictures || self.files) && self.max_bytes > 0
+    }
+}
+
+/// A file to send with a message, read by the caller (see [`Backend::upload`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutgoingFile {
+    /// The name it is sent under, already made safe by the caller.
+    pub name: String,
+    /// Its media type (`image/png`), when known.
+    pub mime: Option<String>,
+    /// Its bytes.
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    /// A picture to show in the message itself (one pasted as a picture), rather than a file attached to it (a
+    /// picture file included). See [`UploadSupport::pictures`].
+    pub inline: bool,
+}
+
+impl OutgoingFile {
+    /// A file called `name`, of type `mime`, holding `bytes`, to attach to the message.
+    #[must_use]
+    pub fn new(name: String, mime: Option<String>, bytes: std::sync::Arc<Vec<u8>>) -> Self {
+        Self {
+            name,
+            mime,
+            bytes,
+            inline: false,
+        }
+    }
+
+    /// The same, as a picture shown in the message rather than attached.
+    #[must_use]
+    pub fn shown_inline(mut self) -> Self {
+        self.inline = true;
+        self
+    }
+}
+
+/// A file a backend has received for a message that is not sent yet: what [`Backend::send_with_files`] takes. Only
+/// the backend that made it knows what `reference` means (an object id, an address, a local key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Uploaded {
+    /// The file's name, for showing.
+    pub name: String,
+    /// It is shown in the message as a picture, rather than attached as a file.
+    pub picture: bool,
+    /// The backend's own reference to it.
+    pub reference: String,
+}
+
+impl Uploaded {
+    /// An uploaded file called `name` that the backend knows as `reference`.
+    #[must_use]
+    pub fn new(name: String, picture: bool, reference: String) -> Self {
+        Self {
+            name,
+            picture,
+            reference,
+        }
+    }
+}
+
 /// An emoji a service can react with, for offering a choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmojiInfo {
@@ -1152,6 +1274,67 @@ pub trait Backend: Send + Sync {
         Err(Error::Unsupported {
             operation: "load unverified image",
             detail: "this backend does not support explicit loading of outside content",
+        })
+    }
+
+    /// Whether [`Backend::download`] can fetch pictures and attached files as their bytes.
+    fn can_download(&self) -> bool {
+        false
+    }
+
+    /// Fetch a picture in a message, or an attached file by its link, as the service stores it, for saving or copying.
+    /// The same rules as [`Backend::image`] decide what may be fetched and with which credential; `outside` is the
+    /// person's explicit choice to fetch content from outside their organisation, as for
+    /// [`Backend::image_from_outside`].
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] by default; otherwise as for [`Backend::image`], and [`Error::TooLarge`] for a file over
+    /// what can be held to save.
+    fn download(&self, url: &str, outside: bool) -> Result<Download> {
+        let _ = (url, outside);
+        Err(Error::Unsupported {
+            operation: "download",
+            detail: "this backend does not download files",
+        })
+    }
+
+    /// What files this backend can send with a message. The default is none.
+    fn uploads(&self) -> UploadSupport {
+        UploadSupport::default()
+    }
+
+    /// Give the service a file for a message to `chat`, before the message is sent. Nothing is shown or shared with
+    /// anyone until [`Backend::send_with_files`] sends a message with it.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] by default and for a kind of file [`Backend::uploads`] says it does not take;
+    /// [`Error::TooLarge`] over its limit; otherwise [`Error`] for a failed request. A failed upload sent nothing.
+    fn upload(&self, chat: &str, file: &OutgoingFile) -> Result<Uploaded> {
+        let _ = (chat, file);
+        Err(Error::Unsupported {
+            operation: "upload",
+            detail: "this backend does not send files",
+        })
+    }
+
+    /// [`Backend::send`], with files given to [`Backend::upload`] for this chat. With none it is just `send`.
+    ///
+    /// # Errors
+    /// As for [`Backend::send`]; [`Error::Unsupported`] by default when there are files.
+    fn send_with_files(
+        &self,
+        chat_id: &str,
+        html: &str,
+        mentions: &[OutMention],
+        reply_to: Option<&ReplyTarget>,
+        files: &[Uploaded],
+    ) -> Result<Msg> {
+        if files.is_empty() {
+            return self.send(chat_id, html, mentions, reply_to);
+        }
+        Err(Error::Unsupported {
+            operation: "send files",
+            detail: "this backend does not send files",
         })
     }
 

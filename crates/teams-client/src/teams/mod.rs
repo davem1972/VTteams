@@ -16,6 +16,7 @@ mod browser;
 mod channels;
 mod emoji_catalog;
 mod favourites;
+mod files;
 mod incremental;
 mod parse;
 mod search;
@@ -23,9 +24,11 @@ mod search;
 #[allow(clippy::module_inception)]
 mod teams;
 mod trouter;
+mod webrecord;
 
 pub use auth::{TeamsSession, sign_in};
 pub use browser::BrowserOptions;
+pub use webrecord::{WebRecording, record_web_traffic};
 
 /// Request shutdown of browsers launched for Teams sign-in by this process.
 ///
@@ -44,7 +47,8 @@ use crate::http::{self, Call, Headers, urlencode};
 use crate::lock;
 use crate::model::{
     Availability, Backend, ChannelActivity, ChannelPost, Chat, ChatKind, Contact, Delivery, Me,
-    Member, Msg, OutMention, Page, Presence, PushHint, Reaction, ReplyTarget, SearchPage, Team,
+    Member, Msg, OutMention, OutgoingFile, Page, Presence, PushHint, Reaction, ReplyTarget,
+    SearchPage, Team, UploadSupport, Uploaded,
 };
 use crate::record::ShapeRecorder;
 use crate::shares;
@@ -84,6 +88,9 @@ const MAX_INCREMENT_REFUSALS: u32 = 3;
 /// one answer) and refused 1000 with a 400, so 500 is as far as this has been checked.
 const MAX_CHATS: usize = 500;
 /// How long one API request, and one picture download, may take altogether.
+/// Where a picture or file named in a message is fetched from: the address, the credential (empty for none) and which
+/// hosts a redirect may go to.
+type FetchPlan = (String, String, fn(&str) -> bool);
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const CDN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How many chats are listed unless told otherwise. A full read of 300 is about 0.9 MB and half a second; later reads
@@ -198,6 +205,12 @@ pub struct TeamsBackend {
     renewal_attempt: AtomicU64,
     api: ureq::Agent,
     cdn: ureq::Agent,
+    /// For file uploads, which may take minutes (iles::UPLOAD_TIMEOUT).
+    uploads: ureq::Agent,
+    /// The sender's OneDrive site, once Graph has named it (iles.rs).
+    onedrive: Mutex<Option<String>>,
+    /// The SharePoint token for the OneDrive's host: the host, the token and its expiry.
+    sharepoint: Mutex<Option<(String, String, i64)>>,
     /// Entra object id -> display name, learned from message senders and profile lookups.
     names: Mutex<HashMap<String, String>>,
     /// Chat id -> member object ids, for chats whose list entry doesn't say.
@@ -341,6 +354,9 @@ impl TeamsBackend {
             renewal_attempt: AtomicU64::new(0),
             api: http::agent(API_TIMEOUT),
             cdn: http::agent(CDN_TIMEOUT),
+            uploads: http::agent(files::UPLOAD_TIMEOUT),
+            onedrive: Mutex::new(None),
+            sharepoint: Mutex::new(None),
             names: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             substrate: Mutex::new(None),
@@ -768,6 +784,13 @@ impl TeamsBackend {
     /// Internal implementation for fetching images, with `skip_tenant_check` bypassing the tenant verification for
     /// explicitly requested content from outside the signed-in user's organization.
     fn fetch_image_impl(&self, url: &str, skip_tenant_check: bool) -> Result<RgbImage> {
+        let (from, authorization, allowed): FetchPlan = self.fetch_plan(url, skip_tenant_check)?;
+        http::fetch_image(&self.cdn, &from, &authorization, &allowed)
+    }
+
+    /// Where a picture or file named in a message is fetched from, with which credential, and which hosts a redirect
+    /// may go to. The rules are those of pictures (see below), for downloads too.
+    fn fetch_plan(&self, url: &str, skip_tenant_check: bool) -> Result<FetchPlan> {
         // A pasted or shared picture is on the sender's OneDrive, not Teams' own media service: resolved via
         // Graph's Shares API (shares.rs) to a download URL that is itself already authenticated, so it is fetched
         // with no credential of ours at all. There is no list of hosts to check it against (Graph chooses it), so
@@ -783,7 +806,16 @@ impl TeamsBackend {
                 None,
             )?;
             if !skip_tenant_check {
-                let content_tenant = shares::tenant_id(&v);
+                // Graph leaves `sharepointIds` out unless it is selected: ask for it alone when the answer lacks it.
+                let content_tenant = match shares::tenant_id(&v) {
+                    Some(tenant) => Some(tenant),
+                    None => shares::tenant_id(&self.graph_request(
+                        "resolve shared file's tenant",
+                        "GET",
+                        &shares::shared_driveitem_tenant_url(&self.graph_base, url),
+                        None,
+                    )?),
+                };
                 let my_tenant = self.auth.tenant_id();
                 // A missing tenant ID for the content is unverified and not loaded automatically. The signed-in user's
                 // tenant is always known (it is in the stored session), so only the content's tenant can be missing.
@@ -795,7 +827,7 @@ impl TeamsBackend {
                 }
             }
             let download_url = shares::download_url(&v)?;
-            return http::fetch_image(&self.cdn, &download_url, "", &shares::is_download_url);
+            return Ok((download_url, String::new(), shares::is_download_url));
         }
         // The skypetoken must never go to a host named inside message content, except Teams' own media service.
         if !self.serves_image(url) {
@@ -804,12 +836,11 @@ impl TeamsBackend {
             });
         }
         let live = self.live(None)?;
-        http::fetch_image(
-            &self.cdn,
-            url,
-            &format!("skype_token {}", live.skype_token),
-            &is_media_url,
-        )
+        Ok((
+            url.to_string(),
+            format!("skype_token {}", live.skype_token),
+            is_media_url,
+        ))
     }
 
     fn is_fresh(&self, chat_id: &str) -> bool {
@@ -1920,6 +1951,271 @@ impl TeamsBackend {
     }
 }
 
+/// The largest picture this client uploads: its own limit, since the service's is not known.
+const MAX_PICTURE_UPLOAD: u64 = 20 * 1024 * 1024;
+
+/// A picture given to Teams' media service for a message that is not sent yet: its object id and size in pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmsPicture {
+    id: String,
+    width: u32,
+    height: u32,
+}
+
+impl AmsPicture {
+    /// What [`Uploaded::reference`] holds: `<id> <width> <height>`.
+    fn reference(&self) -> String {
+        format!("{} {} {}", self.id, self.width, self.height)
+    }
+
+    fn from_reference(reference: &str) -> Option<Self> {
+        let mut parts = reference.split(' ');
+        let (id, width, height) = (parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none() && is_ams_id(id)).then_some(())?;
+        Some(Self {
+            id: id.to_string(),
+            width: width.parse().ok()?,
+            height: height.parse().ok()?,
+        })
+    }
+
+    /// The `<img>` the web client writes for a pasted picture, served by `view` (`regionGtms.ams`).
+    fn html(&self, view: &str) -> String {
+        let id = &self.id;
+        format!(
+            r#"<p><img src="{view}/v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" width="{}" height="{}" alt="image" id="{id}" itemid="{id}"></p>"#,
+            self.width, self.height
+        )
+    }
+}
+
+/// A media object id as the service gives them (`0-wus-d10-<hex>`): it goes into a URL and into HTML, so it is held to
+/// letters, digits and hyphens.
+fn is_ams_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The size of a picture, judged by its bytes (never its name): one of the formats a browser shows, or an error.
+fn picture_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    use image::ImageFormat;
+    let not_a_picture = || Error::InvalidInput {
+        what: "picture",
+        value: "not a PNG, JPEG, GIF or WebP picture".into(),
+    };
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| not_a_picture())?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)
+    ) {
+        return Err(not_a_picture());
+    }
+    reader.into_dimensions().map_err(|_| not_a_picture())
+}
+
+impl TeamsBackend {
+    /// Give a pasted picture to Teams' media service for a message to `chat`, as the web client does: create an object
+    /// readable by that conversation, then put the picture's bytes in it. Nobody sees it until a message names it.
+    fn upload_picture(&self, chat: &str, file: &OutgoingFile) -> Result<AmsPicture> {
+        self.upload_picture_as(chat, file, "Inline")
+    }
+
+    /// [`Self::upload_picture`] with the sharing mode the web client gives it: `Inline` for a picture shown in the
+    /// message, `Attached` for the preview of a picture file.
+    fn upload_picture_as(&self, chat: &str, file: &OutgoingFile, mode: &str) -> Result<AmsPicture> {
+        if file.bytes.len() as u64 > MAX_PICTURE_UPLOAD {
+            return Err(Error::TooLarge {
+                operation: "upload picture",
+                limit_bytes: MAX_PICTURE_UPLOAD,
+            });
+        }
+        if chat.is_empty() || chat.len() > 256 || chat.chars().any(char::is_control) {
+            return Err(Error::InvalidInput {
+                what: "chat id",
+                value: chat.chars().take(40).collect(),
+            });
+        }
+        let (width, height) = picture_size(&file.bytes)?;
+        let live = self.live(None)?;
+        // The bearer goes only to a Teams host, as for every other call.
+        if live.ams_upload.is_empty() || !trusted_url(&live.ams_upload) {
+            return Err(Error::Unsupported {
+                operation: "upload picture",
+                detail: "the service named no media service to upload pictures to",
+            });
+        }
+        // The media service refuses a request that does not say which client it comes from ("The 'User-Agent' header is
+        // missing or invalid"), so it gets what the web client sends: the browser's `User-Agent`, the client version,
+        // and the page it comes from.
+        let user_agent = self.auth.user_agent();
+        let headers = |renewed: bool, with_mode: bool| -> Result<Headers> {
+            let mut h = vec![
+                (
+                    "Authorization",
+                    format!("Bearer {}", self.ic3_token(renewed)?),
+                ),
+                ("Accept", "application/json".to_string()),
+                ("User-Agent", user_agent.clone()),
+                ("X-Ms-Client-Version", self.client_version.clone()),
+                ("Origin", "https://teams.microsoft.com".to_string()),
+                ("Referer", "https://teams.microsoft.com/".to_string()),
+            ];
+            if with_mode {
+                h.push(("X-Ams-Post-Sharing-Mode", mode.to_string()));
+            }
+            Ok(h)
+        };
+        let create = json!({
+            "type": "pish/image",
+            "filename": file.name,
+            "sharingMode": mode,
+            "permissions": { chat: ["read"] },
+        });
+        let url = format!("{}/v1/objects/", live.ams_upload);
+        let call = Call {
+            agent: &self.api,
+            recorder: self.recorder.as_deref(),
+            operation: "create picture object",
+            method: "POST",
+            url: &url,
+            body: Some(&create),
+        };
+        let made = http::call_json(&call, &mut |renewed| headers(renewed, true))?;
+        let id = made["id"]
+            .as_str()
+            .filter(|id| is_ams_id(id))
+            .ok_or(Error::Unexpected {
+                operation: "create picture object",
+                detail: "no usable object id in the answer",
+            })?
+            .to_string();
+        let url = format!("{}/v1/objects/{id}/content/imgpsh", live.ams_upload);
+        let call = Call {
+            agent: &self.api,
+            recorder: self.recorder.as_deref(),
+            operation: "upload picture",
+            method: "PUT",
+            url: &url,
+            body: None,
+        };
+        http::call_bytes(
+            &call,
+            &file.bytes,
+            "application/octet-stream",
+            &mut |renewed| headers(renewed, false),
+        )?;
+        log::info!(
+            "uploaded a picture ({} bytes, {width}x{height}) as {}",
+            file.bytes.len(),
+            id_tag(&id)
+        );
+        Ok(AmsPicture { id, width, height })
+    }
+
+    /// Send `html` to `chat_id` with `pictures` (already uploaded) shown after the text and `files` (uploaded and
+    /// shared) attached.
+    fn send_content(
+        &self,
+        chat_id: &str,
+        html: &str,
+        mentions: &[OutMention],
+        reply_to: Option<&ReplyTarget>,
+        pictures: &[AmsPicture],
+        files: &[(files::DriveFile, Option<files::Share>)],
+    ) -> Result<Msg> {
+        let live = self.live(None).map_err(Error::not_sent)?;
+        let previews = files.iter().any(|(f, _)| f.preview_id().is_some());
+        if (!pictures.is_empty() || previews) && live.ams_view.is_empty() {
+            return Err(Error::not_sent(Error::Unsupported {
+                operation: "send picture",
+                detail: "the service named no media host to show pictures from",
+            }));
+        }
+        let (me, name) = self.auth.me();
+        let (mentioned, mention_json) = teams_mentions(html, mentions);
+        let mut content = match reply_to {
+            Some(target) => format!("{}{mentioned}", reply_quote_html(target)),
+            None => mentioned,
+        };
+        for p in pictures {
+            content.push_str(&p.html(&live.ams_view));
+        }
+        let mut body = message_body(chat_id, &me, &name, &content);
+        body["amsreferences"] = json!(
+            pictures
+                .iter()
+                .map(|p| p.id.as_str())
+                .chain(files.iter().filter_map(|(f, _)| f.preview_id()))
+                .collect::<Vec<_>>()
+        );
+        // `properties.qtdMsgs` — a second, structured reference to the quoted message alongside the blockquote's
+        // own, in the exact shape the real client's own capture had — is the part most likely doing the actual
+        // checking of a reply (see `message_properties`).
+        let mut properties =
+            message_properties(&mention_json.unwrap_or_else(|| "[]".to_string()), "");
+        if let Some(target) = reply_to {
+            properties["qtdMsgs"] = json!(qtd_msgs_json(target));
+        }
+        if !files.is_empty() {
+            let entries: Vec<Value> = files
+                .iter()
+                .map(|(f, share)| f.entry(share.as_ref(), &live.ams_view))
+                .collect();
+            properties["files"] = json!(Value::Array(entries).to_string());
+        }
+        body["properties"] = properties;
+        let url = format!(
+            "{}/v1/users/ME/conversations/{}/messages",
+            live.chat_base,
+            urlencode(chat_id)
+        );
+        let mut sent = self.send_message(&url, &body);
+        if self.is_fresh(chat_id)
+            && matches!(
+                &sent,
+                Err(Error::Status {
+                    status: 403 | 404,
+                    ..
+                })
+            )
+        {
+            // The first attempt was refused, so the message has not been sent; if creating the conversation fails in a
+            // way that says nothing about delivery, that is still true of the message.
+            self.create_one_on_one(&live, chat_id)
+                .map_err(Error::not_sent)?;
+            sent = self.send_message(&url, &body);
+        }
+        let v = sent?;
+        lock(&self.fresh).remove(chat_id);
+        let arrived = v["OriginalArrivalTime"]
+            .as_i64()
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let created = Utc
+            .timestamp_millis_opt(arrived)
+            .single()
+            .unwrap_or_else(Utc::now);
+        Ok(Msg {
+            id: arrived.to_string(),
+            created,
+            modified: created,
+            edited: None,
+            from_id: Some(me),
+            from_name: clean(&name),
+            system: false,
+            deleted: false,
+            html: true,
+            body: content,
+            subject: None,
+            attachments: files.iter().map(|(f, _)| f.attachment()).collect(),
+            reactions: Vec::new(),
+            mentions: mentions.iter().map(|m| m.user_id.clone()).collect(),
+            delivery: Delivery::Sent,
+            root_id: None,
+        })
+    }
+}
+
 impl Backend for TeamsBackend {
     fn label(&self) -> String {
         "Teams web API".into()
@@ -2274,73 +2570,62 @@ impl Backend for TeamsBackend {
         mentions: &[OutMention],
         reply_to: Option<&ReplyTarget>,
     ) -> Result<Msg> {
-        let live = self.live(None).map_err(Error::not_sent)?;
-        let (me, name) = self.auth.me();
-        let (mentioned, mention_json) = teams_mentions(html, mentions);
-        let content = match reply_to {
-            Some(target) => format!("{}{mentioned}", reply_quote_html(target)),
-            None => mentioned,
-        };
-        let mut body = message_body(chat_id, &me, &name, &content);
-        // `properties.qtdMsgs` — a second, structured reference to the quoted message alongside the blockquote's
-        // own, in the exact shape the real client's own capture had — is the part most likely doing the actual
-        // checking of a reply (see `message_properties`).
-        let mut properties =
-            message_properties(&mention_json.unwrap_or_else(|| "[]".to_string()), "");
-        if let Some(target) = reply_to {
-            properties["qtdMsgs"] = json!(qtd_msgs_json(target));
-        }
-        body["properties"] = properties;
-        let url = format!(
-            "{}/v1/users/ME/conversations/{}/messages",
-            live.chat_base,
-            urlencode(chat_id)
-        );
-        let mut sent = self.send_message(&url, &body);
-        if self.is_fresh(chat_id)
-            && matches!(
-                &sent,
-                Err(Error::Status {
-                    status: 403 | 404,
-                    ..
-                })
-            )
-        {
-            // The first attempt was refused, so the message has not been sent; if creating the conversation fails in a
-            // way that says nothing about delivery, that is still true of the message.
-            self.create_one_on_one(&live, chat_id)
-                .map_err(Error::not_sent)?;
-            sent = self.send_message(&url, &body);
-        }
-        let v = sent?;
-        lock(&self.fresh).remove(chat_id);
-        let arrived = v["OriginalArrivalTime"]
-            .as_i64()
-            .unwrap_or_else(|| Utc::now().timestamp_millis());
-        let created = Utc
-            .timestamp_millis_opt(arrived)
-            .single()
-            .unwrap_or_else(Utc::now);
-        Ok(Msg {
-            id: arrived.to_string(),
-            created,
-            modified: created,
-            edited: None,
-            from_id: Some(me),
-            from_name: clean(&name),
-            system: false,
-            deleted: false,
-            html: true,
-            body: content,
-            subject: None,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            mentions: mentions.iter().map(|m| m.user_id.clone()).collect(),
-            delivery: Delivery::Sent,
-            root_id: None,
-        })
+        self.send_content(chat_id, html, mentions, reply_to, &[], &[])
     }
 
+    fn uploads(&self) -> UploadSupport {
+        UploadSupport::new(true, true, files::MAX_FILE_UPLOAD)
+            .with_picture_limit(MAX_PICTURE_UPLOAD)
+    }
+
+    fn upload(&self, chat: &str, file: &OutgoingFile) -> Result<Uploaded> {
+        if file.inline {
+            let picture = self.upload_picture(chat, file)?;
+            return Ok(Uploaded::new(file.name.clone(), true, picture.reference()));
+        }
+        let uploaded = self.upload_file(chat, file)?;
+        Ok(Uploaded::new(
+            uploaded.name.clone(),
+            false,
+            uploaded.reference(),
+        ))
+    }
+
+    fn send_with_files(
+        &self,
+        chat_id: &str,
+        html: &str,
+        mentions: &[OutMention],
+        reply_to: Option<&ReplyTarget>,
+        files: &[Uploaded],
+    ) -> Result<Msg> {
+        // Every file is checked before anything is shared or sent: a message goes with all of them or not at all.
+        let unusable = |f: &Uploaded| Error::InvalidInput {
+            what: "uploaded file",
+            value: f.name.chars().take(40).collect(),
+        };
+        let mut pictures = Vec::new();
+        let mut attached = Vec::new();
+        for f in files {
+            if f.picture {
+                pictures.push(AmsPicture::from_reference(&f.reference).ok_or_else(|| unusable(f))?);
+            } else {
+                attached.push(
+                    files::DriveFile::from_reference(&f.reference).ok_or_else(|| unusable(f))?,
+                );
+            }
+        }
+        // The chat's people are given the files just before the message names them, as the web client does. A grant
+        // that fails means nothing was sent.
+        let shared = attached
+            .into_iter()
+            .map(|f| {
+                let share = self.share_file(chat_id, &f).map_err(Error::not_sent)?;
+                Ok((f, share))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.send_content(chat_id, html, mentions, reply_to, &pictures, &shared)
+    }
     fn can_quote_reply(&self) -> bool {
         true
     }
@@ -2641,6 +2926,15 @@ impl Backend for TeamsBackend {
         self.fetch_image_impl(url, true)
     }
 
+    fn can_download(&self) -> bool {
+        true
+    }
+
+    fn download(&self, url: &str, outside: bool) -> Result<crate::model::Download> {
+        let (from, authorization, allowed) = self.fetch_plan(url, outside)?;
+        http::download(&self.cdn, &from, &authorization, &allowed)
+    }
+
     fn take_warnings(&self) -> Vec<Error> {
         let mut warnings = self.auth.take_warnings();
         warnings.extend(
@@ -2754,6 +3048,8 @@ mod tests {
             chat_base: format!("{}/api/chatsvc/amer", server.origin()),
             mt_base: String::new(),
             csa_base: String::new(),
+            ams_upload: server.origin().to_string(),
+            ams_view: "https://us-api.asm.skype.com".into(),
         });
         // `send_message` wants its own, separately-scoped token; seeded here, like `live` above, so sending in a
         // test never needs a real OAuth round trip.
@@ -4553,13 +4849,13 @@ mod tests {
 
     #[test]
     fn a_sharepoint_attachment_with_no_tenant_id_is_refused() {
-        let server =
-            serve(vec![
-                Reply::status(200).json(
-                    &json!({ "@microsoft.graph.downloadUrl": "https://external.example/dl" })
-                        .to_string(),
-                ),
-            ]);
+        let no_tenant = || {
+            Reply::status(200).json(
+                &json!({ "@microsoft.graph.downloadUrl": "https://external.example/dl" })
+                    .to_string(),
+            )
+        };
+        let server = serve(vec![no_tenant(), no_tenant()]);
         let mut b = backend(&server);
         b.graph_base = server.origin().to_string();
         *lock(&b.graph) = Some(("graph-token".into(), now() + 3600));
@@ -4569,6 +4865,46 @@ mod tests {
             matches!(err, Error::UnverifiedContent { .. }),
             "missing tenant ID should be unverified: {err:?}"
         );
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "asked once more, for the tenant alone");
+        assert!(
+            seen[1].path.contains("select=sharepointIds"),
+            "{}",
+            seen[1].path
+        );
+    }
+
+    /// Graph leaves `sharepointIds` out unless it is selected: the plain answer has none, the selected one has it.
+    #[test]
+    fn a_tenant_only_in_the_selected_answer_still_lets_a_file_of_the_same_tenant_through() {
+        let server = serve(vec![
+            Reply::status(200)
+                .json(&json!({ "@microsoft.graph.downloadUrl": "{origin}/dl" }).to_string()),
+            Reply::status(200)
+                .json(&json!({ "sharepointIds": { "tenantId": "TEST-TENANT" } }).to_string()),
+            Reply::status(200).body("PK zip bytes"),
+        ]);
+        shares::allow_download_origin_for_tests(server.origin());
+        let mut b = backend(&server);
+        b.graph_base = server.origin().to_string();
+        *lock(&b.graph) = Some(("graph-token".into(), now() + 3600));
+        let got = b
+            .download(
+                "https://contoso-my.sharepoint.com/personal/sid/x.zip",
+                false,
+            )
+            .unwrap();
+        assert_eq!(got.bytes, b"PK zip bytes");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen[1].path.contains("select=sharepointIds"),
+            "{}",
+            seen[1].path
+        );
+        assert_eq!(seen[1].header("authorization"), Some("Bearer graph-token"));
+        assert_eq!(seen[2].path, "/dl");
+        assert!(seen[2].header("authorization").is_none());
     }
 
     /// Graph chooses the download URL and nothing checks it against a list, so it has to be what a public download
@@ -5069,6 +5405,162 @@ mod tests {
                 "{absent} should not be sent with the IC3 bearer"
             );
         }
+    }
+
+    fn png(width: u32, height: u32) -> Arc<Vec<u8>> {
+        let mut bytes = Vec::new();
+        image::RgbImage::new(width, height)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        Arc::new(bytes)
+    }
+
+    #[test]
+    fn a_pasted_picture_is_put_in_the_media_service_for_the_chat_and_sent_as_an_image_in_the_message()
+     {
+        let id = "0-wus-d10-0123abcd";
+        let server = serve(vec![
+            Reply::status(201).json(&format!(r#"{{"id":"{id}"}}"#)),
+            Reply::status(201).body(""),
+            Reply::status(201).json(r#"{"OriginalArrivalTime": 1793095260000}"#),
+        ]);
+        let b = backend(&server);
+        assert!(b.uploads().pictures && b.uploads().files);
+        let chat = "19:x@thread.v2";
+        let picture = OutgoingFile::new("shot.png".into(), Some("image/png".into()), png(3, 2))
+            .shown_inline();
+        let uploaded = b.upload(chat, &picture).unwrap();
+        assert!(uploaded.picture);
+        let sent = b
+            .send_with_files(
+                chat,
+                "<p>look</p>",
+                &[],
+                None,
+                std::slice::from_ref(&uploaded),
+            )
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3);
+
+        let (create, put, post) = (&seen[0], &seen[1], &seen[2]);
+        assert_eq!(
+            (create.method.as_str(), create.path.as_str()),
+            ("POST", "/v1/objects/")
+        );
+        assert_eq!(create.header("authorization"), Some("Bearer ic3-token"));
+        assert_eq!(create.header("x-ams-post-sharing-mode"), Some("Inline"));
+        for request in [create, put] {
+            let agent = request.header("user-agent").unwrap_or_default();
+            assert!(
+                agent.starts_with("Mozilla/5.0 ("),
+                "a browser's, not ours: {agent}"
+            );
+            assert_eq!(
+                request.header("x-ms-client-version"),
+                Some(DEFAULT_CLIENT_VERSION)
+            );
+            assert_eq!(
+                request.header("origin"),
+                Some("https://teams.microsoft.com")
+            );
+        }
+        assert!(create.header("authentication").is_none(), "no skypetoken");
+        let made: Value = serde_json::from_str(&create.body).unwrap();
+        assert_eq!(
+            made,
+            json!({ "type": "pish/image", "filename": "shot.png", "sharingMode": "Inline",
+                    "permissions": { chat: ["read"] } })
+        );
+        assert_eq!(
+            (put.method.as_str(), put.path.as_str()),
+            ("PUT", format!("/v1/objects/{id}/content/imgpsh").as_str())
+        );
+        assert_eq!(put.header("content-type"), Some("application/octet-stream"));
+        assert_eq!(put.header("authorization"), Some("Bearer ic3-token"));
+        // The test server keeps bodies as (lossy) text: the PNG signature shows the picture's own bytes were sent.
+        assert!(
+            put.body.starts_with("\u{fffd}PNG\r\n"),
+            "the picture's bytes, as they are"
+        );
+
+        let message: Value = serde_json::from_str(&post.body).unwrap();
+        let img = format!(
+            r#"<p><img src="https://us-api.asm.skype.com/v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" width="3" height="2" alt="image" id="{id}" itemid="{id}"></p>"#
+        );
+        assert_eq!(message["content"], format!("<p>look</p>{img}"));
+        assert_eq!(message["amsreferences"], json!([id]));
+        assert_eq!(sent.body, format!("<p>look</p>{img}"));
+    }
+
+    #[test]
+    fn what_is_not_a_picture_or_is_a_file_for_a_channel_is_refused_before_any_request() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        let chat = "19:x@thread.v2";
+        let named_png = OutgoingFile::new(
+            "shot.png".into(),
+            Some("image/png".into()),
+            Arc::new(b"<svg/>".to_vec()),
+        );
+        assert!(matches!(
+            b.upload(chat, &named_png.clone().shown_inline()),
+            Err(Error::InvalidInput {
+                what: "picture",
+                ..
+            })
+        ));
+        assert!(matches!(
+            b.upload(
+                "19:general@thread.tacv2",
+                &OutgoingFile::new("a.zip".into(), None, png(1, 1))
+            ),
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            b.upload(chat, &OutgoingFile::new("../a.zip".into(), None, png(1, 1))),
+            Err(Error::InvalidInput { .. })
+        ));
+        let forged = Uploaded::new("x".into(), true, "0-wus\"><script> 1 1".into());
+        assert!(matches!(
+            b.send_with_files(chat, "<p>x</p>", &[], None, &[forged]),
+            Err(Error::InvalidInput { .. })
+        ));
+        lock(&b.live).as_mut().unwrap().ams_upload = "https://media.example".into();
+        assert!(matches!(
+            b.upload(
+                chat,
+                &OutgoingFile::new("a.png".into(), None, png(1, 1)).shown_inline()
+            ),
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(server.seen().is_empty(), "nothing was sent anywhere");
+    }
+
+    #[test]
+    fn only_a_plain_media_origin_from_the_sign_in_answer_is_used() {
+        let host = |v: &str, allowed: fn(&str) -> bool| auth::ams_host(&json!(v), allowed);
+        assert_eq!(
+            host("https://us-prod.asyncgw.teams.microsoft.com/", trusted_url),
+            "https://us-prod.asyncgw.teams.microsoft.com"
+        );
+        assert_eq!(
+            host("https://us-api.asm.skype.com", is_media_url),
+            "https://us-api.asm.skype.com"
+        );
+        for bad in [
+            "https://us-api.asm.skype.com",
+            "http://us-prod.asyncgw.teams.microsoft.com",
+            "https://us-prod.asyncgw.teams.microsoft.com/v1",
+            "https://us-prod.asyncgw.teams.microsoft.com:8443",
+            "https://evil.example",
+        ] {
+            assert_eq!(host(bad, trusted_url), "", "{bad}");
+        }
+        assert_eq!(host("https://evil.example", is_media_url), "");
     }
 
     /// The IC3 bearer is a credential like the others: a chat service address that is not a Teams host gets nothing,

@@ -180,10 +180,30 @@ update it in the same change when the mechanism changes. Facts about the service
 - **Attachments.** `convert::is_image_attachment` judges from `Attachment::content_type`, deliberately "content type or
   file extension" (Graph says `image/png`, Teams web the bare `png`). A picture pasted into Teams is on the sender's
   OneDrive, where neither backend's bearer works: `shares.rs` resolves it through Graph's Shares API.
-- **Only pictures from the signed-in tenant are drawn automatically** (`sharepointIds.tenantId` against the session's
-  tenant; a missing id or mismatch is `Error::UnverifiedContent`); others show a placeholder and `Ctrl-L` / `L` loads
-  one explicitly (`App.explicit_loads`, `Backend::image_from_outside`). Failed pictures are retried on `:refresh`/F5,
-  not on a timer.
+- **Files are a backend capability**, phrased so another messaging service (Slack, Discord, IRC) can implement them.
+  - **Downloads.** `Backend::can_download` / `download(url, outside)` return a `Download`: the bytes as stored, with the
+    service's media type and `Content-Disposition` name, cleaned. They go through the same plan as pictures
+    (`TeamsBackend::fetch_plan`, `GraphBackend::fetch_with`: which address, which credential, which redirect hosts) and
+    `http::download` (`MAX_DOWNLOAD_BYTES`, `DOWNLOAD_TIMEOUT`); `http::fetch_image` is that fetch plus a decode.
+  - **Uploads.** The Teams web backend and the demo implement them; Graph does not. `uploads()` says what a backend
+    takes (`UploadSupport`: pictures, files and their size limits; none by default).
+    `upload(chat, &OutgoingFile)` returns an opaque `Uploaded` whose `reference` only that backend understands, and
+    `send_with_files` sends a message with them (with none it is `send`), so a backend could resend without uploading
+    again. The app does not: a send that fails before delivery gives back the paths, and the next send uploads anew,
+    leaving the earlier upload in OneDrive (a known limitation).
+  - **The app.** `app/saving.rs` (`Overlay::Files`: vim `s`, standard `Ctrl-S`, `:files`) saves to
+    `Desktop.downloads_dir` (`config::downloads_dir`; a scratch folder in tests) through `files.rs` (`safe_file_name`,
+    `with_extension_for`, `free_path`, `save_new`, which creates new and never writes over a file). It copies a picture
+    with `Clipboard::set_picture`, which, like reading, reaches only a clipboard in front of the person, and says when
+    vtteams runs remotely (`App::set_remote`). A file that fails the tenant check comes back as `Ev::DownloadOutside`
+    and reopens the list on that file (`FilesView::confirm`); only Enter or `c` pressed there fetches it with `outside`,
+    and closing the list grants nothing.
+- **Only pictures from the signed-in tenant are drawn automatically**, and only its files saved without asking:
+  `sharepointIds.tenantId` against the session's tenant. Graph returns `sharepointIds` only when selected, so a plain
+  driveItem without it is asked again through `shares::shared_driveitem_tenant_url` (`$select=sharepointIds`). A missing
+  id or a mismatch is `Error::UnverifiedContent`; such pictures show a placeholder and `Ctrl-L` / `L` loads one
+  explicitly (`App.explicit_loads`, `Backend::image_from_outside`). Failed pictures are retried on `:refresh`/F5, not on
+  a timer.
 - **A message sent again is shown once** (`TeamsBackend::without_resends`, before parsing, full and incremental): the
   same sender, `clientmessageid` and content is one message and the first copy is kept; a shared id with different
   words, or no id, is never dropped.
@@ -386,6 +406,52 @@ update it in the same change when the mechanism changes. Facts about the service
 - Each session owns its composer, transcript, prompt state and tool registry. A binding does not restrict account-level
   read tools. The bound chat is the open one, so it is read and marked read like any chat; one that is not open is
   polled quietly.
+- **Attachments** (`app/attachments.rs`, held per session in `AgentHost.attachments`; chips on the prompt box's bottom
+  border, `ui::attachment_chips`). Only while prompting, three ways in: a paste (terminal or Ctrl-V text) that
+  `attach::paths_in_paste` reads as existing files, Ctrl-V when the clipboard has no text but `Clipboard::attachable`
+  (`Attachable::Files` from `CF_HDROP`/a file manager, `Attachable::Png` re-encoded from `arboard`'s pixels), and Alt-V,
+  which only attaches. `Layered::attachable` reads only a clipboard in front of the person (never over SSH or through
+  OSC 52). A picture goes as an ACP `image` block only when the agent's initialize said `promptCapabilities.image`
+  (`AgentInfo::images`, `AgentHost.takes_pictures`), judged by its bytes (`attach::image_kind`), within
+  `MAX_PICTURE_BYTES` and `MAX_PICTURES_BYTES`; anything else is a `resource_link` with `attach::file_uri`. A screenshot
+  has no file, so an agent without pictures cannot have it. All of a paste or none, at most `MAX_ATTACHMENTS`; Backspace
+  in an empty prompt and `:detach` take them off; a refused prompt gives them back. The transcript shows the names after
+  a `📎`. Outbound frames have their own cap (`MAX_OUTBOUND_FRAME_BYTES`), larger than what is read from the agent.
+  `src/attach.rs` is pure and std-only and is shared with ai-core's AI shell: keep it so, and keep its tests the spec.
+- **Pictures and files in a message** use the same `Attached` chips, held per chat in `App.message_attachments`
+  (`box_attachments` gives the chips whichever the box is). A clipboard picture (`Attachable::Png`) when
+  `Backend::uploads().pictures`; a file (from `:attach`, a pasted path or `Attachable::Files`) when `uploads().files`;
+  neither in a channel or an edit (`message_takes_pictures` and `message_takes_files` say why not). A file is held as
+  its path (`Attached::path`, with `PromptAttachment::Link` for the chip) and checked for size when attached; its
+  bytes are read by `attachments::read_message_file` on the worker when the message is sent, so a file that has gone
+  or grown fails the send there. `send` takes them into `App.sending_attachments[local_id]` and runs uploads then
+  `send_with_files` on the background lane (several requests, each as large as a file). Each failure before the send
+  (reading, uploading, granting) is wrapped `Error::not_sent`, so it reads as a refusal: `Ev::Sent` restores the text
+  and, with it, the attachments (`restore_message_attachments`, only into an empty slot); an unconfirmed send drops
+  them. `OutgoingFile::inline` is the caller's choice (pasted picture versus attached file), never inferred from the
+  media type, because Teams sends a picture *file* as a file.
+  - The Teams web backend creates an AMS object on `regionGtms.amsV2` (`Live::ams_upload`, which must pass
+    `trusted_url`) with the IC3 bearer, puts the bytes with `http::call_bytes`, and writes the `<img>` with
+    `regionGtms.ams` (`Live::ams_view`, which must pass `is_media_url`) and `amsreferences`. `Uploaded::reference` is
+    `<id> <width> <height>`, the id held to letters, digits and hyphens because it goes into a URL and HTML. AMS refuses
+    a request that does not say which client it is, so both AMS calls send `X-Ms-Client-Version`, `Origin`, `Referer`
+    and `TeamsAuth::user_agent`: the signed-in browser's, which `browser::look` reads from the Teams page's
+    `navigator.userAgent` (`HeadlessChrome` made `Chrome`, anything not one line of printable ASCII in the Chromium
+    form dropped) and `adopt` stores with the session at every sign-in and renewal, else `FALLBACK_USER_AGENT`.
+  - A file (`teams/files.rs`): `onedrive_site` asks Graph for `/me/drive/root`'s `sharepointIds.siteUrl` once, and
+    `is_onedrive_site` holds it to `https://<x>-my.sharepoint.com/personal/<one segment>`; the SharePoint token
+    (`TeamsAuth::sharepoint_token`, scope `https://<host>/.default`) goes only there. `upload_file` gives a picture file
+    an `Attached` AMS preview (best effort), then `PUT`s the bytes into "Microsoft Teams Chat Files" with
+    `conflictBehavior=rename` on its own agent (`UPLOAD_TIMEOUT`, ten minutes). The answer becomes a `DriveFile`, kept
+    as the reference (`file:` and JSON) and checked again when it comes back. `send_with_files` checks every reference
+    first, then `share_file` grants the chat's other members (bots and the sender left out; none for notes to self)
+    and the entry goes into `properties.files` in the web client's shape. See "Sending pictures and files" in
+    `docs/teams-web-protocol.md`.
+  - Vim's `p` puts the editor's register, which follows the clipboard only while it holds text, so `on_key` sends
+    `p`/`P` with no clipboard text to `attach_from_clipboard` first. `:attach` reads its name with `attach::typed_path`
+    (relative to `Desktop::home_dir`, never the current folder), and `Tab` in either command line calls
+    `complete_command_line`, which completes with `attach::complete_path` over `list_folder` (at most 5000 entries).
+
 - **PROMPT or MESSAGE.** The editor is the assistant prompt only while `App::assistant_tab_active()` (the name is from
   the tab days: it means "prompting"). `boxes[chat_id]` parks the Teams text, edit, reply and channel subject while
   prompting, and each session's `composer` holds the prompt, so `Ctrl-G` swaps the two without losing either, and
@@ -513,10 +579,10 @@ update it in the same change when the mechanism changes. Facts about the service
   work at 8n for 32,000 characters). Measure with `cargo test --release editor_cost -- --ignored --nocapture`.- **Up and
   Down go by screen rows** (`ui::build_editor_rows` records what each drawn row shows, `view::RowSpan`;
   `App::move_editor_by_rows`), because the editor only knows text lines.
-- A paste is inserted as it is, with no auto-indent (`Editor::paste`). Ctrl-V asks the clipboard, falling back to the
-  last copy; `--dump` keeps the plain system clipboard so no escape sequence lands in the dump. The bottom row is a
-  permanent command panel (`:` or click) running `App::run_command`; the editor's own vim `:` line shows above the
-  hints.
+- A paste is inserted as it is, with no auto-indent (`Editor::paste`), unless it is files for a prompt (see
+  Attachments). Ctrl-V asks the clipboard for text, then (in a prompt) for files or a picture, falling back to the last
+  copy; `--dump` keeps the plain system clipboard so no escape sequence lands in the dump. The bottom row is a permanent
+  command panel (`:` or click) running `App::run_command`; the editor's own vim `:` line shows above the hints.
 - **Terminal title** (`title.rs`): on start `CSI 22;0t` pushes the old title on the terminal's own stack, then OSC 0
   sets "⌨ vtteams"; exit and the UI-thread panic hook pop it (the `title` setting turns it off). The old title is never
   read back.
@@ -549,8 +615,17 @@ update it in the same change when the mechanism changes. Facts about the service
   not bump `version` when it drops nothing.
 - **`--record-shapes DIR`** (or `VTTEAMS_RECORD_SHAPES`) writes one masked JSON file per API exchange: operation,
   method, host, masked path, query keys, status and the structure of request and response (letters and digits become
-  `a`/`A`/`9`, secret-looking keys redacted). Files are created new, never written through a link. Use it to check the
-  unverified assumptions below.
+  `a`/`A`/`9`, secret-looking keys redacted, HTML reduced to element and attribute names by `record::mask_html`). Files
+  are created new, never written through a link. Use it to check the unverified assumptions below.
+- **`vtteams record-web`** (`teams::record_web_traffic`, `teams/webrecord.rs`) records the Teams web app itself, to learn
+  a feature before building it. It launches the private profile visible (`Browser::launch`), connects to the browser's
+  own DevTools endpoint (`Cdp::send_raw`/`next_message`, which send without waiting and read events), and auto-attaches
+  with flattened sessions to every page, frame and worker, each paused (`waitForDebuggerOnStart`) until
+  `Network.enable` is on, then resumed; `setDiscoverTargets` catches service workers no auto-attach reaches, and a target
+  reached twice is detached. `Recording` is pure (DevTools messages in, commands out), so its tests feed it messages.
+  Only `XHR`, `Fetch` and `Other` over https, not telemetry, are kept; JSON response bodies up to 2 MB are read with
+  `Network.getResponseBody`; everything is masked before `ShapeRecorder::write`. A bearer's `aud`/`scp` are read from its
+  claims (`auth::jwt_claims`); its signature never is. Bounds: 5,000 exchanges, 2,000 open requests, two hours.
 - **`--log-headers <names>`** (or `VTTEAMS_LOG_HEADERS`) adds one `info` line per response with the selected
   **response** headers (`headerlog::HeaderLog`: comma list, `*` globs, `!name` excludes); it never reads request
   headers. A name that suggests a credential (`headerlog::WITHHELD`) is logged as `<withheld>` however it was selected;
@@ -645,6 +720,14 @@ The rules are in `AGENTS.md`; these are the details behind them.
 - Resolving a SharePoint/OneDrive attachment through a Graph sign-in and for another tenant's file (the Teams web path
   for one's own tenant is observed), and image fetch with `Authorization: skype_token` on `*.asm.skype.com` (the
   `asyncgw` host is observed).
+- Sending a pasted picture: a live send is accepted without `properties.blurHash`, but how other
+  clients show a picture without it, the media service's own size limit, and which of the client headers it requires
+  are not known.
+- Sending a file: nothing has been sent live yet. Whether the SharePoint token is issued for the OneDrive host, whether
+  Graph's `/me/drive/root` names the site on every tenant, and whether the grant and the `properties.files` entry are
+  accepted as built (`version: 2`, the `Attached` preview, `write`, `requireSignIn: true` with `sendInvitation: false`,
+  `SpecificPeople`, the `null` share with no grant)
+  all follow the captured requests but are unconfirmed.
 - Presence (shape, scope) and your own status (`forceavailability`, `endpoints`, `reportmyactivity`; visible to others,
   so compare with the real client's requests first). Push-based presence is not tried.
 - Message search: the URL and scope spelling a tenant accepts, whether the Substrate token carries the search scope, 1:1
@@ -672,8 +755,9 @@ The rules are in `AGENTS.md`; these are the details behind them.
 
 - Commercial cloud only (the `authz` host is hard-coded). The chat list is capped (Graph 100; Teams 300 by default, at
   most 500 because the service refuses 1000; favourites come on top).
-- Not implemented: delete (messages and posts), editing through Graph, channels through Graph, group-chat creation, file
-  upload, search across all chats, desktop notifications, avatars, an assistant conversation in the chat list, setting
+- Not implemented: delete (messages and posts), editing through Graph, channels through Graph, group-chat creation,
+  sending pictures and files through Graph or in channel posts (the Teams web backend sends both in chat messages),
+  files over 100 MB (one request each, read whole into memory), search across all chats, desktop notifications, avatars, an assistant conversation in the chat list, setting
   your own status message, work location. Graph cannot mark chats read, search within a chat or quote a reply.
 - Channels: no `@channel`/`@team` mentions, attachments or editing a reply; a person who has not posted in the loaded
   messages cannot be mention-completed there.

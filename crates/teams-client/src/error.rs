@@ -153,11 +153,12 @@ impl Error {
         }
     }
 
-    /// Mark a failure that happened *before* the request was written (renewing credentials, building headers): the
-    /// service never saw it, so it must not read as "may have been delivered". An error that already says the request
-    /// was not delivered (a refusal, an authentication failure) is returned as it was.
-    #[cfg(any(feature = "graph", feature = "teams"))]
-    pub(crate) fn not_sent(self) -> Self {
+    /// Mark a failure that happened *before* the request was written (renewing credentials, building headers, or
+    /// uploading a file for a message that was then not sent): the service never saw it, so it must not read as "may
+    /// have been delivered". An error that already says the request was not delivered (a refusal, an authentication
+    /// failure) is returned as it was.
+    #[must_use]
+    pub fn not_sent(self) -> Self {
         if self.delivery_unknown() {
             Self::NotSent(Box::new(self))
         } else {
