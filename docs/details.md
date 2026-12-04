@@ -379,6 +379,15 @@ requests termination of the browser children it owns without waiting for sign-in
 best effort: process creation already in progress cannot be cancelled and the operating system can reject termination,
 so a browser and its debugging port may remain open. Do not use Teams web sign-in on a shared computer.
 
+**Renewing in the background.** When Microsoft refuses the stored Teams sign-in (it lasts a day), vtteams opens its private
+browser profile headless and lets Teams' own single sign-on renew it. The whole attempt has 30 seconds, counted from its
+start and shared by everything it does: starting the browser, looking at the page, and trying each token found there against
+Microsoft (closing the browser afterwards takes at most 3 seconds more). It gives up sooner when it is clear it cannot work:
+when the page stays at the Microsoft sign-in page for six looks in a row (a second apart), and when every token the page holds
+has been refused and the page has not changed for 10 seconds. While it runs every request waits for it, and the bottom line
+says "Renewing the Teams sign-in in the background"; if it fails, the sign-in popup opens and F6 signs in again. After a
+failure the next background attempt waits 5 minutes. With `--log debug` the log says how long each part took.
+
 **If there is no credential store.** With `credentials = auto` (the default) or `keychain`, vtteams needs the store. If it
 cannot be used (a Linux server or container with no desktop session and so no Secret Service, a locked or missing keyring),
 vtteams **stops at start-up, saying what failed, and writes nothing**; it will not quietly fall back to readable text. You

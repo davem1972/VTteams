@@ -42,6 +42,46 @@ const SIGN_IN_HOSTS: [&str; 3] = [
 /// through it: it is waiting for a person. The number is a judgement (an SSO hop is quick), not a measured value.
 const SIGN_IN_PAGE_POLLS: u32 = 6;
 
+/// A silent browser whose Teams page has refused every refresh token it holds, and whose storage has not changed since
+/// for this long, is not renewing anything: Teams' single sign-on rewrites the MSAL cache within a few seconds of the
+/// page loading (seen live: about four), so waiting out the rest of the timeout would only delay saying so. A judgement,
+/// from one observed success.
+const QUIET_LIMIT: Duration = Duration::from_secs(10);
+
+/// What closing the browser may take after the wait: asking it to quit, then making sure it has. It is not part of the
+/// sign-in's own deadline, so a renewal that used all of its time still lets the browser flush the profile.
+const CLOSE_BUDGET: Duration = Duration::from_secs(3);
+
+/// The moment a whole sign-in has to be over by. Every step (the launch, each look at the page and its DevTools calls,
+/// each token tried) takes its own limit from what is left, so the steps cannot add up to more than the whole.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Deadline(Instant);
+
+impl Deadline {
+    /// `limit` from now.
+    pub(crate) fn after(limit: Duration) -> Self {
+        Self(Instant::now() + limit)
+    }
+
+    /// Whether it has passed.
+    pub(crate) fn passed(self) -> bool {
+        Instant::now() >= self.0
+    }
+
+    /// `limit`, or what is left when that is less. Never zero, which the socket calls refuse, so a step begun after the
+    /// deadline fails at once instead of not starting.
+    pub(crate) fn cap(self, limit: Duration) -> Duration {
+        limit
+            .min(self.0.saturating_duration_since(Instant::now()))
+            .max(Duration::from_millis(1))
+    }
+
+    /// `limit` from now, or this deadline when that is sooner.
+    fn within(self, limit: Duration) -> Instant {
+        (Instant::now() + limit).min(self.0)
+    }
+}
+
 /// Reads the page's `localStorage`, decrypting the entries MSAL.js v4 encrypts at rest, in the page itself with the
 /// browser's own WebCrypto. An encrypted entry is `{id, nonce, data}`; its key comes from the session cookie
 /// `msal.cache.encryption` (`{id, key}`, URL-encoded JSON): HKDF-SHA256 over that key with the entry's nonce as salt
@@ -178,31 +218,33 @@ fn connection(
 struct Cdp {
     ws: WebSocket<TcpStream>,
     next: u64,
+    /// Nothing done over this connection goes on past this.
+    by: Deadline,
 }
 
 impl Cdp {
-    fn open(port: u16, path: &str) -> Result<Self, BrowserError> {
+    fn open(port: u16, path: &str, by: Deadline) -> Result<Self, BrowserError> {
         let stream = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_secs(5),
+            by.cap(Duration::from_secs(5)),
         )
         .map_err(|e| connection("connect", e))?;
         // The sockets are plain blocking ones; a timeout keeps a wedged browser from hanging the caller.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(by.cap(Duration::from_secs(10))))
             .map_err(|e| connection("configure", e))?;
         stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
+            .set_write_timeout(Some(by.cap(Duration::from_secs(10))))
             .map_err(|e| connection("configure", e))?;
         let (ws, _) = tungstenite::client::client(format!("ws://127.0.0.1:{port}{path}"), stream)
             .map_err(|e| connection("handshake", e))?;
-        Ok(Self { ws, next: 0 })
+        Ok(Self { ws, next: 0, by })
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, BrowserError> {
         self.next += 1;
         let id = self.next;
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = self.by.within(CALL_DEADLINE);
         self.ws
             .send(Message::text(
                 json!({ "id": id, "method": method, "params": params }).to_string(),
@@ -218,6 +260,14 @@ impl Cdp {
                     ),
                 ));
             }
+            // Each read may wait only for what is left of the call.
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            self.ws
+                .get_ref()
+                .set_read_timeout(Some(left.min(Duration::from_secs(10))))
+                .map_err(|e| connection("configure", e))?;
             match self.ws.read().map_err(|e| connection("read", e))? {
                 Message::Text(t) => {
                     let v: Value =
@@ -413,24 +463,34 @@ pub(crate) struct Browser {
 impl Browser {
     /// Start the browser on the Teams web app with a persistent profile (so SSO survives between runs). A browser that
     /// exits at once is tried once more after a moment: one that was shutting down still held the profile.
-    pub(crate) fn launch(exe: &Path, profile: &Path, headless: bool) -> Result<Self, BrowserError> {
-        match Self::launch_once(exe, profile, headless) {
-            Err(BrowserError::ExitedAtOnce { .. }) => {
+    pub(crate) fn launch(
+        exe: &Path,
+        profile: &Path,
+        headless: bool,
+        by: Deadline,
+    ) -> Result<Self, BrowserError> {
+        match Self::launch_once(exe, profile, headless, by) {
+            Err(BrowserError::ExitedAtOnce { .. }) if !by.passed() => {
                 log::warn!("the browser exited at once; trying once more");
-                std::thread::sleep(Duration::from_secs(2));
-                Self::launch_once(exe, profile, headless)
+                std::thread::sleep(by.cap(Duration::from_secs(2)));
+                Self::launch_once(exe, profile, headless, by)
             }
             other => other,
         }
     }
 
-    fn launch_once(exe: &Path, profile: &Path, headless: bool) -> Result<Self, BrowserError> {
+    fn launch_once(
+        exe: &Path,
+        profile: &Path,
+        headless: bool,
+        by: Deadline,
+    ) -> Result<Self, BrowserError> {
         crate::store::create_private_dir(profile).map_err(|source| BrowserError::Profile {
             path: profile.to_path_buf(),
             source,
         })?;
         let port_file = profile.join("DevToolsActivePort");
-        close_leftover(profile);
+        close_leftover(profile, by);
         // What is left names a port nobody listens on, and would be trusted as the new browser's own if it stayed.
         if let Err(source) = std::fs::remove_file(&port_file)
             && source.kind() != std::io::ErrorKind::NotFound
@@ -470,7 +530,7 @@ impl Browser {
                     source,
                 })
         })?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = by.within(Duration::from_secs(20));
         while Instant::now() < deadline {
             match try_wait(&child) {
                 None => return Err(BrowserError::Closed),
@@ -503,21 +563,22 @@ impl Browser {
 
     /// One look at the browser: has it gone, is there still a window, and does a Teams page have anything to read.
     /// Callers poll.
-    pub(crate) fn poll(&mut self) -> Poll {
+    pub(crate) fn poll(&mut self, by: Deadline) -> Poll {
         if matches!(try_wait(&self.child), None | Some(Ok(Some(_)))) {
             return Poll::Exited;
         }
-        look(&self.agent, self.port, &self.last_counts)
+        look(&self.agent, self.port, &self.last_counts, by)
     }
 
-    /// Ask the browser to quit (so the profile is flushed to disk), then make sure it is gone.
+    /// Ask the browser to quit (so the profile is flushed to disk), then make sure it is gone: all within
+    /// [`CLOSE_BUDGET`], after which it is stopped.
     pub(crate) fn close(self) {
-        if let Ok(mut cdp) = Cdp::open(self.port, &self.browser_path) {
+        let by = Deadline::after(CLOSE_BUDGET);
+        if let Ok(mut cdp) = Cdp::open(self.port, &self.browser_path, by) {
             // The browser may drop the connection as it exits, so the answer is not interesting.
             let _ = cdp.call("Browser.close", json!({}));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
+        while !by.passed() {
             if matches!(try_wait(&self.child), None | Some(Ok(Some(_)))) {
                 return;
             }
@@ -553,10 +614,18 @@ pub(crate) enum Poll {
 }
 
 /// Look at the browser on `port`: its tabs (`/json/list`), then the `localStorage` of the first Teams page that has any.
-fn look(agent: &ureq::Agent, port: u16, last_counts: &Cell<Option<(usize, u64, u64)>>) -> Poll {
+fn look(
+    agent: &ureq::Agent,
+    port: u16,
+    last_counts: &Cell<Option<(usize, u64, u64)>>,
+    by: Deadline,
+) -> Poll {
     const MAX_DEVTOOLS_LIST_BYTES: u64 = 1024 * 1024;
     let Some(targets) = agent
         .get(&format!("http://127.0.0.1:{port}/json/list"))
+        .config()
+        .timeout_global(Some(by.cap(Duration::from_secs(5))))
+        .build()
         .call()
         .ok()
         .and_then(|mut resp| {
@@ -596,7 +665,7 @@ fn look(agent: &ureq::Agent, port: u16, last_counts: &Cell<Option<(usize, u64, u
         else {
             continue;
         };
-        let Ok(mut cdp) = Cdp::open(port, &path) else {
+        let Ok(mut cdp) = Cdp::open(port, &path, by) else {
             continue;
         };
         let Ok(r) = cdp.call(
@@ -642,25 +711,25 @@ fn look(agent: &ureq::Agent, port: u16, last_counts: &Cell<Option<(usize, u64, u
 /// running, and the browser carries on without it. It holds the profile, so the new one would exit at once ("profile in
 /// use"). Ask it to quit through the debugging port it wrote into the profile, and wait for it to go. Returns whether
 /// there was one to ask.
-fn close_leftover(profile: &Path) -> bool {
+fn close_leftover(profile: &Path, by: Deadline) -> bool {
     let Some((port, path)) = std::fs::read_to_string(profile.join("DevToolsActivePort"))
         .ok()
         .and_then(|t| parse_port_file(&t))
     else {
         return false;
     };
-    let Ok(mut cdp) = Cdp::open(port, &path) else {
+    let Ok(mut cdp) = Cdp::open(port, &path, by) else {
         return false; // nothing listens there any more
     };
     log::warn!("a browser from an earlier run is still open on the profile; asking it to quit");
     // It may drop the connection as it exits, so the answer is not interesting.
     let _ = cdp.call("Browser.close", json!({}));
     drop(cdp);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = by.within(Duration::from_secs(10));
     while Instant::now() < deadline {
         if TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(300),
+            by.cap(Duration::from_millis(300)),
         )
         .is_err()
         {
@@ -686,76 +755,131 @@ fn parse_port_file(text: &str) -> Option<(u16, String)> {
 /// browser that has only just started can show none for a moment; one whose last window was closed shows none for good.
 const NO_WINDOW_POLLS: u32 = 10;
 
-/// Poll every `every` until `ready` accepts a Teams page's localStorage, `timeout` passes
-/// ([`AuthError::TimedOut`]), or the browser is gone ([`BrowserError::Closed`]): it has exited, or has had no window
-/// for [`NO_WINDOW_POLLS`] polls in a row. Someone who closes the sign-in window is not left waiting out the timeout,
-/// with every other request failing meanwhile.
+/// Poll every `every` until `ready` accepts a Teams page's localStorage, `by` passes ([`AuthError::TimedOut`]), or the
+/// browser is gone ([`BrowserError::Closed`]): it has exited, or has had no window for [`NO_WINDOW_POLLS`] polls in a
+/// row. Someone who closes the sign-in window is not left waiting out the deadline, with every other request failing
+/// meanwhile.
 ///
-/// With `silent` set (nobody is there to type), a browser that stays at the Microsoft sign-in page for
-/// [`SIGN_IN_PAGE_POLLS`] polls in a row ends the wait with [`BrowserError::SignInPage`]: that page needs a person,
-/// and waiting out the timeout would only delay saying so.
+/// With `silent` set (nobody is there to type), two more things end the wait early, since waiting out the deadline
+/// would only delay saying that a person is needed: a browser that stays at the Microsoft sign-in page for
+/// [`SIGN_IN_PAGE_POLLS`] polls in a row ([`BrowserError::SignInPage`]), and a Teams page whose storage `ready` has
+/// refused and that has not changed for `quiet` ([`BrowserError::NoRenewal`]).
+///
+/// One debug line says how it went: how many looks, how long, the slowest look and the slowest check, and the outcome.
 fn wait_for_sign_in<T>(
-    timeout: Duration,
+    by: Deadline,
     every: Duration,
     silent: bool,
+    quiet: Duration,
     mut poll: impl FnMut() -> Poll,
     mut ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
 ) -> Result<T> {
-    let deadline = Instant::now() + timeout;
-    let mut without_window = 0;
-    let mut at_sign_in = 0;
-    while Instant::now() < deadline {
-        let looked = poll();
-        if matches!(looked, Poll::SignInPage) {
-            at_sign_in += 1;
-            if silent && at_sign_in >= SIGN_IN_PAGE_POLLS {
-                return Err(BrowserError::SignInPage.into());
-            }
-        } else {
-            at_sign_in = 0;
-        }
-        match looked {
-            Poll::Storage(origin, storage) => {
-                without_window = 0;
-                if let Some(found) = ready(&origin, &storage) {
-                    return Ok(found);
+    let started = Instant::now();
+    let (mut looks, mut slowest_look, mut slowest_check) = (0u32, Duration::ZERO, Duration::ZERO);
+    let result = (|| {
+        let mut without_window = 0;
+        let mut at_sign_in = 0;
+        // The storage `ready` last refused, and since when it has been just that.
+        let mut refused: Option<(Map<String, Value>, Instant)> = None;
+        while !by.passed() {
+            let began = Instant::now();
+            let looked = poll();
+            looks += 1;
+            slowest_look = slowest_look.max(began.elapsed());
+            if matches!(looked, Poll::SignInPage) {
+                at_sign_in += 1;
+                if silent && at_sign_in >= SIGN_IN_PAGE_POLLS {
+                    return Err(BrowserError::SignInPage.into());
                 }
+            } else {
+                at_sign_in = 0;
             }
-            Poll::Waiting | Poll::SignInPage => without_window = 0,
-            Poll::NoWindow => {
-                without_window += 1;
-                if without_window >= NO_WINDOW_POLLS {
-                    return Err(BrowserError::Closed.into());
+            match looked {
+                Poll::Storage(origin, storage) => {
+                    without_window = 0;
+                    let checking = Instant::now();
+                    let found = ready(&origin, &storage);
+                    slowest_check = slowest_check.max(checking.elapsed());
+                    if let Some(found) = found {
+                        return Ok(found);
+                    }
+                    match &refused {
+                        Some((same, since)) if *same == storage => {
+                            if silent && since.elapsed() >= quiet {
+                                return Err(BrowserError::NoRenewal.into());
+                            }
+                        }
+                        _ => refused = Some((storage, Instant::now())),
+                    }
                 }
+                Poll::Waiting | Poll::SignInPage => without_window = 0,
+                Poll::NoWindow => {
+                    without_window += 1;
+                    if without_window >= NO_WINDOW_POLLS {
+                        return Err(BrowserError::Closed.into());
+                    }
+                }
+                Poll::Exited => return Err(BrowserError::Closed.into()),
             }
-            Poll::Exited => return Err(BrowserError::Closed.into()),
+            if by.passed() {
+                break;
+            }
+            std::thread::sleep(by.cap(every));
         }
-        std::thread::sleep(every);
-    }
-    Err(Error::Auth(AuthError::TimedOut))
-}
-
-/// Run the browser until `ready` accepts the Teams page's localStorage (or `timeout` passes, or the browser is closed
-/// by whoever is signing in), then close it.
-pub(crate) fn capture<T>(
-    options: &BrowserOptions,
-    headless: bool,
-    timeout: Duration,
-    ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
-) -> Result<T> {
-    let exe = find_browser(options.executable.as_deref())?;
-    let mut browser = Browser::launch(&exe, &options.profile_dir, headless)?;
-    let result = wait_for_sign_in(
-        timeout,
-        Duration::from_secs(1),
-        headless,
-        || browser.poll(),
-        ready,
+        Err(Error::Auth(AuthError::TimedOut))
+    })();
+    log::debug!(
+        "browser sign-in: {looks} look(s) at the page in {} ms (the slowest {} ms, the slowest check of a token {} ms): {}",
+        started.elapsed().as_millis(),
+        slowest_look.as_millis(),
+        slowest_check.as_millis(),
+        match &result {
+            Ok(_) => "a working sign-in found".to_string(),
+            Err(e) => e.for_log().to_string(),
+        }
     );
-    browser.close();
     result
 }
 
+/// Run the browser until `ready` accepts the Teams page's localStorage (or `by` passes, or the browser is closed by
+/// whoever is signing in), then close it. Launching and waiting keep to `by`; closing takes at most [`CLOSE_BUDGET`]
+/// more. The time of each part is logged at debug, so a slow renewal says which part was slow.
+pub(crate) fn capture<T>(
+    options: &BrowserOptions,
+    headless: bool,
+    by: Deadline,
+    ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
+) -> Result<T> {
+    let exe = find_browser(options.executable.as_deref())?;
+    let started = Instant::now();
+    let mut browser =
+        Browser::launch(&exe, &options.profile_dir, headless, by).inspect_err(|_| {
+            log::debug!(
+                "browser sign-in: the browser did not start, after {} ms",
+                started.elapsed().as_millis()
+            );
+        })?;
+    log::debug!(
+        "browser sign-in: the browser was up after {} ms",
+        started.elapsed().as_millis()
+    );
+    let result = wait_for_sign_in(
+        by,
+        Duration::from_secs(1),
+        headless,
+        QUIET_LIMIT,
+        || browser.poll(by),
+        ready,
+    );
+    let closing = Instant::now();
+    browser.close();
+    log::debug!(
+        "browser sign-in: the browser closed in {} ms; {} ms in all",
+        closing.elapsed().as_millis(),
+        started.elapsed().as_millis()
+    );
+    result
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,7 +965,10 @@ mod tests {
         let (port, server) = leftover_browser();
         let profile =
             profile_with_port_file("leftover", &format!("{port}\n/devtools/browser/abc-123\n"));
-        assert!(close_leftover(&profile));
+        assert!(close_leftover(
+            &profile,
+            Deadline::after(Duration::from_secs(10))
+        ));
         assert_eq!(server.join().unwrap(), ["Browser.close"]);
     }
 
@@ -858,9 +985,15 @@ mod tests {
             "12345\n/somewhere/else\n".to_string(),
         ] {
             let profile = profile_with_port_file("nobody", &content);
-            assert!(!close_leftover(&profile), "{content:?}");
+            assert!(
+                !close_leftover(&profile, Deadline::after(Duration::from_secs(10))),
+                "{content:?}"
+            );
         }
-        assert!(!close_leftover(Path::new("no-such-profile-directory")));
+        assert!(!close_leftover(
+            Path::new("no-such-profile-directory"),
+            Deadline::after(Duration::from_secs(10))
+        ));
     }
 
     #[test]
@@ -1098,6 +1231,7 @@ mod tests {
             &http::local_agent(Duration::from_secs(5)),
             port,
             &Cell::new(None),
+            Deadline::after(Duration::from_secs(10)),
         )
     }
 
@@ -1164,9 +1298,10 @@ mod tests {
         ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
     ) -> Result<T> {
         wait_for_sign_in(
-            Duration::from_millis(timeout_ms),
+            Deadline::after(Duration::from_millis(timeout_ms)),
             Duration::from_millis(1),
             false,
+            Duration::from_millis(50),
             poll,
             ready,
         )
@@ -1178,9 +1313,10 @@ mod tests {
         ready: impl FnMut(&str, &Map<String, Value>) -> Option<T>,
     ) -> Result<T> {
         wait_for_sign_in(
-            Duration::from_millis(timeout_ms),
+            Deadline::after(Duration::from_millis(timeout_ms)),
             Duration::from_millis(1),
             true,
+            Duration::from_millis(50),
             poll,
             ready,
         )
@@ -1273,12 +1409,123 @@ mod tests {
         assert!(matches!(err, Error::Auth(AuthError::TimedOut)), "{err:?}");
     }
 
+    fn storage(entries: usize) -> Poll {
+        let map = (0..entries)
+            .map(|i| (format!("key{i}"), json!("value")))
+            .collect::<Map<String, Value>>();
+        Poll::Storage("https://teams.microsoft.com".into(), map)
+    }
+
+    #[test]
+    fn a_silent_page_whose_refused_storage_stays_the_same_is_given_up_on_before_the_deadline() {
+        let started = Instant::now();
+        // `quick_silent` waits 50 ms of quiet; the deadline is a minute.
+        let err = quick_silent(60_000, || storage(45), |_, _| None::<()>).unwrap_err();
+        assert!(
+            matches!(err, Error::Browser(BrowserError::NoRenewal)),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "did not wait out the minute"
+        );
+    }
+
+    #[test]
+    fn storage_that_keeps_changing_is_waited_for_and_a_visible_browser_is_never_given_up_on_for_quiet()
+     {
+        // Teams' single sign-on rewriting the cache: each look finds something new, then a token that works.
+        let mut looks = 0;
+        let found = quick_silent(
+            60_000,
+            || {
+                looks += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                storage(looks)
+            },
+            |_, s| (s.len() >= 6).then_some(s.len()),
+        )
+        .unwrap();
+        assert_eq!(
+            found, 6,
+            "quiet is counted from the last change, not the first look"
+        );
+        // A person may take a while to type: no quiet rule for a visible browser.
+        let err = quick(300, || storage(45), |_, _| None::<()>).unwrap_err();
+        assert!(matches!(err, Error::Auth(AuthError::TimedOut)), "{err:?}");
+    }
+
+    #[test]
+    fn a_deadline_caps_every_step_and_is_never_zero() {
+        let soon = Deadline::after(Duration::from_millis(200));
+        assert!(soon.cap(Duration::from_secs(5)) <= Duration::from_millis(200));
+        assert_eq!(
+            soon.cap(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        let gone = Deadline::after(Duration::ZERO);
+        assert!(gone.passed());
+        assert_eq!(gone.cap(Duration::from_secs(5)), Duration::from_millis(1));
+        assert!(gone.within(Duration::from_secs(5)) <= Instant::now());
+    }
+
+    #[test]
+    fn a_browser_that_accepts_and_never_answers_holds_a_look_only_until_the_deadline() {
+        // A listener that takes the connection and says nothing: the list request would wait its own 5 s.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(conn);
+        });
+        let started = Instant::now();
+        let looked = look(
+            &http::local_agent(Duration::from_secs(5)),
+            port,
+            &Cell::new(None),
+            Deadline::after(Duration::from_millis(300)),
+        );
+        assert!(matches!(looked, Poll::Waiting));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        held.join().unwrap();
+    }
+
+    #[test]
+    fn a_look_that_runs_past_the_deadline_ends_the_wait_without_another() {
+        let mut looks = 0;
+        let started = Instant::now();
+        let err = quick(
+            100,
+            || {
+                looks += 1;
+                std::thread::sleep(Duration::from_millis(150));
+                Poll::Waiting
+            },
+            |_, _| None::<()>,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Auth(AuthError::TimedOut)), "{err:?}");
+        assert_eq!(looks, 1, "no second look is begun after the deadline");
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
     #[test]
     fn a_stale_port_file_that_cannot_be_removed_is_an_error_not_trusted() {
         // A directory in the place of the file cannot be removed with `remove_file`.
         let profile = crate::testdir::TestDir::new("stale");
         std::fs::create_dir_all(profile.join("DevToolsActivePort")).unwrap();
-        let err = Browser::launch_once(Path::new("no-such-browser"), &profile, true).err();
+        let err = Browser::launch_once(
+            Path::new("no-such-browser"),
+            &profile,
+            true,
+            Deadline::after(Duration::from_secs(20)),
+        )
+        .err();
         assert!(matches!(err, Some(BrowserError::Profile { .. })), "{err:?}");
     }
 

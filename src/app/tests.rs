@@ -7019,6 +7019,8 @@ struct Lapsed {
     fetches: std::sync::atomic::AtomicUsize,
     /// The presence service refuses what it is asked (a tenant that does not grant its scope), whatever the sign-in.
     presence_refused: std::sync::atomic::AtomicBool,
+    /// The backend says it is renewing its sign-in by itself (a headless browser, for Teams web).
+    renewing: std::sync::atomic::AtomicBool,
 }
 
 impl Lapsed {
@@ -7030,6 +7032,7 @@ impl Lapsed {
             sign_in_works,
             fetches: std::sync::atomic::AtomicUsize::new(0),
             presence_refused: std::sync::atomic::AtomicBool::new(false),
+            renewing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -7062,6 +7065,9 @@ impl Lapsed {
 impl Backend for Lapsed {
     fn label(&self) -> String {
         self.inner.label()
+    }
+    fn renewing_sign_in(&self) -> bool {
+        self.renewing.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn me(&self) -> Result<Me, Error> {
         self.inner.me()
@@ -8020,6 +8026,39 @@ fn a_lost_sign_in_opens_a_popup_with_the_reason_that_can_be_copied_and_closed() 
         screen.contains("did not work") && screen.contains("The last attempt failed"),
         "{screen}"
     );
+}
+
+#[test]
+fn while_the_backend_renews_its_sign_in_the_footer_says_so_and_then_goes_back_to_normal() {
+    let backend = Lapsed::new(true, true);
+    let (mut app, _fakes) = lapsed_app_and_fakes(&backend);
+    pump(&mut app, |a| a.chats.loaded());
+    let quiet = crate::ui::render_to_string(&mut app, 140, 40);
+    assert!(!quiet.contains("Renewing the Teams sign-in"), "{quiet}");
+    backend
+        .renewing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let renewing = crate::ui::render_to_string(&mut app, 140, 40);
+    assert!(
+        renewing.contains("Renewing the Teams sign-in in the background"),
+        "{renewing}"
+    );
+    backend
+        .renewing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let after = crate::ui::render_to_string(&mut app, 140, 40);
+    assert!(!after.contains("Renewing the Teams sign-in"), "{after}");
+    // A sign-in that is gone says what to do instead: that message wins over this one.
+    let lapsed = Lapsed::new(true, true);
+    lapsed.lapse();
+    let (mut app, _fakes) = lapsed_app_and_fakes(&lapsed);
+    pump(&mut app, |a| matches!(a.sign_in, SignIn::Expired { .. }));
+    lapsed
+        .renewing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let gone = crate::ui::render_to_string(&mut app, 140, 40);
+    assert!(gone.contains("Press F6"), "{gone}");
+    assert!(!gone.contains("Renewing the Teams sign-in"), "{gone}");
 }
 
 #[test]

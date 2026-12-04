@@ -2223,6 +2223,12 @@ impl App {
         }
     }
 
+    /// Whether the backend is renewing its sign-in by itself just now: requests wait for it, so the footer says why
+    /// nothing is happening instead of leaving a quiet screen.
+    pub fn renewing_sign_in(&self) -> bool {
+        self.backend.renewing_sign_in()
+    }
+
     pub fn me_id(&self) -> &str {
         match &self.me {
             Some(me) => me.id.as_str(),

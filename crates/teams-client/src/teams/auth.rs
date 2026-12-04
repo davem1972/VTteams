@@ -11,7 +11,7 @@
 //! needed again. A failed silent renewal pauses further attempts for a while, so a persistent problem cannot launch a
 //! browser on every poll.
 
-use super::browser::{BrowserOptions, capture, find_browser};
+use super::browser::{BrowserOptions, Deadline, capture, find_browser};
 use crate::error::{AuthError, Error, Result, StoreError, is_grant_code};
 use crate::headerlog::HeaderLog;
 use crate::http::{self, Call};
@@ -342,7 +342,12 @@ pub fn sign_in(
 ) -> Result<TeamsSession> {
     find_browser(options.executable.as_deref())?;
     announce();
-    let session = capture(options, false, INTERACTIVE_TIMEOUT, session_from_storage)?;
+    let session = capture(
+        options,
+        false,
+        Deadline::after(INTERACTIVE_TIMEOUT),
+        session_from_storage,
+    )?;
     session.save(store)?;
     Ok(session)
 }
@@ -378,6 +383,8 @@ pub(crate) struct TeamsAuth {
     /// An interactive sign-in is open in the browser. Requests then fail at once instead of queueing behind it for
     /// up to thirty minutes.
     signing_in: AtomicBool,
+    /// A silent renewal is running in the headless browser just now (see [`Self::renewing_silently`]).
+    renewing_silently: AtomicBool,
     login_base: String,
     authz_url: String,
     recorder: Option<Arc<ShapeRecorder>>,
@@ -402,6 +409,7 @@ impl TeamsAuth {
             #[cfg(test)]
             recover_hook: Mutex::new(None),
             signing_in: AtomicBool::new(false),
+            renewing_silently: AtomicBool::new(false),
             login_base: LOGIN_BASE.to_string(),
             authz_url: AUTHZ_URL.to_string(),
             recorder: None,
@@ -573,6 +581,12 @@ impl TeamsAuth {
 
     /// Whether the main grant has been found dead and not renewed since: the sign-in is gone, whatever the cached
     /// access tokens still allow for a while. Credentials are then refused at once, so that the person is told.
+    /// Whether a silent renewal is running in the headless browser just now. Calls that need the main sign-in wait for
+    /// it (at most [`SILENT_TIMEOUT`] and the moment it takes to close the browser), so the app can say so meanwhile.
+    pub(crate) fn renewing_silently(&self) -> bool {
+        self.renewing_silently.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn sign_in_lost(&self) -> bool {
         lock(&self.refusals).contains_key(SPACES_SCOPE)
     }
@@ -697,12 +711,23 @@ impl TeamsAuth {
 
     /// Redeem the refresh token in `s` for an access token for `scope`. Stores nothing.
     fn exchange(&self, s: &Stored, scope: &str) -> Result<Grant> {
+        self.exchange_by(s, scope, None)
+    }
+
+    /// [`Self::exchange`], given up when `by` passes if it is given (a token tried inside a browser renewal, which has
+    /// one deadline for all it does).
+    fn exchange_by(&self, s: &Stored, scope: &str, by: Option<Deadline>) -> Result<Grant> {
         const OPERATION: &str = "renew Teams sign-in";
         let url = format!("{}/{}/oauth2/v2.0/token", self.login_base, s.tenant);
-        let mut resp = self
-            .agent
-            .post(&url)
-            .header("Origin", &s.origin)
+        let request = self.agent.post(&url).header("Origin", &s.origin);
+        let request = match by {
+            Some(by) => request
+                .config()
+                .timeout_global(Some(by.cap(AGENT_TIMEOUT)))
+                .build(),
+            None => request,
+        };
+        let mut resp = request
             .send_form([
                 ("grant_type", "refresh_token"),
                 ("client_id", s.client_id.as_str()),
@@ -834,13 +859,25 @@ impl TeamsAuth {
         if lock(&self.paused_until).is_some_and(|until| Instant::now() < until) {
             return Err(AuthError::RenewalPaused.into());
         }
+        /// Clears the flag however the renewal ends.
+        struct Renewing<'a>(&'a AtomicBool);
+        impl Drop for Renewing<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.renewing_silently.store(true, Ordering::SeqCst);
+        let _renewing = Renewing(&self.renewing_silently);
         #[cfg(test)]
         if let Some(hook) = lock(&self.recover_hook).as_ref() {
             return hook(self);
         }
         let mut dead = HashSet::from([lock(&self.session).0.refresh_token.clone()]);
-        let renewed = capture(&self.browser, true, SILENT_TIMEOUT, |origin, storage| {
-            self.working_session(&mut dead, origin, storage)
+        // One deadline for all of it: the launch, every look at the page and every token tried there take their time
+        // from what is left, so the parts cannot add up to more than the whole.
+        let by = Deadline::after(SILENT_TIMEOUT);
+        let renewed = capture(&self.browser, true, by, |origin, storage| {
+            self.working_session(&mut dead, origin, storage, by)
         })
         .and_then(|fresh| self.adopt(fresh));
         *lock(&self.paused_until) = renewed.is_err().then(|| Instant::now() + RENEWAL_PAUSE);
@@ -865,12 +902,10 @@ impl TeamsAuth {
         let _single_flight = lock(&self.renewing);
         find_browser(self.browser.executable.as_deref())?;
         let mut dead = HashSet::from([lock(&self.session).0.refresh_token.clone()]);
-        let fresh = capture(
-            &self.browser,
-            false,
-            INTERACTIVE_TIMEOUT,
-            |origin, storage| self.working_session(&mut dead, origin, storage),
-        )?;
+        let by = Deadline::after(INTERACTIVE_TIMEOUT);
+        let fresh = capture(&self.browser, false, by, |origin, storage| {
+            self.working_session(&mut dead, origin, storage, by)
+        })?;
         self.adopt(fresh)?;
         *lock(&self.paused_until) = None;
         Ok(())
@@ -885,6 +920,7 @@ impl TeamsAuth {
         dead: &mut HashSet<String>,
         origin: &str,
         storage: &Map<String, Value>,
+        by: Deadline,
     ) -> Option<TeamsSession> {
         let ours = lock(&self.session).0.oid.clone();
         for mut candidate in sessions_from_storage(origin, storage, Some(&ours)) {
@@ -894,7 +930,7 @@ impl TeamsAuth {
             if !ours.is_empty() && candidate.0.oid != ours {
                 continue;
             }
-            match self.exchange(&candidate.0, SPACES_SCOPE) {
+            match self.exchange_by(&candidate.0, SPACES_SCOPE, Some(by)) {
                 Ok(grant) => {
                     if let Some(rotated) = grant.rotated {
                         candidate.0.refresh_token = rotated;
@@ -1047,7 +1083,12 @@ mod tests {
         ls.insert("c".into(), entry(json!({"credentialType": "AccessToken", "secret": "at", "realm": "tid1", "homeAccountId": "oid-1.tid1"})));
         let mut dead = HashSet::new();
         let got = auth
-            .working_session(&mut dead, origin, &ls)
+            .working_session(
+                &mut dead,
+                origin,
+                &ls,
+                Deadline::after(Duration::from_secs(30)),
+            )
             .expect("the second token works");
         assert_eq!(got.0.refresh_token, "rotated-good");
         assert!(dead.contains("stale"));
@@ -1073,7 +1114,12 @@ mod tests {
         }
         ls.insert("c".into(), entry(json!({"credentialType": "AccessToken", "secret": "at", "realm": "tid1", "homeAccountId": "oid-1.tid1"})));
         let mut dead = HashSet::new();
-        let result = auth.working_session(&mut dead, origin, &ls);
+        let result = auth.working_session(
+            &mut dead,
+            origin,
+            &ls,
+            Deadline::after(Duration::from_secs(30)),
+        );
         assert!(
             result.is_none(),
             "another account's session must not be returned"
@@ -1116,36 +1162,66 @@ mod tests {
         let mut dead = HashSet::from(["ours".to_string()]);
         // Our own (rotated) token is never tried again: no request.
         assert!(
-            auth.working_session(&mut dead, origin, &cache_with("ours"))
-                .is_none()
+            auth.working_session(
+                &mut dead,
+                origin,
+                &cache_with("ours"),
+                Deadline::after(Duration::from_secs(30))
+            )
+            .is_none()
         );
         assert!(server.seen().is_empty());
         // The page's old token differs from ours but Entra refuses it: not a renewal, and not tried a second time.
         assert!(
-            auth.working_session(&mut dead, origin, &cache_with("page-old"))
-                .is_none()
+            auth.working_session(
+                &mut dead,
+                origin,
+                &cache_with("page-old"),
+                Deadline::after(Duration::from_secs(30))
+            )
+            .is_none()
         );
         assert!(
-            auth.working_session(&mut dead, origin, &cache_with("page-old"))
-                .is_none()
+            auth.working_session(
+                &mut dead,
+                origin,
+                &cache_with("page-old"),
+                Deadline::after(Duration::from_secs(30))
+            )
+            .is_none()
         );
         assert_eq!(server.seen().len(), 1);
         assert!(dead.contains("page-old"));
         // The token Teams stored after signing in again works, and the session carries the rotated one.
         let renewed = auth
-            .working_session(&mut dead, origin, &cache_with("page-new"))
+            .working_session(
+                &mut dead,
+                origin,
+                &cache_with("page-new"),
+                Deadline::after(Duration::from_secs(30)),
+            )
             .unwrap();
         assert_eq!(renewed.0.refresh_token, "rotated-fresh");
         assert!(server.seen()[1].body.contains("refresh_token=page-new"));
         // A failure that says nothing about the token (here a 503) is "not yet", and the token is tried again.
         assert!(
-            auth.working_session(&mut dead, origin, &cache_with("page-newer"))
-                .is_none()
+            auth.working_session(
+                &mut dead,
+                origin,
+                &cache_with("page-newer"),
+                Deadline::after(Duration::from_secs(30))
+            )
+            .is_none()
         );
         assert!(!dead.contains("page-newer"));
         assert!(
-            auth.working_session(&mut dead, origin, &Map::new())
-                .is_none()
+            auth.working_session(
+                &mut dead,
+                origin,
+                &Map::new(),
+                Deadline::after(Duration::from_secs(30))
+            )
+            .is_none()
         );
     }
     #[test]
@@ -1641,6 +1717,23 @@ mod tests {
         );
         let refusals = lock(&auth.refusals);
         assert!(refusals.contains_key(PRESENCE_SCOPE) && !refusals.contains_key(SPACES_SCOPE));
+    }
+
+    /// While the browser renewal runs the auth says so, and says so no longer once it is over, however it ended.
+    #[test]
+    fn a_silent_renewal_is_reported_while_it_runs_and_not_after() {
+        let server = serve(vec![dead_grant(), dead_grant()]);
+        let auth = auth_against(&server, Arc::new(MemoryStore::new()));
+        let seen = Arc::new(AtomicBool::new(false));
+        let during = seen.clone();
+        *lock(&auth.recover_hook) = Some(Box::new(move |a: &TeamsAuth| {
+            during.store(a.renewing_silently(), Ordering::SeqCst);
+            Err(AuthError::TimedOut.into())
+        }));
+        assert!(!auth.renewing_silently());
+        assert!(auth.token(SPACES_SCOPE).is_err(), "the renewal failed");
+        assert!(seen.load(Ordering::SeqCst), "said while it ran");
+        assert!(!auth.renewing_silently(), "and not after");
     }
 
     /// First evidence of a dead grant, on a side scope: renew the sign-in now, through the browser profile, and when

@@ -2554,6 +2554,19 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, g: &Geometry) {
             ))),
             top,
         );
+    } else if app.renewing_sign_in() {
+        // Every request waits for it, so say so rather than leave a screen that looks stuck.
+        let spinner = SPINNER[(app.tick / 2) % SPINNER.len()];
+        let text = format!(
+            " {spinner} Renewing the Teams sign-in in the background; it takes up to half a minute. What you are typing is kept."
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&text, top.width as usize),
+                Style::new().fg(WARN),
+            ))),
+            top,
+        );
     } else if let Some((msg, _, err)) = &app.status {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(

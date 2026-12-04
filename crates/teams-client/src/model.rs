@@ -1018,6 +1018,13 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether the backend is renewing its sign-in by itself just now (Teams web: a headless browser on the private
+    /// profile). Calls that need the sign-in wait for it, so a caller can say why nothing is happening. The default is
+    /// never.
+    fn renewing_sign_in(&self) -> bool {
+        false
+    }
+
     /// Sign in again, in a browser window, and wait for it to finish (up to thirty minutes), for a sign-in that has
     /// expired and could not be renewed silently. Calls made meanwhile fail at once, and work normally afterwards.
     /// The same person must sign in.

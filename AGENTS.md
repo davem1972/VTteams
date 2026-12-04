@@ -351,10 +351,18 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
 - **Teams web.** Only the refresh token and identity are persisted. On a grant refusal for the spaces scope `TeamsAuth::token`
   calls `recover` (headless browser on the private profile; `working_session` redeems every refresh token in the page's cache
   issued to the Teams client id, the signed-in account's first, remembering refused ones in a `dead` set). A failed renewal
-  pauses silent renewals (`RENEWAL_PAUSE`). The silent wait (`SILENT_TIMEOUT`) fails early with `BrowserError::SignInPage` when the
-  headless browser stays at the Microsoft sign-in page for `SIGN_IN_PAGE_POLLS` polls in a row: only a person can finish that
-  page. Single sign-on hops pass through it faster. The visible browser never gives up this way. The count is a judgement,
-  not measured.
+  pauses silent renewals (`RENEWAL_PAUSE`). **One deadline for the whole renewal** (`browser::Deadline`, `SILENT_TIMEOUT`
+  from the start of `recover`): the launch, every look at the page (the tab list, the DevTools connection and each read)
+  and every token tried against Entra (`exchange_by`) take their limit from what is left (`Deadline::cap`/`within`), so the
+  parts cannot add up to more than the whole; closing the browser afterwards has its own `CLOSE_BUDGET`. A new step's
+  timeout must come from the deadline too. The silent wait fails early with `BrowserError::SignInPage` when the headless
+  browser stays at the Microsoft sign-in page for `SIGN_IN_PAGE_POLLS` polls in a row, and with `BrowserError::NoRenewal`
+  when the page's storage has been refused and has not changed for `QUIET_LIMIT`: only a person can fix either. Single
+  sign-on hops pass through the page faster, and single sign-on rewrites the storage within seconds. The visible browser
+  never gives up these ways. Both numbers are judgements (the quiet one from one observed success, about four seconds).
+  `TeamsAuth::renewing_silently` (through `Backend::renewing_sign_in`) is true while it runs and the footer says so
+  (`ui::draw_footer`), since every call waits for it. `capture` and `wait_for_sign_in` log the time of each part at debug
+  (launch, looks with the slowest look and token check, close), never content.
 - **A refusal for any other scope** goes through `token_locked`: ask the main scope at once. Fine: only that scope is
   withheld and the app shows it as a side call. Refused too: renew now, ask again, and on failure mark the sign-in lost
   (`sign_in_lost`) so `TeamsBackend::live` fails as `AuthError::Expired` at the next poll. Refusals are remembered per scope

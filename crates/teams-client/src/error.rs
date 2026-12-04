@@ -476,6 +476,11 @@ pub enum BrowserError {
     #[error("the browser profile is at the Microsoft sign-in page; signing in needs a person")]
     SignInPage,
 
+    /// A silent (headless) browser's Teams page refused every sign-in it held and did not renew it, so waiting longer
+    /// cannot succeed.
+    #[error("Teams in the browser profile did not renew its sign-in; signing in needs a person")]
+    NoRenewal,
+
     /// The profile directory could not be created, or a file in it that must go before a launch could not be removed.
     #[error("cannot prepare the browser profile at {}: {source}", path.display())]
     Profile {

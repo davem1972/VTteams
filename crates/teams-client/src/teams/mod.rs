@@ -2477,6 +2477,10 @@ impl Backend for TeamsBackend {
         true
     }
 
+    fn renewing_sign_in(&self) -> bool {
+        self.auth.renewing_silently()
+    }
+
     fn sign_in_again(&self) -> Result<()> {
         self.auth.reauthenticate()?;
         // What was cached was made with the old sign-in.

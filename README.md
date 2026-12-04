@@ -188,7 +188,7 @@ VTteams polls: the open chat every few seconds while you are using it, less ofte
 
 ### When the Teams sign-in expires
 
-A Teams web sign-in lasts one day, and Microsoft does not let that be extended. VTteams renews it in the background through its private browser profile, without bothering you. If that cannot be done, it stops fetching and a popup says what Microsoft answered; **F6** (or **Enter** in the popup, or `:signin`) opens a browser window to sign in again, and whatever you were typing is kept. Graph sign-ins last much longer.
+A Teams web sign-in lasts one day, and Microsoft does not let that be extended. VTteams renews it in the background through its private browser profile, without bothering you; while it does, the bottom line says so (it takes up to half a minute). If that cannot be done, it stops fetching and a popup says what Microsoft answered; **F6** (or **Enter** in the popup, or `:signin`) opens a browser window to sign in again, and whatever you were typing is kept. Graph sign-ins last much longer.
 
 ### Assistant
 
