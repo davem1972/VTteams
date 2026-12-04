@@ -63,7 +63,7 @@ The Teams connectivity lives in its own crate, [`crates/teams-client`](crates/te
 
 ## Status
 
-VTteams is early software. `AGENTS.md` lists what has not yet been verified against a live service or real terminal, and what rests on tests and the documented behaviour only; the short version:
+VTteams is early software. [docs/internals.md](docs/internals.md#not-verified-against-a-live-service-or-real-terminal) lists what has not yet been verified against a live service or real terminal, and what rests on tests and the documented behaviour only; the short version:
 
 | | Tried against a real tenant |
 |---|---|
@@ -371,7 +371,7 @@ The tests cover both editors (standard and vim), HTML/Markdown conversion in bot
 
 Dependencies track the latest releases. The one git-hosted dependency is the tree-sitter based syntax highlighter ([hkimura-intersys/syntax-color-objectscript](https://github.com/hkimura-intersys/syntax-color-objectscript), MIT), pinned to a tag in `Cargo.toml`; building needs it to be reachable on GitHub (`Cargo.lock` pins the exact commit).
 
-`AGENTS.md` describes the code map, conventions, design decisions, and what is and is not verified. `docs/teams-web-protocol.md` records what we have learned about the (unofficial) Teams web API and how each fact was checked.
+`AGENTS.md` has the rules for changing VTteams, the code map and the design decisions. `docs/internals.md` explains how each feature works and lists what is not yet verified. `docs/teams-web-protocol.md` records what we have learned about the (unofficial) Teams web API, and marks what has not been observed.
 
 ## Contributing and security
 

@@ -40,7 +40,7 @@ one scope (chat service aggregator, Substrate, presence, Graph) rejects that sco
 expired grant is rejected. So a refusal for a scope other than the main (spaces) one cannot be read as "the sign-in is
 dead" on its own: asking the main scope tells the two apart (fine: only that scope is withheld; refused too: the grant is
 dead). Recovering through the browser cannot fix a scope that was never granted. What the application does about it is in
-`AGENTS.md`, "Sign-in and renewal".
+`docs/internals.md`, "Sign-in and renewal".
 
 ### Device-code sign-in works only where the tenant allows it
 
@@ -157,7 +157,7 @@ messages and out-of-office notes below. What other open-source clients do:
     is off, and the exact conditions under which it is shown. vtteams asks for the people of the open 1:1, group or meeting
     chat (at most 40) and shows what the answer holds for them. Nothing in the answer says the service withheld a note.
 - What vtteams does with it: `TeamsBackend::presence`, `set_status`, `report_activity`, `app/presence.rs`,
-  `app/status.rs`; see `AGENTS.md`, "Presence and your own status".
+  `app/status.rs`; see `docs/internals.md`, "Presence and your own status".
 
 ### Some setups encrypt the MSAL cache in `localStorage`
 
@@ -223,7 +223,7 @@ every other chat request uses; this is a different, older API on a different hos
    from another Teams client), each acked with `3:::{"id":<n>,"status":200,"body":""}`. The push carries the event as it
    happens; no polling is involved.
 
-This is implemented in `teams/trouter.rs` (`AGENTS.md`, "Push (Trouter)"). The `messaging` request's own JSON is a small
+This is implemented in `teams/trouter.rs` (`docs/internals.md`, "Push (Trouter)"). The `messaging` request's own JSON is a small
 REST-request envelope, not the message shape directly:
 ```
 {"id": <n>, "method": "...", "url": "/v4/f/<sr>/messaging", "headers": {...}, "body": "<json string>"}

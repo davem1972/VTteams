@@ -664,7 +664,7 @@ pub struct App {
     ctrl_w: bool,
     /// The message being edited, if one is.
     editing: Option<Editing>,
-    /// The message the next one sent will quote, if any (see `AGENTS.md`, "Messages, mentions and replies").
+    /// The message the next one sent will quote, if any (see `docs/internals.md`, "Messages, mentions and replies").
     replying: Option<Replying>,
     /// The title the next post to a channel will have, set with `:subject` (see `app/post.rs`).
     subject: Option<String>,

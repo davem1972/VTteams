@@ -1040,7 +1040,7 @@ pub(super) fn teams_mentions(html: &str, mentions: &[OutMention]) -> (String, Op
     (out, Some(Value::Array(list).to_string()))
 }
 
-/// Teams' own reply-quote markup (see `AGENTS.md`, "Messages, mentions and replies") to prepend to a sent message's
+/// Teams' own reply-quote markup (see `docs/internals.md`, "Messages, mentions and replies") to prepend to a sent message's
 /// content: a `<blockquote>` naming the quoted sender and the quoted time, in the exact shape `convert::quote_time`
 /// (the reading side) expects back. `target`'s `from_name` and `preview` are free text, not markup, so they are
 /// escaped here rather than trusted as HTML.

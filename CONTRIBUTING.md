@@ -62,7 +62,7 @@ target (for `ring`), and so does the application (for the syntax grammars), so t
 
 ## How the code is organised
 
-`AGENTS.md` has the code map, the conventions, the design decisions, and what is still unverified. The short version:
+`AGENTS.md` has the rules, the code map and the design decisions; `docs/internals.md` explains how each feature works and lists what is still unverified. The short version:
 
 - `crates/teams-client` is the library that talks to Microsoft. It takes no settings from the environment, picks no
   path and never prints (browser discovery for the sign-in consults `PATH` and the standard install folders). The
@@ -108,7 +108,7 @@ For a security problem, follow `SECURITY.md` instead of opening a public issue.
 
 - Keep a change focused, and explain what it does and why.
 - Make sure the checks above pass.
-- Update `README.md`, `AGENTS.md` or the crate README if behaviour or conventions change.
+- Update `README.md` and `docs/details.md` if behaviour changes, `docs/internals.md` if a mechanism changes, `AGENTS.md` if a rule or decision changes, and the crate README if its API does.
 
 ## License
 

@@ -1,5 +1,5 @@
 //! Replying to a message: `r` / `Ctrl-R` marks which message the next one sent will quote. vtteams never builds
-//! the quote text itself — it only hands the backend enough about the quoted message (see `AGENTS.md`, "Messages, mentions and replies") for the backend
+//! the quote text itself — it only hands the backend enough about the quoted message (see `docs/internals.md`, "Messages, mentions and replies") for the backend
 //! to format its own wire markup with it, the same way `OutMention` lets a
 //! backend format its own mention markup. In a channel a reply is a message in a post's thread instead: the target is the
 //! post (`ReplyTarget::id` is the post's id, never a reply's), and nothing is quoted.

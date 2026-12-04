@@ -100,7 +100,7 @@ fn read_back(html: &str, mentions: &[OutMention]) -> String {
     out
 }
 
-/// Teams' own reply-quote markup (see `AGENTS.md`, "Messages, mentions and replies"), built by hand the same way the
+/// Teams' own reply-quote markup (see `docs/internals.md`, "Messages, mentions and replies"), built by hand the same way the
 /// rest of this file's canned messages are, so `--demo` exercises a real reply end to end.
 fn reply_quote_html(target: &ReplyTarget) -> String {
     let id = escape_html(&target.id);

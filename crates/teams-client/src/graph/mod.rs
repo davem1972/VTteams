@@ -619,7 +619,7 @@ impl Backend for GraphBackend {
         chat_id: &str,
         html: &str,
         mentions: &[OutMention],
-        // Not implemented: Graph's own reply microformat has not been verified live (see `AGENTS.md`, "Not verified against a live service or real terminal").
+        // Not implemented: Graph's own reply microformat has not been verified live (see `docs/internals.md`, "Not verified against a live service or real terminal").
         // Sending the message without a quote, rather than refusing, keeps a reply usable on this backend.
         _reply_to: Option<&ReplyTarget>,
     ) -> Result<Msg> {

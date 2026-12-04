@@ -45,7 +45,7 @@ const GRAPH_SCOPE: &str = "https://graph.microsoft.com/.default offline_access";
 /// The resource the real Teams web client's own chat-sending calls are scoped to (confirmed live, 2026-11-06, from
 /// its own captured request). Its token carries `given_name`/`family_name` claims that [`SPACES_SCOPE`]'s does
 /// not; the server stamps those onto a message sent with it, which turned out to be what the real client checks
-/// to show a reply's quote as verified rather than flagging it (see `AGENTS.md`, "Messages, mentions and replies" and
+/// to show a reply's quote as verified rather than flagging it (see `docs/internals.md`, "Messages, mentions and replies" and
 /// `docs/teams-web-protocol.md`'s "Reply-quote verification").
 const IC3_SCOPE: &str = "https://ic3.teams.office.com/.default offline_access";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com";
