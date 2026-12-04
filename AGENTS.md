@@ -328,7 +328,9 @@ messages cannot forget to invalidate the transcript, request flags cannot overla
   `~/.config/vtteams`; never the current directory), with `images/` and `vtteams.log`; the start-up cache lives in the
   non-roaming `config::cache_dir` (`%LOCALAPPDATA%\vtteams\cache`, `~/Library/Caches/vtteams`, `$XDG_CACHE_HOME`).
   `vtteams logout` (`config::forget_all`) deletes credentials, browser profile, cache and key and reports every failure.
-- **Windows.** No `unsafe` anywhere, so no `SetConsoleMode`: a paste arrives as key events (`paste::Coalescer`; delete
+- **Windows.** The ACP child is started with a console of its own and no window (`agent/guard.rs`, `CREATE_NO_WINDOW`):
+  sharing ours let Claude Code's own name, `claude`, become the console's title and so the Windows Terminal tab's, and
+  would let anything it starts change our console modes or receive our Ctrl-C. No `unsafe` anywhere, so no `SetConsoleMode`: a paste arrives as key events (`paste::Coalescer`; delete
   `paste.rs` if crossterm ever delivers `Event::Paste` there) and terminal replies as key events with the ESC lost
   (`probe::bytes_from_keys` puts it back; it and its helpers are compiled for Windows and for tests only, so a Linux build has no unused code). Mouse capture is on, so terminal text selection needs Shift. The wheel (and a trackpad's two-finger slide) moves the view, never the selection: `wheel_list` scrolls the chat or teams list and `View.list_wheeled`/`team_wheeled` stop `ui::prepare` pulling it back to the selection until the selection moves; `wheel_transcript` scrolls the conversation, follows again at the bottom and loads older messages at the top.
 

@@ -6,6 +6,11 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// `CREATE_NO_WINDOW` (Win32 process creation flag): the child gets a console of its own that has no window, instead of
+/// sharing vtteams's.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// The three child pipes, each moved to an independent I/O task.
 pub(crate) struct ProcessPipes {
     pub(crate) stdin: ChildStdin,
@@ -42,6 +47,15 @@ impl AgentGuard {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+        }
+        // A console program started from vtteams would share its console, so whatever the agent or anything it starts
+        // does to "the console" lands on vtteams: Claude Code names itself `claude`, which on Windows sets the console's
+        // title, and Windows Terminal shows that as the tab's. A console of its own, with no window, keeps all of that
+        // (the title, console modes, Ctrl-C) off ours; its standard streams are the pipes either way.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         let child = command.spawn().map_err(|source| AgentError::Io {
             operation: IoOperation::Spawn,
