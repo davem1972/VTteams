@@ -312,6 +312,10 @@ struct Term {
     sync: bool,
     /// Updates begun inside one, or ended outside one.
     misuse: usize,
+    /// Whether U+FE0F after a one-cell character makes it two cells wide, as it does in a terminal that draws emoji
+    /// presentation sequences (the others leave it zero-width). Writing over half of a wide character then clears the
+    /// other half, as such a terminal does.
+    vs16_wide: bool,
 }
 
 impl Term {
@@ -329,6 +333,15 @@ impl Term {
             shape: None,
             sync: false,
             misuse: 0,
+            vs16_wide: false,
+        }
+    }
+
+    /// A terminal that makes an emoji presentation sequence two cells wide.
+    fn honouring_vs16(width: u16, height: u16) -> Self {
+        Self {
+            vs16_wide: true,
+            ..Self::new(width, height)
         }
     }
 
@@ -497,12 +510,37 @@ impl Term {
                 at -= 1;
             }
             self.cells[at].text.push(c);
+            if self.vs16_wide
+                && c == '\u{FE0F}'
+                && self.x < self.width
+                && self.cells[at].text.chars().count() == 2
+            {
+                // The base character was one cell wide and is now two: the cell after it belongs to it.
+                self.cells[self.y * self.width + self.x] = Glyph {
+                    text: String::new(),
+                    pen: self.pen.clone(),
+                };
+                self.x += 1;
+            }
             return;
         }
         if self.x + width > self.width {
             return;
         }
         let at = self.y * self.width + self.x;
+        if self.vs16_wide {
+            // Writing over the second half of a wide character takes the whole character away, and so does writing
+            // over its first half.
+            if self.cells[at].text.is_empty() && self.x > 0 {
+                self.cells[at - 1] = Glyph::blank();
+            }
+            if self.cells[at].text.contains('\u{FE0F}')
+                && at + 1 < self.cells.len()
+                && self.cells[at + 1].text.is_empty()
+            {
+                self.cells[at + 1] = Glyph::blank();
+            }
+        }
         self.cells[at] = Glyph {
             text: c.to_string(),
             pen: self.pen.clone(),
@@ -558,6 +596,78 @@ impl Term {
             ));
         }
         None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emoji whose width terminals disagree about
+// ---------------------------------------------------------------------------
+
+/// The bytes the frame backend writes to turn what the terminal shows (`prev`) into `next`.
+fn update_bytes(prev: &Buffer, next: &Buffer) -> Vec<u8> {
+    let out = Collected::default();
+    let mut backend = FrameBackend::new(None, out.clone());
+    backend.draw(prev.diff(next).into_iter()).unwrap();
+    out.0.borrow().clone()
+}
+
+fn rows(lines: &[&str], width: u16) -> Buffer {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, lines.len() as u16));
+    for (y, line) in lines.iter().enumerate() {
+        buffer.set_string(0, y as u16, line, ratatui::style::Style::default());
+    }
+    buffer
+}
+
+/// A line that begins with an emoji presentation sequence is the same on the screen whether the terminal was sent the
+/// whole line or only what changed, whichever width the terminal gives the sequence. ratatui writes the hidden second
+/// cell of such an emoji (a space) right after it, so a terminal that makes the emoji two cells wide put that space
+/// after the emoji, and the rest of the line, and its last letter, ended a column further right than ratatui thinks:
+/// the letter was never erased again when the line scrolled away.
+#[test]
+fn an_emoji_with_a_presentation_selector_does_not_move_the_rest_of_its_line() {
+    let line = "\u{261D}\u{FE0F}\u{A0}that first step looks like yours";
+    let scenes: [(&[&str], &[&str]); 3] = [
+        // Scrolled up by a row: the line is drawn where other text was.
+        (
+            &["some other text on the row", line, "and then more"],
+            &[line, "and then more", "and a new last row"],
+        ),
+        // Scrolled up by two rows; nothing is left where the line was.
+        (&["", "", line], &[line, "", ""]),
+        // Drawn where nothing has changed but the text after it.
+        (
+            &[line],
+            &["\u{261D}\u{FE0F}\u{A0}that first step looks like mine"],
+        ),
+    ];
+    for (honours, name) in [(false, "one cell"), (true, "two cells")] {
+        for (before, after) in scenes {
+            let width = 60;
+            let (prev, next) = (rows(before, width), rows(after, width));
+            let make = |w, h| {
+                if honours {
+                    Term::honouring_vs16(w, h)
+                } else {
+                    Term::new(w, h)
+                }
+            };
+            let height = before.len() as u16;
+            let mut shown = make(width, height);
+            shown.feed(&update_bytes(&Buffer::empty(prev.area), &prev));
+            shown.feed(&update_bytes(&prev, &next));
+            let mut fresh = make(width, height);
+            fresh.feed(&update_bytes(&Buffer::empty(next.area), &next));
+            // Only the cells are compared: the two have not ended at the same place.
+            (shown.shown, fresh.shown) = (false, false);
+            assert_eq!(
+                shown.difference(&fresh),
+                None,
+                "a terminal that gives the emoji {name}, from {before:?} to {after:?}\n{}\nagainst\n{}",
+                shown.text(),
+                fresh.text()
+            );
+        }
     }
 }
 

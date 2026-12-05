@@ -80,6 +80,46 @@ impl Write for Collected {
     }
 }
 
+/// Reorder cell updates so that the hidden cells of an emoji presentation sequence (a character and U+FE0F, which
+/// `unicode-width` makes two cells wide) come before the emoji.
+///
+/// Terminals disagree about such an emoji: some draw it two cells wide and some one. ratatui, to clear a cell that a
+/// one-cell terminal leaves stale, writes the hidden cell (a space) right after the emoji and the cells that follow right
+/// after that with no cursor move. A two-cell terminal has its cursor past the emoji by then, so that space lands in the
+/// cell after it and the rest of the line, with its last character, ends a column further right than the buffer says.
+/// Nothing ever erases it there, so when the line scrolls away that last character stays on the screen.
+///
+/// Written first, the hidden cell is blank for a one-cell terminal and is covered by the emoji for a two-cell one. The
+/// emoji is then written with a cursor move before it and one after it (the next cell is not next to it in the update),
+/// so what follows lands where the buffer says in either.
+fn hidden_cells_first(updates: Vec<(u16, u16, &Cell)>) -> Vec<(u16, u16, &Cell)> {
+    use unicode_width::UnicodeWidthStr;
+    let mut out = Vec::with_capacity(updates.len());
+    let mut i = 0;
+    while i < updates.len() {
+        let (x, y, cell) = updates[i];
+        let width = if cell.symbol().contains('\u{FE0F}') {
+            cell.symbol().width()
+        } else {
+            0
+        };
+        // The cells ratatui yields right after it that are inside its width.
+        let mut end = i + 1;
+        while width > 1
+            && end < updates.len()
+            && updates[end].1 == y
+            && usize::from(updates[end].0) == usize::from(x) + (end - i)
+            && end - i < width
+        {
+            end += 1;
+        }
+        out.extend_from_slice(&updates[i + 1..end]);
+        out.push(updates[i]);
+        i = end;
+    }
+    out
+}
+
 /// ratatui's crossterm backend, with two differences. Cell updates and clears go into memory instead of to the terminal
 /// (and a draw with no changed cell adds nothing, where the crossterm backend adds a reset of the colours), and the cursor
 /// is not written at all: showing, hiding and moving it are noted, for [`Display`] to write once the frame is complete.
@@ -120,11 +160,11 @@ impl Backend for FrameBackend {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let mut content = content.peekable();
-        if content.peek().is_none() {
+        let updates: Vec<_> = content.collect();
+        if updates.is_empty() {
             return Ok(());
         }
-        self.inner.draw(content)
+        self.inner.draw(hidden_cells_first(updates).into_iter())
     }
 
     fn hide_cursor(&mut self) -> std::io::Result<()> {

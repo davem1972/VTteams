@@ -704,6 +704,15 @@ sign-in browser, which is the browser's own.
   write straight to stdout. Windows: frames use std stdout (UTF-16 conversion); only an all-ASCII frame of at least 16
   KiB goes through the duplicate console handle (`TerminalOut`, `fits_whole_write`), because that handle writes bytes in
   the console's code page.
+- **An emoji with U+FE0F is written after its hidden cell (`hidden_cells_first`).** `unicode-width` makes a character
+  plus U+FE0F two cells wide; terminals disagree (two cells, or one with the selector ignored). ratatui 0.30's diff
+  yields the hidden cell, a space, right after the emoji whenever its symbol changed (a scroll, say), and the crossterm
+  backend adds no cursor move between adjacent cells. A two-cell terminal then puts that space after the emoji and the
+  rest of the row one column too far right, so the row's last character is left behind when it scrolls away. The
+  frame backend reorders the updates so the hidden cell goes first and the emoji, with a move before and one after,
+  last; both kinds of terminal then show the buffer. `output/tests.rs` has a terminal that honours U+FE0F
+  (`Term::honouring_vs16`). A character that terminals draw wide without U+FE0F (a plain U+261D in some of them) is
+  not covered: it is one cell here, and a wider terminal would shift its row the same way.
 - **Animation.** `App::tick` is a clock that moves at most once per 50 ms. The header gradient (`header_phase`) steps
   once per 4 ticks and stands still while the terminal is unfocused or the person is away (`App::animate`); spinners
   step every 2 ticks and keep running. Measure with `cargo test --bin vtteams output_cost -- --ignored --nocapture`
