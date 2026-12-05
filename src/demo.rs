@@ -47,6 +47,10 @@ pub struct DemoBackend {
     posting: bool,
     /// Whether it refuses every picture uploaded (tests only: how a refused send gives the pictures back is seen).
     refuse_uploads: bool,
+    /// The status it answers every send with files with, when it is to refuse them (tests only).
+    refuse_sends: Option<u16>,
+    /// The references of the uploads it was told no message names.
+    discarded: Mutex<Vec<String>>,
     /// The pictures uploaded so far, by the name they came with, and their size in bytes.
     uploaded: Mutex<Vec<(String, usize)>>,
     /// Queued by `DemoBackend::queue_push` (tests only) for the next [`Backend::poll_pushes`] to return.
@@ -749,6 +753,8 @@ impl DemoBackend {
             teams: true,
             posting: true,
             refuse_uploads: false,
+            refuse_sends: None,
+            discarded: Mutex::new(Vec::new()),
             uploaded: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 chats,
@@ -863,6 +869,24 @@ impl DemoBackend {
             refuse_uploads: true,
             ..Self::instant()
         }
+    }
+
+    /// A demo whose calls answer at once and which refuses every send with files with status (for tests).
+    #[cfg(test)]
+    pub fn refusing_sends(status: u16) -> Self {
+        Self {
+            refuse_sends: Some(status),
+            ..Self::instant()
+        }
+    }
+
+    /// The uploads it was told no message names, as the references it gave them (for tests).
+    #[cfg(test)]
+    pub fn discarded(&self) -> Vec<String> {
+        self.discarded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The pictures uploaded so far: the name each came with and its size in bytes (for tests).
@@ -1575,6 +1599,13 @@ impl Backend for DemoBackend {
         ))
     }
 
+    fn discard_uploads(&self, files: &[teams_client::Uploaded]) {
+        self.discarded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(files.iter().map(|f| f.reference.clone()));
+    }
+
     fn send_with_files(
         &self,
         chat_id: &str,
@@ -1583,6 +1614,13 @@ impl Backend for DemoBackend {
         reply_to: Option<&ReplyTarget>,
         files: &[teams_client::Uploaded],
     ) -> Result<Msg> {
+        if let Some(status) = self.refuse_sends {
+            return Err(Error::Status {
+                operation: "send message",
+                status,
+                message: "the demo refuses this send".into(),
+            });
+        }
         let pictures: String = files
             .iter()
             .filter(|f| f.picture)

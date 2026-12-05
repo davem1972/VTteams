@@ -4970,21 +4970,32 @@ impl App {
                 move |b| {
                     // Anything that did not go up means the message was not sent at all.
                     let mut uploaded = Vec::new();
-                    for part in parts {
-                        let file = match part {
-                            Part::Picture(file) => file,
-                            Part::File { name, path } => {
-                                let bytes = attachments::read_message_file(&path, &name, limit)
-                                    .map_err(teams_client::Error::not_sent)?;
-                                OutgoingFile::new(name, None, Arc::new(bytes))
-                            }
-                        };
-                        uploaded.push(
-                            b.upload(&cid, &file)
-                                .map_err(teams_client::Error::not_sent)?,
-                        );
+                    let go = || {
+                        for part in parts {
+                            let file = match part {
+                                Part::Picture(file) => file,
+                                Part::File { name, path } => {
+                                    let bytes = attachments::read_message_file(&path, &name, limit)
+                                        .map_err(teams_client::Error::not_sent)?;
+                                    OutgoingFile::new(name, None, Arc::new(bytes))
+                                }
+                            };
+                            uploaded.push(
+                                b.upload(&cid, &file)
+                                    .map_err(teams_client::Error::not_sent)?,
+                            );
+                        }
+                        b.send_with_files(&cid, &html, &mentions, reply_to.as_ref(), &uploaded)
+                    };
+                    let result = go();
+                    // What went up for a message that was not sent is of no use to anyone and would only make the
+                    // next try name its file differently. When the outcome is unknown the message may name them.
+                    if let Err(e) = &result
+                        && !e.delivery_unknown()
+                    {
+                        b.discard_uploads(&uploaded);
                     }
-                    b.send_with_files(&cid, &html, &mentions, reply_to.as_ref(), &uploaded)
+                    result
                 },
                 wrap,
             );

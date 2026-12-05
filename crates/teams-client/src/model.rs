@@ -1338,6 +1338,14 @@ pub trait Backend: Send + Sync {
         })
     }
 
+    /// Take back files given to [`Backend::upload`] that no message names, because the send they were for failed
+    /// before anything was delivered. Best effort: what cannot be removed is left where it is and logged, and nothing
+    /// is reported, since the send already failed for its own reason. A caller never passes files a message may name:
+    /// after a send whose outcome is unknown ([`Error::delivery_unknown`]) they may be in use. The default does nothing.
+    fn discard_uploads(&self, files: &[Uploaded]) {
+        let _ = files;
+    }
+
     /// Problems that did not fail an operation but that the user should hear about, such as new credentials that
     /// could not be saved. Returns and clears what has accumulated since the last call.
     fn take_warnings(&self) -> Vec<Error> {

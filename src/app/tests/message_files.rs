@@ -131,6 +131,43 @@ fn a_file_gone_before_the_send_gives_back_the_text_and_the_file() {
 }
 
 #[test]
+fn what_went_up_for_a_send_that_was_refused_is_taken_back_and_after_an_unknown_outcome_it_is_not() {
+    // The service refused the message: nothing was delivered, so the files are of no use and are removed.
+    let demo = Arc::new(DemoBackend::refusing_sends(403));
+    let (mut app, _fakes, _home) = writing(demo.clone(), &[("a.txt", b"one"), ("b.txt", b"two")]);
+    app.run_command("attach a.txt");
+    app.run_command("attach b.txt");
+    type_text(&mut app, "two files");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    pump(&mut app, |a| a.sending == 0);
+    assert!(status(&app).starts_with("send failed"), "{}", status(&app));
+    assert_eq!(demo.uploaded().len(), 2);
+    assert_eq!(
+        demo.discarded(),
+        ["uploaded-1", "uploaded-2"],
+        "both, and nothing else"
+    );
+    assert_eq!(app.message_attachments().len(), 2, "back on the box");
+
+    // A server error may have delivered the message, which then names the files: they stay.
+    let demo = Arc::new(DemoBackend::refusing_sends(500));
+    let (mut app, _fakes, _home) = writing(demo.clone(), &[("a.txt", b"one")]);
+    app.run_command("attach a.txt");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    pump(&mut app, |a| a.sending == 0);
+    assert_eq!(demo.uploaded().len(), 1);
+    assert!(demo.discarded().is_empty(), "{:?}", demo.discarded());
+
+    // A message that went is never followed by a removal.
+    let demo = Arc::new(DemoBackend::instant());
+    let (mut app, _fakes, _home) = writing(demo.clone(), &[("a.txt", b"one")]);
+    app.run_command("attach a.txt");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    pump(&mut app, |a| a.sending == 0);
+    assert!(demo.discarded().is_empty());
+}
+
+#[test]
 fn what_cannot_be_attached_says_why_and_attaches_nothing() {
     let (mut app, _fakes, home) = writing(Arc::new(DemoBackend::instant()), &[("ok.txt", b"ok")]);
     let big = std::fs::File::create(home.join("big.bin")).unwrap();

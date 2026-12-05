@@ -723,11 +723,14 @@ the terminal pastes nothing. Use `Alt-V`, or unbind `Ctrl+V` in the terminal's s
   - A picture is uploaded to Teams' media service, readable by that chat only, and shown after the text.
   - A file is uploaded to your OneDrive, in the "Microsoft Teams Chat Files" folder; a file of the same name already there
     is kept, and the new one is named `<name> 1.<ext>`. Just before the message is sent, everyone else in the chat is
-    given edit access to it, as Teams does. In notes to self nobody is.
+    given edit access to it, as Teams does. In notes to self nobody is. If the service grants the access but names no sharing link, the message goes without one; a link on any other host is refused and nothing is sent.
 - **When it fails:** an upload or grant that fails means the message was not sent: the status line says "send failed",
   and the text and the attachments come back to the box (unless you have typed something else there meanwhile). A file
-  that was uploaded stays in your OneDrive, in "Microsoft Teams Chat Files", and sending again uploads it again under
-  the next free name (`README 1.md`, `README 2.md` ...): delete the leftovers there if you want them gone. A
+  that had already been uploaded is deleted from your OneDrive again, by the id the upload gave it, so a file of the same
+  name that was already there is never touched and sending again does not pile up `README 1.md`, `README 2.md` ... If
+  the delete fails, the file stays in "Microsoft Teams Chat Files" and the log says so. After a send whose outcome is
+  not known the files are kept, because the message may name them. A picture is held by the media service for that chat
+  alone and is not deleted. A
   throttled read of the chat's members is tried again up to twice when Teams asks for a wait of 5 seconds or less. A file deleted or grown past 100 MB since it was attached fails the same way,
   naming it. A send whose answer was lost is "not confirmed", as for any message, and the attachments are not put back,
   since the message may have arrived.

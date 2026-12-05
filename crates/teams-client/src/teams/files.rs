@@ -243,21 +243,59 @@ pub(super) fn is_onedrive_site(url: &str) -> bool {
         && u.fragment().is_none()
 }
 
-/// The sharing link and permission id from the grant's answer, if the link is on `site`'s host.
-fn share_from_invite(v: &Value, site: &str) -> Option<Share> {
-    let host = url::Url::parse(site).ok()?.host_str()?.to_string();
-    v["value"].as_array()?.iter().find_map(|p| {
-        let url = p["link"]["webUrl"].as_str()?;
-        let id = p["id"]
+/// What a grant's answer came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Invite {
+    /// A sharing link on the OneDrive's own host, and the permission's id.
+    Link(Share),
+    /// The grant was made and the answer carries no link at all: the people named can open the file at its own address.
+    Granted,
+    /// The answer cannot be used, for this reason (said in the log, never shown with content).
+    Unusable(&'static str),
+}
+
+/// Read the grant's answer. A link must be on `site`'s host and its permission id plain; one that is not is refused,
+/// never passed over for a later permission that happens to look right.
+fn read_invite(v: &Value, site: &str) -> Invite {
+    let Some(host) = url::Url::parse(site)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return Invite::Unusable("the OneDrive site has no host");
+    };
+    let Some(permissions) = v["value"].as_array().filter(|p| !p.is_empty()) else {
+        return Invite::Unusable("the answer has no permissions");
+    };
+    let mut linked = false;
+    for permission in permissions {
+        let link = &permission["link"];
+        if link.is_null() {
+            continue;
+        }
+        linked = true;
+        let Some(url) = link["webUrl"].as_str() else {
+            return Invite::Unusable("a link has no address");
+        };
+        let Some(id) = permission["id"]
             .as_str()
-            .filter(|id| is_item_id(id) || is_guid(id))?;
+            .filter(|id| is_item_id(id) || is_guid(id))
+        else {
+            return Invite::Unusable("a permission's id is not a plain id");
+        };
         let on_site = url::Url::parse(url)
             .is_ok_and(|u| u.host_str() == Some(host.as_str()) && shares::is_download_url(url));
-        on_site.then(|| Share {
-            url: url.to_string(),
-            id: id.to_string(),
-        })
-    })
+        if on_site {
+            return Invite::Link(Share {
+                url: url.to_string(),
+                id: id.to_string(),
+            });
+        }
+    }
+    if linked {
+        Invite::Unusable("no link is on the OneDrive's own host")
+    } else {
+        Invite::Granted
+    }
 }
 
 impl TeamsBackend {
@@ -437,16 +475,66 @@ impl TeamsBackend {
             h.push(("Content-Type", "application/json".to_string()));
             Ok(h)
         })?;
-        let share = share_from_invite(&answer, &file.site_url).ok_or(Error::Unexpected {
-            operation: "share file",
-            detail: "OneDrive's answer had no sharing link on the OneDrive's own host",
-        })?;
+        let share = match read_invite(&answer, &file.site_url) {
+            Invite::Link(share) => Some(share),
+            Invite::Granted => {
+                // The grant is what lets them open it; the link is only the address the web client writes beside it.
+                log::info!(
+                    "share file: the answer carried no sharing link; its shape: {}",
+                    crate::watch::masked(&answer)
+                );
+                None
+            }
+            Invite::Unusable(why) => {
+                // Only the structure, as an unreadable item's is logged: which fields came, never what they held.
+                log::warn!(
+                    "share file: {why}; the answer's shape: {}",
+                    crate::watch::masked(&answer)
+                );
+                return Err(Error::Unexpected {
+                    operation: "share file",
+                    detail: "OneDrive's answer had no sharing link on the OneDrive's own host",
+                });
+            }
+        };
         log::info!(
             "shared {} with {} person(s)",
             id_tag(&file.unique_id),
             people.len()
         );
-        Ok(Some(share))
+        Ok(share)
+    }
+
+    /// Delete the item an upload made, after the send it was for failed. It is named by the item id the upload's own
+    /// answer gave, so a file that was already there under the same name (the upload renames rather than replaces) is
+    /// never the one removed. Best effort: a failure is logged and left.
+    pub(super) fn discard_file(&self, file: &DriveFile) {
+        let url = format!(
+            "{}/_api/v2.0/drive/items/{}",
+            file.site_url,
+            urlencode(&file.item_id)
+        );
+        let call = Call {
+            agent: &self.api,
+            recorder: self.recorder.as_deref(),
+            operation: "remove an upload",
+            method: "DELETE",
+            url: &url,
+            body: None,
+        };
+        match http::call_json(&call, &mut |renewed| {
+            self.sharepoint_headers(&file.site_url, renewed)
+        }) {
+            Ok(_) => log::info!(
+                "removed the upload {} after the send failed",
+                id_tag(&file.unique_id)
+            ),
+            Err(e) => log::warn!(
+                "could not remove the upload {} after the send failed: {}",
+                id_tag(&file.unique_id),
+                e.for_log()
+            ),
+        }
     }
 
     /// The chat's members, read fresh (the title cache could name someone who has left, who would then be given the
@@ -712,6 +800,99 @@ mod tests {
         assert_eq!(files[0]["fileInfo"]["shareId"], Value::Null);
     }
     #[test]
+    fn a_grant_whose_answer_has_no_link_is_sent_without_a_share_and_one_with_a_foreign_link_is_not_sent()
+     {
+        use crate::teams::tests::{ADA, ME};
+        use crate::testserver::Reply;
+        let members = || {
+            Reply::status(200).json(
+                &json!({ "members": [{ "id": format!("8:orgid:{ME}") }, { "id": format!("8:orgid:{ADA}") }] })
+                    .to_string(),
+            )
+        };
+        let (seen, sent) = send_a_file_with(vec![
+            members(),
+            Reply::status(200).json(
+                &json!({ "value": [{
+                    "id": "aTowIy5mfG1lbWJlcnNoaXB8eA",
+                    "roles": ["write"],
+                    "grantedToV2": { "user": { "id": ADA } },
+                    "invitation": { "signInRequired": true }
+                }] })
+                .to_string(),
+            ),
+            Reply::status(201).json(r#"{"OriginalArrivalTime": 1793095260000}"#),
+        ]);
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(seen.len(), 5, "the grant was made, so the message goes");
+        let message: Value = serde_json::from_str(&seen[4].body).unwrap();
+        let files: Value =
+            serde_json::from_str(message["properties"]["files"].as_str().unwrap()).unwrap();
+        assert_eq!(files[0]["fileInfo"]["shareUrl"], Value::Null);
+        assert_eq!(files[0]["fileInfo"]["shareId"], Value::Null);
+
+        let (seen, sent) = send_a_file_with(vec![
+            members(),
+            Reply::status(200).json(
+                &json!({ "value": [{ "id": "aaaa1111-bbbb-2222-cccc-333333333333", "link": { "webUrl": "https://evil.example/:b:/g/x" } }] })
+                    .to_string(),
+            ),
+        ]);
+        let err = sent.unwrap_err();
+        assert!(!err.delivery_unknown(), "{err:?}");
+        assert_eq!(seen.len(), 4, "a link to another host sends nothing");
+    }
+    #[test]
+    fn an_upload_no_message_names_is_deleted_by_its_own_item_id_and_only_a_file_is() {
+        use crate::teams::tests::{ADA, ME, backend};
+        use crate::testserver::{Reply, serve};
+        use crate::{Backend, OutgoingFile, Uploaded};
+        let site = "{origin}/personal/ada";
+        let server = serve(vec![
+            Reply::status(200).json(&json!({ "sharepointIds": { "siteUrl": site } }).to_string()),
+            Reply::status(201).json(&upload_answer(site).to_string()),
+            Reply::status(204).body(""),
+            // A second removal that the service refuses: said in the log, nothing else.
+            Reply::status(404).json(r#"{"error":{"code":"itemNotFound"}}"#),
+        ]);
+        let mut b = backend(&server);
+        b.graph_base = server.origin().to_string();
+        *lock(&b.graph) = Some(("graph-token".into(), now() + 3600));
+        *lock(&b.sharepoint) = Some(("127.0.0.1".into(), "sp-token".into(), now() + 3600));
+        let chat = format!("19:{ME}_{ADA}@unq.gbl.spaces");
+        let file = OutgoingFile::new("a.zip".into(), None, std::sync::Arc::new(b"zip".to_vec()));
+        let uploaded = b.upload(&chat, &file).unwrap();
+        let picture = Uploaded::new("p.png".into(), true, "0-eus-d2-0123abcd".into());
+        let foreign = Uploaded::new("x".into(), false, "file:{\"not\":\"ours\"}".into());
+        b.discard_uploads(&[picture, foreign, uploaded.clone(), uploaded]);
+
+        let seen = server.seen();
+        assert_eq!(
+            seen.len(),
+            4,
+            "a picture and a stranger's reference send nothing"
+        );
+        let item = DriveFile::from_reference(&seen_reference())
+            .unwrap()
+            .item_id;
+        for delete in &seen[2..] {
+            assert_eq!(delete.method, "DELETE");
+            assert_eq!(
+                delete.path,
+                format!("/personal/ada/_api/v2.0/drive/items/{}", urlencode(&item))
+            );
+            assert_eq!(delete.header("authorization"), Some("Bearer sp-token"));
+        }
+    }
+
+    /// The reference `upload_answer` makes, as the app would hold it.
+    fn seen_reference() -> String {
+        let site = SITE;
+        DriveFile::from_upload(&upload_answer(site), site, None)
+            .unwrap()
+            .reference()
+    }
+    #[test]
     fn a_failed_grant_sends_nothing_and_says_so() {
         use crate::teams::tests::{ADA, ME, backend};
         use crate::testserver::{Reply, serve};
@@ -816,11 +997,53 @@ mod tests {
     #[test]
     fn the_sharing_link_must_be_on_the_onedrives_own_host() {
         let answer = |url: &str| json!({ "value": [{ "id": "aaaa1111-bbbb-2222-cccc-333333333333", "link": { "webUrl": url } }] });
-        assert!(
-            share_from_invite(&answer("https://contoso-my.sharepoint.com/:b:/g/x"), SITE).is_some()
+        assert!(matches!(
+            read_invite(&answer("https://contoso-my.sharepoint.com/:b:/g/x"), SITE),
+            Invite::Link(_)
+        ));
+        assert_eq!(
+            read_invite(&answer("https://evil.example/:b:/g/x"), SITE),
+            Invite::Unusable("no link is on the OneDrive's own host")
         );
-        assert!(share_from_invite(&answer("https://evil.example/:b:/g/x"), SITE).is_none());
-        assert!(share_from_invite(&json!({ "value": [] }), SITE).is_none());
+        assert!(matches!(
+            read_invite(&json!({ "value": [] }), SITE),
+            Invite::Unusable(_)
+        ));
+        assert!(matches!(read_invite(&json!({}), SITE), Invite::Unusable(_)));
+    }
+
+    #[test]
+    fn a_link_with_an_odd_id_or_no_address_is_refused_not_read_as_no_link() {
+        let good = json!({ "id": "aaaa1111-bbbb-2222-cccc-333333333333", "link": { "webUrl": "https://contoso-my.sharepoint.com/:b:/g/x" } });
+        let bad_host = json!({ "id": "aaaa1111-bbbb-2222-cccc-333333333333", "link": { "webUrl": "https://evil.example/x" } });
+        // A good one after one on another host is still the one found.
+        assert!(matches!(
+            read_invite(&json!({ "value": [bad_host.clone(), good.clone()] }), SITE),
+            Invite::Link(_)
+        ));
+        // A link with an id that would not be safe in a message is refused, not read as "no link".
+        let odd_id = json!({ "id": "a/b", "link": { "webUrl": "https://contoso-my.sharepoint.com/:b:/g/x" } });
+        assert_eq!(
+            read_invite(&json!({ "value": [odd_id] }), SITE),
+            Invite::Unusable("a permission's id is not a plain id")
+        );
+        let no_address =
+            json!({ "id": "aaaa1111-bbbb-2222-cccc-333333333333", "link": { "type": "edit" } });
+        assert_eq!(
+            read_invite(&json!({ "value": [no_address] }), SITE),
+            Invite::Unusable("a link has no address")
+        );
+    }
+
+    #[test]
+    fn permissions_with_no_link_are_a_grant_that_was_made() {
+        let granted = json!({ "value": [{
+            "id": "aTowIy5mfG1lbWJlcnNoaXB8eA",
+            "roles": ["write"],
+            "grantedToV2": { "user": { "displayName": "Sid", "id": "aaaa1111-bbbb-2222-cccc-333333333333" } },
+            "invitation": { "signInRequired": true }
+        }] });
+        assert_eq!(read_invite(&granted, SITE), Invite::Granted);
     }
 
     #[test]

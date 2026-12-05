@@ -870,7 +870,7 @@ those the create and the upload are both `201`. Which of the four AMS requires i
    `POST .../_api/v2.0/sites/root/items/{listItemUniqueId}/driveItem/invite` with
    `{recipients: [{objectId: "<Entra object id>"}], roles: ["<role>"], requireSignIn: true, sendInvitation: false}`.
    The answer is `200` with a `value` holding one permission whose `link` is a sharing link for those people
-   (`link.webUrl`) and whose `id` is the share's id. The role is a five-letter word, `write` by its length
+   (`link.webUrl`) and whose `id` is the share's id; that the answer always carries a link is **(unverified)**, since one 200 answer of 717 bytes to this request had none that was usable and what it held was not recorded. The role is a five-letter word, `write` by its length
    **(unverified)**. An invite with neither `requireSignIn` nor `sendInvitation` true, or with both left out, is `400`
    "RequireSignIn and SendInvitation cannot both be false"; the web client's own values are **(unverified)**. In a
    conversation with no other member no invite is made.

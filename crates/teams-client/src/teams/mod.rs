@@ -2626,6 +2626,16 @@ impl Backend for TeamsBackend {
             .collect::<Result<Vec<_>>>()?;
         self.send_content(chat_id, html, mentions, reply_to, &pictures, &shared)
     }
+    fn discard_uploads(&self, files: &[Uploaded]) {
+        // Only files in the sender's OneDrive: a picture lives in the media service for that chat alone and nobody
+        // else can reach it. Each one is the item this backend uploaded and no other (see `DriveFile::from_reference`).
+        for file in files.iter().filter(|f| !f.picture) {
+            if let Some(file) = files::DriveFile::from_reference(&file.reference) {
+                self.discard_file(&file);
+            }
+        }
+    }
+
     fn can_quote_reply(&self) -> bool {
         true
     }
