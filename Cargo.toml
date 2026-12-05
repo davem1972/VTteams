@@ -80,9 +80,9 @@ webbrowser = "1.2.5"
 zeroize = "1.9"
 
 # The tree-sitter based ObjectScript highlighter, pinned to one tagged release.
-render-ansi = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.12.0" }
-highlight-spans = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.12.0" }
-theme-engine = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.12.0" }
+render-ansi = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.14.0" }
+highlight-spans = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.14.0" }
+theme-engine = { git = "https://github.com/hkimura-intersys/syntax-color-objectscript", tag = "v0.14.0" }
 
 # Reading the terminal's answers to the questions asked once at start-up (src/gfx/probe.rs) needs the terminal's own
 # settings (a read that gives up after a tenth of a second), which this crate gives in safe Rust. crossterm already

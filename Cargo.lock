@@ -1482,8 +1482,8 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "highlight-spans"
-version = "0.12.0"
-source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.12.0#8cb154183e7964ea947df1cb95e30717b0b524db"
+version = "0.14.0"
+source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.14.0#b1571bc4ed9b8ccd78868c5462f31f6d948825e6"
 dependencies = [
  "cc",
  "thiserror 1.0.69",
@@ -3136,8 +3136,8 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "render-ansi"
-version = "0.12.0"
-source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.12.0#8cb154183e7964ea947df1cb95e30717b0b524db"
+version = "0.14.0"
+source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.14.0#b1571bc4ed9b8ccd78868c5462f31f6d948825e6"
 dependencies = [
  "highlight-spans",
  "theme-engine",
@@ -3898,8 +3898,8 @@ dependencies = [
 
 [[package]]
 name = "theme-engine"
-version = "0.12.0"
-source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.12.0#8cb154183e7964ea947df1cb95e30717b0b524db"
+version = "0.14.0"
+source = "git+https://github.com/hkimura-intersys/syntax-color-objectscript?tag=v0.14.0#b1571bc4ed9b8ccd78868c5462f31f6d948825e6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4238,9 +4238,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-objectscript"
-version = "2.0.0"
+version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0e934e09b7dd4045ade6b36e0232999fddb8caedb917829ca8a2b709f0c9969"
+checksum = "0ca1047f2bec821ae33276f7e8b4a39b6ec5b182c99e512fd1fca96a17cb3cff"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -4248,9 +4248,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-objectscript-playground"
-version = "2.0.0"
+version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9db4ef35327a382dfdda592ee7cdf97ff66bb1b5344501c24d420184a1ece220"
+checksum = "ba6f57c28575e080148e03dda2d37b1c2fda2735042793ae9fd2f19ab9a1fda2"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -4258,9 +4258,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-objectscript-routine"
-version = "2.0.0"
+version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db4008f354ed90fcddcd6a00b493b00008b313b77e193c01196eee2180ee13e0"
+checksum = "52dcf7471b51f8d6f0c7352d9d7644a96a1d6609b2dbd02d3a545da69eb9b33f"
 dependencies = [
  "cc",
  "tree-sitter-language",
