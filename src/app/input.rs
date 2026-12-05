@@ -778,6 +778,9 @@ impl App {
                 } else {
                     // Asking to refresh also means "try the pictures that failed again".
                     self.images.retry_failed();
+                    // Someone who asks suspects the list is wrong (a chat left or hidden on another device is what
+                    // the change feed cannot say), so this read is of the whole list, not of what changed.
+                    self.backend.want_full_chat_list();
                     self.refresh_chats();
                     if self.on_teams_tab() {
                         self.refresh_teams(true);

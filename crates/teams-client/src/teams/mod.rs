@@ -323,8 +323,14 @@ pub struct TeamsBackend {
     incremental: AtomicBool,
     /// Incremental reads refused in a row; reset when one works.
     increment_refusals: AtomicU32,
-    /// How long remembered reads are built on before everything is read again.
+    /// How long remembered reads of messages and favourites are built on before everything is read again.
     full_refresh: Duration,
+    /// The same for the conversation list, which is much larger and has a change feed to follow (a few minutes would
+    /// read hundreds of kilobytes every time).
+    chat_list_refresh: Duration,
+    /// Set by [`Backend::want_full_chat_list`]: the next read of the list is a full one, and the flag is cleared when
+    /// that read has worked.
+    chat_list_in_full: AtomicBool,
     /// Notices fields and values the service has not sent before (logged, names only).
     watch: Watch,
     /// Teams' emoji catalogue, downloaded the first time a reaction needs it.
@@ -417,6 +423,8 @@ impl TeamsBackend {
             incremental: AtomicBool::new(true),
             increment_refusals: AtomicU32::new(0),
             full_refresh: incremental::FULL_REFRESH,
+            chat_list_refresh: incremental::FULL_REFRESH_CHATS,
+            chat_list_in_full: AtomicBool::new(false),
             watch: Watch::default(),
             emoji_catalog: Mutex::new(None),
             emoji_catalog_retry: Mutex::new(None),
@@ -1135,10 +1143,11 @@ impl TeamsBackend {
     fn conversations(&self, live: &Live) -> Result<Vec<Value>> {
         const OPERATION: &str = "list chats";
         let mut refused = false;
-        if self.incremental_on() {
+        let asked_for_full = self.chat_list_in_full.load(Ordering::Relaxed);
+        if self.incremental_on() && !asked_for_full {
             let link = lock(&self.chat_index)
                 .as_ref()
-                .filter(|i| i.is_fresh(self.full_refresh))
+                .filter(|i| i.is_fresh(self.chat_list_refresh))
                 .and_then(|i| i.sync.clone());
             if let Some(link) = link {
                 match self.request(OPERATION, "GET", &link, None) {
@@ -1184,12 +1193,14 @@ impl TeamsBackend {
             live.chat_base, self.max_chats
         );
         let answer = self.request(OPERATION, "GET", &url, None)?;
+        self.chat_list_in_full.store(false, Ordering::Relaxed);
         let all = answer["conversations"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         self.watch_conversations(&answer, all);
         log::debug!(
-            "chat list: read in full, {} conversation(s){}",
+            "chat list: read in full{}, {} conversation(s){}",
+            if asked_for_full { " (asked for)" } else { "" },
             all.len(),
             if answer["_metadata"]["syncState"].is_string() {
                 ", with a change feed"
@@ -3033,6 +3044,10 @@ impl Backend for TeamsBackend {
             .collect()
     }
 
+    fn want_full_chat_list(&self) {
+        self.chat_list_in_full.store(true, Ordering::Relaxed);
+    }
+
     fn seed_rosters(&self, rosters: Vec<RosterRead>) {
         let now = Utc::now();
         let mut known = lock(&self.members);
@@ -3697,7 +3712,7 @@ mod tests {
             )),
         ]);
         let mut b = backend(&server);
-        b.full_refresh = Duration::ZERO;
+        b.chat_list_refresh = Duration::ZERO;
         b.chats().unwrap();
         b.chats().unwrap();
         let sync = lock(&b.chat_index).as_ref().and_then(|i| i.sync.clone());
@@ -3706,6 +3721,100 @@ mod tests {
             Some(server.url("/api/chatsvc/amer/sync/1")),
             "a fresh link would start the catch-up over"
         );
+    }
+
+    /// A backend that has read the list once, answers the next reads from `then`, and whose view counts as fresh.
+    fn chat_list_after_one_read(then: Vec<Reply>) -> (Server, TeamsBackend) {
+        let first = list(
+            &[conversation("a", "2026-10-27T10:00:00Z")],
+            Some("{origin}/api/chatsvc/amer/sync/1"),
+        );
+        let mut replies = vec![Reply::status(200).json(&first)];
+        replies.extend(then);
+        let server = serve(replies);
+        let b = backend(&server);
+        b.chats().unwrap();
+        (server, b)
+    }
+
+    fn followed_the_feed(server: &Server) -> Vec<bool> {
+        server
+            .seen()
+            .iter()
+            .map(|s| s.path.contains("/sync/"))
+            .collect()
+    }
+
+    #[test]
+    fn the_chat_list_follows_its_change_feed_for_half_an_hour_not_five_minutes() {
+        assert_eq!(incremental::FULL_REFRESH_CHATS, Duration::from_secs(1800));
+        assert_eq!(
+            incremental::FULL_REFRESH,
+            Duration::from_secs(300),
+            "messages and favourites keep their own"
+        );
+        let feed = list(&[], Some("{origin}/api/chatsvc/amer/sync/2"));
+        let (server, mut b) = chat_list_after_one_read(vec![Reply::status(200).json(&feed)]);
+        assert_eq!(b.chat_list_refresh, incremental::FULL_REFRESH_CHATS);
+        // The bound that governs messages has passed; the list does not use it.
+        b.full_refresh = Duration::ZERO;
+        b.chats().unwrap();
+        assert_eq!(followed_the_feed(&server), [false, true]);
+    }
+
+    #[test]
+    fn a_person_can_ask_for_the_whole_list_once() {
+        let feed = list(&[], Some("{origin}/api/chatsvc/amer/sync/2"));
+        let full = list(
+            &[conversation("a", "2026-10-27T10:00:00Z")],
+            Some("{origin}/api/chatsvc/amer/sync/9"),
+        );
+        let (server, b) = chat_list_after_one_read(vec![
+            Reply::status(200).json(&feed),
+            Reply::status(200).json(&full),
+            Reply::status(200).json(&feed),
+        ]);
+        b.chats().unwrap();
+        b.want_full_chat_list();
+        assert_eq!(titles(&b.chats().unwrap()), ["a"]);
+        b.chats().unwrap();
+        assert_eq!(
+            followed_the_feed(&server),
+            [false, true, false, true],
+            "the feed, then the whole list as asked, then the feed again: it is asked for once"
+        );
+        let sync = lock(&b.chat_index).as_ref().and_then(|i| i.sync.clone());
+        assert_eq!(
+            sync,
+            Some(server.url("/api/chatsvc/amer/sync/2")),
+            "the chain already followed goes on, not the whole list's own link, so the catch-up is not started over"
+        );
+        assert_eq!(
+            server.seen()[3].path,
+            "/api/chatsvc/amer/sync/2",
+            "and the feed was followed from where the chain was, after the whole list"
+        );
+    }
+
+    #[test]
+    fn a_whole_list_that_was_asked_for_and_failed_is_asked_for_again() {
+        let full = list(
+            &[conversation("a", "2026-10-27T10:00:00Z")],
+            Some("{origin}/api/chatsvc/amer/sync/9"),
+        );
+        let (server, b) = chat_list_after_one_read(vec![
+            Reply::status(500).body("boom"),
+            Reply::status(200).json(&full),
+        ]);
+        b.want_full_chat_list();
+        assert!(b.chats().is_err());
+        assert!(b.chats().is_ok());
+        assert_eq!(
+            followed_the_feed(&server),
+            [false, false, false],
+            "both attempts were reads of the whole list"
+        );
+        assert!(!b.chat_list_in_full.load(Ordering::Relaxed));
     }
 
     #[test]

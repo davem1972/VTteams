@@ -209,8 +209,16 @@ sign-in browser, which is the browser's own.
   (`teams/incremental.rs`). Messages: `startTime` = newest version seen minus a margin; a message's `version` changes on
   edit, reaction and delete, so those come back; the remembered page is trimmed to `KEEP` and a trim forces a full read.
   Chat list: follow the `syncState` link one step per call and merge by id (`ChatIndex`).
-- A full read happens on a schedule (`FULL_REFRESH`), when an answer has 50 or more items (it may be cut short), and
-  after a 4xx to an incremental request. Incremental reads are given up for the session only after three such refusals
+- A full read happens on a schedule (`FULL_REFRESH`, 5 minutes, for a chat's messages and the favourites;
+  `FULL_REFRESH_CHATS`, 30 minutes, for the chat list, whose full answer is hundreds of kilobytes and whose feed
+  carries every change), when an answer has 50 or more items (it may be cut short), and after a 4xx to an incremental
+  request. A full list read keeps following the chain already in use (`ChatIndex::from_full`), so the catch-up of about
+  fourteen feed calls happens once per session, not at each full read. `Backend::want_full_chat_list` (the `:refresh`
+  / F5 command calls it before the read) sets `chat_list_in_full`: the next list read skips the feed and is a full one,
+  and the flag is cleared only when that read has worked, so a failed one is asked for again. A returned window, a
+  push hint or a send do not set it. What a longer interval costs: a chat left or hidden on another device stays
+  listed for up to 30 minutes unless someone presses F5; a change the feed does carry (a new message, a rename)
+  is not delayed. Incremental reads are given up for the session only after three such refusals
   in a row (`MAX_INCREMENT_REFUSALS`); `with_incremental_reads(false)` turns them off.
 
 ## Unread and marking read

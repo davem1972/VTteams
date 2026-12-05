@@ -13,16 +13,21 @@
 //!   a superset of the changes since the link, so merging answers is correct before and after that point.
 //!
 //! The state here is the backend's own memory of what it last read. It is never trusted for long: [`FULL_REFRESH`]
-//! bounds how stale it can get, which also covers what an incremental read cannot express (a chat left elsewhere, a
-//! message that was stored out of order).
+//! (messages, favourites) and [`FULL_REFRESH_CHATS`] (the chat list) bound how stale it can get, which also covers what
+//! an incremental read cannot express (a chat left elsewhere, a message that was stored out of order).
 
 use crate::model::{Msg, Page};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// How long the remembered view is used before everything is read again.
+/// How long a remembered page of messages (and a remembered favourite) is used before everything is read again.
 pub(super) const FULL_REFRESH: Duration = Duration::from_secs(300);
+/// How long the remembered chat list is followed through its change feed before the whole list is read again. The
+/// feed carries every chat that changes, so this only bounds what it cannot say (a chat left or hidden on another
+/// device), and a full read of 300 chats is hundreds of kilobytes where a feed answer is a few; a person who suspects
+/// the list is wrong asks for a full read with `Backend::want_full_chat_list`.
+pub(super) const FULL_REFRESH_CHATS: Duration = Duration::from_secs(30 * 60);
 /// Messages whose version is within this many milliseconds of the newest one seen are asked for again, so a message
 /// stored a moment out of order is not skipped.
 pub(super) const OVERLAP_MS: u64 = 5_000;

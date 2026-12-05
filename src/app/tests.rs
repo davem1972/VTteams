@@ -10741,6 +10741,82 @@ impl Backend for CountingOlder {
     }
 }
 
+/// [`DemoBackend`], noting in order each read of the chat list and each request for a whole one.
+struct ListSpy {
+    inner: DemoBackend,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Backend for ListSpy {
+    fn label(&self) -> String {
+        self.inner.label()
+    }
+    fn me(&self) -> Result<Me, Error> {
+        self.inner.me()
+    }
+    fn chats(&self) -> Result<Vec<Chat>, Error> {
+        self.events.lock().unwrap().push("read");
+        self.inner.chats()
+    }
+    fn find_people(&self, q: &str) -> Result<Vec<Contact>, Error> {
+        self.inner.find_people(q)
+    }
+    fn open_chat(&self, who: &Contact) -> Result<Chat, Error> {
+        self.inner.open_chat(who)
+    }
+    fn messages(&self, id: &str, older: Option<&str>) -> Result<Page, Error> {
+        self.inner.messages(id, older)
+    }
+    fn send(
+        &self,
+        id: &str,
+        html: &str,
+        m: &[teams_client::OutMention],
+        reply_to: Option<&teams_client::ReplyTarget>,
+    ) -> Result<Msg, Error> {
+        self.inner.send(id, html, m, reply_to)
+    }
+    fn serves_image(&self, url: &str) -> bool {
+        self.inner.serves_image(url)
+    }
+    fn image(&self, url: &str) -> Result<RgbImage, Error> {
+        self.inner.image(url)
+    }
+    fn want_full_chat_list(&self) {
+        self.events.lock().unwrap().push("whole list wanted");
+    }
+}
+
+#[test]
+fn refresh_asks_for_the_whole_chat_list_and_a_scheduled_read_or_a_returned_window_does_not() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut app, _) = App::for_test(Arc::new(ListSpy {
+        inner: DemoBackend::instant(),
+        events: Arc::clone(&events),
+    }));
+    app.start();
+    pump(&mut app, |a| a.chats.loaded() && !a.chats.is_fetching());
+    events.lock().unwrap().clear();
+
+    app.set_focused(false);
+    app.set_focused(true);
+    pump(&mut app, |a| !a.chats.is_fetching());
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["read"],
+        "coming back to the window reads the list, and what changed is enough"
+    );
+
+    events.lock().unwrap().clear();
+    app.run_command("refresh");
+    pump(&mut app, |a| !a.chats.is_fetching());
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["whole list wanted", "read"],
+        "F5 asks for the whole list, and then reads it"
+    );
+}
+
 #[test]
 fn automatic_older_pages_stop_when_chat_is_no_longer_open() {
     let older_reads = Arc::new(std::sync::Mutex::new(Vec::new()));

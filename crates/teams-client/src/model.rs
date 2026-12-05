@@ -1388,6 +1388,12 @@ pub trait Backend: Send + Sync {
     fn seed_rosters(&self, rosters: Vec<RosterRead>) {
         let _ = rosters;
     }
+
+    /// Ask that the next [`Backend::chats`] read the whole list from the service instead of building on what the
+    /// backend remembers of earlier reads (a backend that remembers reads follows only what changed, and reads the
+    /// whole list now and then). For a person who suspects the list is out of date. It sends nothing itself, and the
+    /// default does nothing: a backend that always reads in full has nothing to change.
+    fn want_full_chat_list(&self) {}
 }
 
 #[cfg(test)]

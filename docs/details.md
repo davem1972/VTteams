@@ -32,7 +32,13 @@ behind other windows), every 30 seconds once you have been idle for 5 minutes (o
 windows), and every 2 minutes after 30 minutes without input. The chat list, which shows new messages and unread dots
 for the other chats, is refreshed every 30 seconds (20 in a conversation, 60 idle, 3 minutes away). Bringing the
 terminal back to the front refreshes both at once, in terminals that report window focus. With the Teams web backend a
-poll after the first one asks only for what changed (a few kilobytes instead of a whole page or list). A failing
+poll after the first one asks only for what changed. For the open chat that is about two kilobytes instead of a whole
+page, and the page is read in full again every 5 minutes. For the chat list it is the service's change feed: right after
+a full read each answer still repeats much of the list and narrows by a step per poll (about fourteen polls, once a
+session), and after that an answer with nothing new is empty. The whole list, hundreds of kilobytes, is read again every
+30 minutes, which catches what the feed cannot say (a chat you left or hid on another device), and whenever you press
+`F5` or run `:refresh`. A new message in any chat comes through the feed at once, so the bell, the unread mark and the
+preview do not wait for the full read. A failing
 service is polled less often, up to 16 times less, and when a service says it is throttling vtteams waits as long as it
 asks (up to 10 minutes).
 
