@@ -36,9 +36,11 @@ terminal graphics. MIT licensed.
 - **Chrome needs `--disable-features=ThirdPartyStoragePartitioning`** on every launch, or a sign-in completes while the
   page's `localStorage` stays empty. The MSAL cache may be encrypted at rest (key in the `msal.cache.encryption`
   cookie); the page decrypts it with WebCrypto, which works on any browser.
-- **TLS is `rustls` + `rustls-platform-verifier`, with the `ring` provider passed explicitly** (never a process-global
-  default); the Trouter `wss://` wrap builds the same `ClientConfig`. Do not switch to `native-tls` (OpenSSL headers on
-  Linux for no benefit) or a bundled root list (it keeps trusting a CA the OS has distrusted).
+- **TLS is `rustls` + `rustls-platform-verifier`, with the `aws-lc-rs` provider from `http::tls_provider` passed
+  explicitly** (never a process-global default); ureq, the Trouter `wss://` wrap and the test server all take it from
+  there. `prefer-post-quantum` makes the hybrid X25519MLKEM768 the first key-exchange choice, and `ring` has no ML-KEM, so
+  `ring` must not come back. Do not switch to `native-tls` (OpenSSL headers on Linux for no benefit) or a bundled root
+  list (it keeps trusting a CA the OS has distrusted).
 - **Teams' data:** `isFavorite` on a team or channel is not the favourite flag; the "Favorites" conversation folder is
   (the old `favorites` property is only a fallback). An edit of a channel post that does not restate
   `properties.subject` loses it. A mention `<span>`'s attributes come in any order: never match the tag as one string.
@@ -100,7 +102,7 @@ environment and picks no paths (browser discovery consults `PATH`, skipping rela
 
 - `lib.rs` is the public surface: `Backend` and the model (`model.rs`), errors (`error.rs`), `CredentialStore` with
   `FileStore`/`MemoryStore` (`store.rs`), `clean`/`html_to_plain`/`id_tag`/`preview_text` (`text.rs`), `graph::*`,
-  `teams::*`. `http.rs`: shared `ureq` plumbing. `shares.rs`: SharePoint/OneDrive links through Graph's Shares API.
+  `teams::*`. `http.rs`: shared `ureq` plumbing. `tls.rs`: the one TLS provider (AWS-LC, hybrid first) and the once-per-host log line for a classical key exchange. `shares.rs`: SharePoint/OneDrive links through Graph's Shares API.
   `emoji.rs`: reaction keys. Diagnostics: `record.rs` (`ShapeRecorder`), `headerlog.rs` (`HeaderLog`), `watch.rs`.
 - `graph/`: `auth.rs`, `mod.rs` (`GraphBackend`). `teams/`: `mod.rs` (`TeamsBackend`, the largest file), `auth.rs` (MSAL
   refresh token to spaces token to skypetoken), `browser.rs`, `parse.rs` (pure JSON <-> model;
@@ -135,7 +137,7 @@ owner.
 | Teams web sign-in drives the user's Edge/Chrome over DevTools; Entra bearer tokens plus a skypetoken | Graph is unavailable on some tenants; no Node or Playwright |
 | Remote images only from the signed-in service and only near the screen | Sender-chosen URLs leak the IP; bounded memory |
 | Our own modal editor, not `tui-textarea` | Real vim semantics and Markdown/fence highlighting |
-| `syntect` `default-fancy`; `rustls` with the platform verifier | No C builds (onig, OpenSSL); the OS decides who is trusted |
+| `syntect` `default-fancy`; `rustls` with the platform verifier | No onig or OpenSSL to build against; the OS decides who is trusted; AWS-LC (C, prebuilt for MSVC) is the one TLS provider with ML-KEM |
 | All Microsoft connectivity in `teams-client`: typed errors, injected stores, no environment, paths or CLI text | Other projects can depend on it |
 | Remote JSON stays untyped; unreadable items are counted and warned (`Parsed::Malformed`) | Typed structs would reject shapes that cannot be checked against every tenant |
 | Fixed worker pool with panic containment; failing polls back off; throttling never triggers browser renewal | An in-flight flag must always clear; no retry storm |

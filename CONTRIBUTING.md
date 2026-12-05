@@ -58,7 +58,7 @@ wsl ~/teams_client_tests
 ```
 
 This covers only the library without its backends (`--no-default-features`). The backends need a C compiler for the
-target (for `ring`), and so does the application (for the syntax grammars), so their tests run in CI only.
+target (for `aws-lc-rs`), and so does the application (for the syntax grammars), so their tests run in CI only.
 
 ## How the code is organised
 

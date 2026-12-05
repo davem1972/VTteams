@@ -924,6 +924,13 @@ other clients show the result, are **(unverified)**: no file has been sent this 
   on a connection that had carried a request every four seconds; on Windows it reads "An existing connection was forcibly
   closed by the remote host (os error 10054)". `ureq` 3.5 tolerates a close only while reading a body, not while sending the
   request or waiting for the first bytes of the answer.
+- **TLS key exchange.** The hosts the backends use (`graph.microsoft.com`, `login.microsoftonline.com`,
+  `teams.microsoft.com`, a regional chat-service host and `substrate.office.com`) negotiate TLS 1.3 and choose `secp384r1`.
+  They choose it from an offer that starts with X25519MLKEM768 and from one that starts with X25519 and has no ML-KEM, so
+  none selects the hybrid group and none selects X25519 when P-384 is offered. A control host that accepts the hybrid
+  group (a CDN) selects it from the same client. Observed from one network with the operating system's own trust and
+  genuine certificate issuers, so no proxy was re-signing the connection; other regions or edges may differ
+  **(unverified)**. `which_key_exchange_the_services_negotiate` repeats the measurement.
 - **Name lookups** (`fetchShortProfile`, for titling group chats and naming senders). When the directory is failing, the
   service's own Substrate backend answers 500 for **every id, even asked alone** (the error text names
   `IsVisibilityAllowedS2SRequest`), after its own 10 s limit (`500 in 10100 ms`); a batch with one such id fails as a whole,

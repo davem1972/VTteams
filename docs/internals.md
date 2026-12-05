@@ -154,6 +154,35 @@ update it in the same change when the mechanism changes. Facts about the service
   risk (empty draft, focus off the editor), so a silent refresh cannot retarget a send. The TEAMS tab asks nothing until
   shown, then rarely (a large answer); `:refresh`/F5 asks at once.
 
+## TLS and the key exchange
+
+Every TLS connection (ureq for Graph and the Teams web API, the Trouter `wss://` dial, the test server) takes its
+cryptography from `http::tls_provider`, which is `tls::provider`: `rustls`'s `aws-lc-rs` provider with the
+`prefer-post-quantum` feature, so the hybrid X25519MLKEM768 is the first key-exchange group offered, followed by X25519
+and the NIST curves. `ring` is
+not in the build: it has no ML-KEM. Trust is still the operating system's (`rustls-platform-verifier`). A server that
+does not know the hybrid group answers with another and the connection goes on, so nothing depends on the services
+changing. Each group of the provider is wrapped (`tls::Watched`), so a connection that ends up without a post-quantum part is
+written to the log once per host and group in a run, at `warn`: when a non-hybrid exchange completes (`complete`), and
+when the server takes only the X25519 half of the hybrid share (`complete_hybrid_component`). A group does not know the
+server's name, so the host comes on the thread: every agent's resolver (`tls::HostNoting`, given to `Agent::with_parts`
+in `http::build_agent`) records the host it is asked about, and the Trouter dial records its own, just before the
+handshake that happens on that thread. A request does its connect and its handshake on one thread and one at a time, so
+the recorded host is the right one; a handshake with no recorded host is reported as "(host not known)". Behind a proxy
+the resolver may be asked about the proxy, and the line then names that. A reused pooled connection does no exchange
+and says nothing. The record holds at most 256 host and group pairs. Tests: in `tls.rs`, one handshake for each of the
+three outcomes (a server that takes only P-384, only X25519, and the hybrid), a handshake with no named host, the
+resolver, and the bound; `a_classical_key_exchange_is_logged_against_the_host_of_the_request` in `http.rs` drives a real
+agent against a P-384-only server. Removing a report or the resolver's note fails them. `which_key_exchange_the_services_negotiate` is an ignored test that connects to the real hosts and
+prints what each chose, with a host that does accept the hybrid group as a control.
+
+What the services choose is measured, not assumed: the Microsoft hosts the backends use choose `secp384r1` whether the
+offer starts with the hybrid group or with X25519 (see `docs/teams-web-protocol.md`). So today's traffic to Microsoft
+is the same with or without this provider; the hybrid group is used the day a service accepts it. What is not
+covered: the certificate chains the services present (RSA; the client verifies them but cannot change them), the
+sealing of local files (XChaCha20-Poly1305 with a 256-bit key, which is not a CNSA 2.0 algorithm), and TLS in the
+sign-in browser, which is the browser's own.
+
 ## Push (Trouter)
 
 - A background connection (`teams/trouter.rs`): register, socket.io handshake, WebSocket dial on the host the answer

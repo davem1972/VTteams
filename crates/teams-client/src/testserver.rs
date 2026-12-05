@@ -203,29 +203,86 @@ const UNTRUSTED_CERT_DER_B64: &str = "MIIBbjCCARWgAwIBAgIUXZio62iEFvz6Ua/60wzqJf
 #[cfg(feature = "teams")]
 const UNTRUSTED_KEY_DER_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgnGLlZ4xBfT2LKgziP23aO+V5WdwW9ndlXifnduRxdz+hRANCAASCbHeea1y3gvK4CK/8VCm7T+JLae0vhiLrKkBWIyrMnGBTwFcCq+G/EU4ZdMoegQ70aIV513+5+VIledrPCm+8";
 
-/// A TLS server on a loopback port presenting a certificate that no system trusts. The handle says whether any
-/// application data ever arrived after the handshake: a client that distrusts the certificate ends the handshake with
-/// an alert and never sends its request, so it should answer alse. For testing that TLS verification is on.
+/// A certificate verifier that accepts anything, for tests of the handshake itself against the self-signed fixture.
 #[cfg(feature = "teams")]
-pub(crate) fn untrusted_tls_server() -> (u16, std::thread::JoinHandle<bool>) {
+#[derive(Debug)]
+pub(crate) struct AcceptAll(pub(crate) Arc<rustls::crypto::CryptoProvider>);
+
+#[cfg(feature = "teams")]
+impl rustls::client::danger::ServerCertVerifier for AcceptAll {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The certificate and private key that [`untrusted_tls_server`] presents.
+#[cfg(feature = "teams")]
+pub(crate) fn untrusted_identity() -> (
+    rustls::pki_types::CertificateDer<'static>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
     use base64::Engine;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let decode = |s: &str| {
         base64::engine::general_purpose::STANDARD
             .decode(s)
             .expect("the fixture is base64")
     };
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(decode(UNTRUSTED_CERT_DER_B64))],
-        PrivateKeyDer::try_from(decode(UNTRUSTED_KEY_DER_B64)).expect("a private key"),
+    (
+        rustls::pki_types::CertificateDer::from(decode(UNTRUSTED_CERT_DER_B64)),
+        rustls::pki_types::PrivateKeyDer::try_from(decode(UNTRUSTED_KEY_DER_B64))
+            .expect("a private key"),
     )
-    .expect("a usable certificate");
+}
+
+/// A TLS server on a loopback port presenting a certificate that no system trusts. The handle says whether any
+/// application data ever arrived after the handshake: a client that distrusts the certificate ends the handshake with
+/// an alert and never sends its request, so it should answer alse. For testing that TLS verification is on.
+#[cfg(feature = "teams")]
+pub(crate) fn untrusted_tls_server() -> (u16, std::thread::JoinHandle<bool>) {
+    untrusted_tls_server_with(crate::http::tls_provider())
+}
+
+/// [`untrusted_tls_server`] with the cryptography of `provider`, for a server that accepts only some key exchanges.
+#[cfg(feature = "teams")]
+pub(crate) fn untrusted_tls_server_with(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> (u16, std::thread::JoinHandle<bool>) {
+    let (cert, key) = untrusted_identity();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a usable certificate");
     let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     let port = listener.local_addr().expect("an address").port();
     let handle = std::thread::spawn(move || {

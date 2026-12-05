@@ -135,6 +135,8 @@ mod testdir;
 mod testserver;
 mod text;
 #[cfg(any(feature = "graph", feature = "teams"))]
+mod tls;
+#[cfg(any(feature = "graph", feature = "teams"))]
 mod watch;
 
 #[cfg(any(feature = "graph", feature = "teams"))]

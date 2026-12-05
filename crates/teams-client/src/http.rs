@@ -13,7 +13,12 @@ use std::time::{Duration, Instant};
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::transport::DefaultConnector;
 
+/// The cryptography every TLS connection of the backends uses: see [`crate::tls`].
+pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    crate::tls::provider()
+}
 /// Largest image download accepted, in bytes.
 const MAX_IMAGE_BYTES: u64 = 10_000_000;
 /// Largest file downloaded to be saved or copied, in bytes: it is held in memory whole.
@@ -84,6 +89,7 @@ fn build_agent(timeout: Duration, log: Option<&Arc<HeaderLog>>) -> Agent {
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(tls_provider())
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
@@ -95,7 +101,12 @@ fn build_agent(timeout: Duration, log: Option<&Arc<HeaderLog>>) -> Agent {
         Some(log) => builder.middleware(HeaderLog::layer(log)),
         None => builder,
     };
-    Agent::new_with_config(builder.build())
+    // The resolver only notes the host a connection is for, so the log can name it (see `tls`).
+    Agent::with_parts(
+        builder.build(),
+        DefaultConnector::default(),
+        crate::tls::HostNoting::default(),
+    )
 }
 
 /// An agent for talking to a program on this computer over plain HTTP (the browser's DevTools port). It never uses a
@@ -758,6 +769,79 @@ mod tests {
     use crate::testserver::{Reply, serve};
 
     #[test]
+    fn tls_prefers_the_hybrid_post_quantum_key_exchange_and_still_offers_the_classical_one() {
+        use rustls::NamedGroup;
+        let names: Vec<NamedGroup> = tls_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names.first(), Some(&NamedGroup::X25519MLKEM768));
+        // A server that does not know the hybrid group must still be reachable.
+        assert!(names.contains(&NamedGroup::X25519), "{names:?}");
+    }
+
+    /// Which key exchange each service the backends talk to agrees to, by name. It needs the network and prints; run
+    /// it by hand: `cargo test -p teams-client which_key_exchange -- --ignored --nocapture`.
+    #[cfg(feature = "teams")]
+    #[test]
+    #[ignore = "needs the network"]
+    #[allow(
+        clippy::print_stdout,
+        reason = "a measurement run by hand, whose output is the point"
+    )]
+    fn which_key_exchange_the_services_negotiate() {
+        use rustls::ClientConfig;
+        use rustls::pki_types::ServerName;
+        use rustls_platform_verifier::BuilderVerifierExt;
+        use std::net::TcpStream;
+        // What this client offers by default, and what `ring` (X25519, P-256 and P-384, no ML-KEM) would have offered.
+        let mut classical = (*tls_provider()).clone();
+        classical.kx_groups.retain(|g| {
+            matches!(
+                g.name(),
+                rustls::NamedGroup::X25519
+                    | rustls::NamedGroup::secp256r1
+                    | rustls::NamedGroup::secp384r1
+            )
+        });
+        let offers = [
+            ("default", tls_provider()),
+            ("classical only", Arc::new(classical)),
+        ];
+        for host in [
+            "graph.microsoft.com",
+            "login.microsoftonline.com",
+            "teams.microsoft.com",
+            "substrate.office.com",
+            "amer.ng.msg.teams.microsoft.com",
+            // A control: a host known to accept the hybrid group, to tell a service that does not from a client that
+            // never offered it.
+            "www.cloudflare.com",
+        ] {
+            for (label, provider) in &offers {
+                let config = Arc::new(
+                    ClientConfig::builder_with_provider(provider.clone())
+                        .with_safe_default_protocol_versions()
+                        .expect("protocol versions")
+                        .with_platform_verifier()
+                        .expect("the platform verifier")
+                        .with_no_client_auth(),
+                );
+                let Ok(mut tcp) = TcpStream::connect((host, 443)) else {
+                    println!("{host}: no connection");
+                    continue;
+                };
+                let mut conn = rustls::ClientConnection::new(
+                    config,
+                    ServerName::try_from(host.to_owned()).expect("a name"),
+                )
+                .expect("a client");
+                let outcome = conn.complete_io(&mut tcp).map(|_| ());
+                let group = conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name()));
+                println!("{host} ({label}): {group:?} {outcome:?}");
+            }
+        }
+    }
+    #[test]
     fn a_failure_to_prepare_the_request_reads_as_not_sent_and_is_never_a_possible_delivery() {
         let agent = agent(Duration::from_secs(1));
         let body = serde_json::json!({});
@@ -817,6 +901,7 @@ mod tests {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(tls_provider())
                     .disable_verification(true)
                     .build(),
             )
@@ -826,6 +911,27 @@ mod tests {
             .get(&format!("https://127.0.0.1:{port}/"))
             .call();
         assert!(server.join().unwrap(), "the request reached the server");
+    }
+
+    /// The agent names the host of a connection that ends up classical: its resolver notes the host, and the handshake
+    /// that follows on the same thread is reported against it. The server accepts P-384 only, and the request fails
+    /// on the certificate after the key exchange.
+    #[cfg(feature = "teams")]
+    #[test]
+    fn a_classical_key_exchange_is_logged_against_the_host_of_the_request() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::secp384r1);
+        let (port, server) = crate::testserver::untrusted_tls_server_with(Arc::new(provider));
+        let _ = agent(Duration::from_secs(5))
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call();
+        let _ = server.join();
+        assert!(
+            crate::tls::tests::reported("127.0.0.1", rustls::NamedGroup::secp384r1),
+            "the connection to 127.0.0.1 was not reported"
+        );
     }
 
     #[cfg(feature = "teams")]

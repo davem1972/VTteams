@@ -343,7 +343,9 @@ fn dial(reg: &Registration, endpoint: &str, sid: &str, skype: &str) -> Result<So
     // The OS's own certificate validator decides trust (Windows chain validation, including the Disallowed
     // Certificates store; macOS `Security.framework`), the same as `http::agent`'s `RootCerts::PlatformVerifier`
     // uses for every other request — one TLS stack and one trust policy for the whole backend.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // The handshake is made on this thread; the log names the host it was for.
+    crate::tls::note_host(&host);
+    let provider = crate::http::tls_provider();
     let tls_config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::transport("dial the push channel", e))?

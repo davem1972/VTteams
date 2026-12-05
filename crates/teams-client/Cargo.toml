@@ -14,7 +14,7 @@ publish = false
 default = ["graph", "teams"]
 # Microsoft Graph: device-code sign-in and the documented chats API. `base64` is for `shares.rs`, which both
 # backends use to resolve a SharePoint/OneDrive attachment to a direct download.
-graph = ["dep:ureq", "dep:url", "dep:base64", "dep:log", "dep:serde", "dep:serde_json"]
+graph = ["dep:ureq", "dep:rustls", "dep:url", "dep:base64", "dep:log", "dep:serde", "dep:serde_json"]
 # The Teams web API, signed in through the user's own browser (adds the DevTools driver). The one `wss://` dial
 # (the Trouter push connection, `teams/trouter.rs`) wraps its own TLS by hand with `rustls` + `rustls-platform-verifier`
 # (below `[dependencies]`), the same stack `ureq`'s own `rustls` feature already pulls in for every HTTPS call, so
@@ -29,13 +29,13 @@ base64 = { version = "0.23", optional = true }
 chrono.workspace = true
 image.workspace = true
 log = { workspace = true, optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = "2.0.21"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"], optional = true }
-# `rustls-no-provider` + `_ring` + `platform-verifier` (rather than the `rustls` shorthand feature, which also pulls
+# `rustls-no-provider` + `platform-verifier` (the provider, `aws-lc-rs`, is given to each connection by `http::tls_provider`) (rather than the `rustls` shorthand feature, which also pulls
 # in a bundled Mozilla root list via `rustls-webpki-roots` that `RootCerts::PlatformVerifier` below makes unused):
 # verified live, 2026-11-09, that `rustls-platform-verifier` gives equal-or-better trust decisions than `native-tls`
 # did on every OS (it delegates to the real OS certificate validator — Windows' chain validation, which honours the
@@ -43,7 +43,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # than just harvesting root certs the way plain `rustls-native-certs`/bundled `webpki-roots` would), while removing
 # the OpenSSL build dependency `native-tls` needed on Linux and fitting `#![forbid(unsafe_code)]` far better than a
 # C library does.
-ureq = { version = "3.5.0", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier", "json", "gzip"], optional = true }
+ureq = { version = "3.5.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json", "gzip"], optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
