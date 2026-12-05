@@ -342,3 +342,186 @@ fn what_the_agent_reports_as_its_own_default_is_shown_and_its_choices_are_listed
     // A setting the agent says nothing about still says that it chooses.
     assert!(screen.contains("the agent's own default"), "{screen}");
 }
+
+/// The assistant of `session` calls one of the Teams tools; the answer, when there is one, arrives on the receiver.
+fn call_tool(
+    app: &mut App,
+    session: crate::agent::SessionId,
+    name: &str,
+    arguments: serde_json::Value,
+) -> std::sync::mpsc::Receiver<crate::agent::mcp::McpResponse> {
+    let (response, received) = std::sync::mpsc::sync_channel(1);
+    app.on_mcp_request(crate::agent::mcp::McpRequest {
+        session,
+        protocol_version: None,
+        method: crate::agent::mcp::McpMethod::Call {
+            name: name.into(),
+            arguments,
+        },
+        response,
+    });
+    received
+}
+
+/// Whether the call was an error, and what it said, once the app has had the ticks it needs to answer.
+fn answer_of(
+    app: &mut App,
+    received: &std::sync::mpsc::Receiver<crate::agent::mcp::McpResponse>,
+) -> Option<(bool, String)> {
+    for _ in 0..200 {
+        app.on_tick();
+        if let Ok(crate::agent::mcp::McpResponse::Result(value)) = received.try_recv() {
+            return Some((
+                value["isError"].as_bool().unwrap_or(false),
+                value["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            ));
+        }
+    }
+    None
+}
+
+/// Open the settings of the open chat's assistant, flip "Reach all chats" (the last field) and save.
+fn toggle_reach_all_chats(app: &mut App) {
+    app.open_agent_settings();
+    for _ in 0..5 {
+        press(app, KeyCode::Tab, KeyModifiers::NONE);
+    }
+    press(app, KeyCode::Char(' '), KeyModifiers::NONE);
+    ctrl_s(app);
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn a_chats_assistant_reaches_only_that_chat_until_the_person_allows_all_chats() {
+    let (mut app, outbound, chat) = app_in_a_chat();
+    let other = app.chats.items()[1].id.clone();
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    let session = app.bound_session_of(&chat).unwrap();
+    let prompt = |outbound: &Arc<std::sync::Mutex<Vec<Outbound>>>| {
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                Outbound::Prompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    say(&mut app, "what did Alex say?");
+    assert!(
+        prompt(&outbound).contains("You can reach only this chat."),
+        "the agent is told so in its first prompt"
+    );
+
+    // Anything that names another conversation, or lists them, is refused at once and reads nothing.
+    for (tool, arguments) in [
+        (
+            "teams_read_messages",
+            serde_json::json!({ "conversation_id": other }),
+        ),
+        (
+            "teams_search",
+            serde_json::json!({ "conversation_id": other, "query": "x" }),
+        ),
+        (
+            "teams_wait_for_messages",
+            serde_json::json!({ "conversation_id": other }),
+        ),
+        ("teams_list_chats", serde_json::json!({})),
+        ("teams_list_teams", serde_json::json!({})),
+    ] {
+        let received = call_tool(&mut app, session, tool, arguments);
+        let (is_error, text) = answer_of(&mut app, &received).expect(tool);
+        assert!(
+            is_error && text.contains("bound to one conversation"),
+            "{tool}: {text}"
+        );
+    }
+    assert!(app.watches.is_empty(), "no watch was started");
+    assert!(
+        !app.states.contains_key(&other),
+        "the other chat was not even opened for reading"
+    );
+
+    // Its own chat, and who the person is, are not in question.
+    for (tool, arguments) in [
+        (
+            "teams_read_messages",
+            serde_json::json!({ "conversation_id": chat }),
+        ),
+        ("teams_me", serde_json::json!({})),
+    ] {
+        let received = call_tool(&mut app, session, tool, arguments);
+        let (is_error, text) = answer_of(&mut app, &received).expect(tool);
+        assert!(
+            !text.contains("bound to one conversation"),
+            "{tool}: {text}"
+        );
+        assert!(!is_error, "{tool}: {text}");
+    }
+
+    // The person allows all chats: the same call now goes through, and the next prompt says so.
+    toggle_reach_all_chats(&mut app);
+    let received = call_tool(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": other }),
+    );
+    let (_, text) = answer_of(&mut app, &received).expect("answered");
+    assert!(!text.contains("bound to one conversation"), "{text}");
+    say(&mut app, "and in the other one?");
+    let told = prompt(&outbound);
+    assert!(
+        told.contains("Go to other conversations only when asked")
+            && !told.contains("can reach only"),
+        "{told}"
+    );
+
+    // Taking it away again ends a watch it had allowed on another chat, and refuses the next call.
+    let watch = call_tool(
+        &mut app,
+        session,
+        "teams_wait_for_messages",
+        serde_json::json!({ "conversation_id": other }),
+    );
+    app.on_tick();
+    assert_eq!(app.watches.len(), 1);
+    toggle_reach_all_chats(&mut app);
+    assert!(app.watches.is_empty());
+    let (is_error, text) = answer_of(&mut app, &watch).expect("the watch was ended");
+    assert!(is_error && text.contains("no longer allows"), "{text}");
+    let received = call_tool(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": other }),
+    );
+    let (is_error, _) = answer_of(&mut app, &received).unwrap();
+    assert!(is_error);
+}
+
+#[test]
+fn the_unbound_main_session_is_not_held_to_a_conversation() {
+    let (mut app, _, chat) = app_in_a_chat();
+    let main = app.main_agent_session_id().unwrap();
+    let received = call_tool(&mut app, main, "teams_list_chats", serde_json::json!({}));
+    let (is_error, text) = answer_of(&mut app, &received).expect("answered");
+    assert!(!text.contains("bound to one conversation"), "{text}");
+    assert!(!is_error, "{text}");
+    let received = call_tool(
+        &mut app,
+        main,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": chat }),
+    );
+    let (_, text) = answer_of(&mut app, &received).expect("answered");
+    assert!(!text.contains("bound to one conversation"), "{text}");
+}

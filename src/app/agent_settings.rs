@@ -198,13 +198,21 @@ impl App {
         }
         let state = agent.additional_sessions.get_mut(&session);
         if let Some(state) = state {
-            if old.instructions != new.instructions {
-                // The next prompt carries the briefing again, with the new instructions in it.
+            if old.instructions != new.instructions || old.all_chats != new.all_chats {
+                // The next prompt carries the briefing again, with the new instructions and reach in it.
                 state.briefed = false;
             }
             if old.directories != new.directories {
                 notes.push("folders apply when the assistant next loads");
             }
+        }
+        if old.all_chats && !new.all_chats {
+            // A watch on another conversation was allowed by the setting that has just been taken away.
+            self.end_watches(
+                Some(session),
+                "the person no longer allows this assistant to reach other chats",
+            );
+            notes.push("its waiting watches ended");
         }
         self.save_agent_sessions();
         let said = if notes.is_empty() {
@@ -313,6 +321,10 @@ fn settings_fields(current: &ChatSettings, defaults: &Defaults) -> Vec<Field> {
                 "The agent's own (Claude: default, acceptEdits, plan). Empty keeps the one shown.",
             ))
             .validate_text(ChatSettings::name_error),
+        Field::checkbox("all_chats", "Reach all chats", current.all_chats).help(
+            "Off: the assistant reads, searches and watches only this chat, and cannot list your others. \
+             On: it can reach every chat and channel you can, and what it reads goes to its provider.",
+        ),
     ]
 }
 /// What the form holds, as settings: trimmed, and empty meaning "not set".
@@ -337,5 +349,6 @@ fn read_settings(form: &Form) -> ChatSettings {
         model: name("model"),
         effort: name("effort"),
         mode: name("mode"),
+        all_chats: form.checked("all_chats").unwrap_or(false),
     }
 }

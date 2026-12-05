@@ -12,6 +12,7 @@ pub mod confirm;
 pub mod link;
 pub mod mcp;
 pub mod permit;
+pub mod scope;
 pub mod tools;
 pub mod transcript;
 

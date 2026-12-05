@@ -403,8 +403,16 @@ update it in the same change when the mechanism changes. Facts about the service
   always answered: on arrival, on timeout, on sign-out, when its turn ends (`end_watches` from `PromptFinished`) and
   when the agent exits. Anything added that can hold a request must do the same. Messages go back as tool results
   (data), never as a prompt: see "Watching a conversation" in `docs/details.md`.
-- Each session owns its composer, transcript, prompt state and tool registry. A binding does not restrict account-level
-  read tools. The bound chat is the open one, so it is read and marked read like any chat; one that is not open is
+- Each session owns its composer, transcript, prompt state and tool registry. **A bound session's reads are limited to
+  its conversation** (`agent/scope.rs`: `Reach::of(kind, all_chats)` and `Reach::refusal`, called from
+  `App::reach_refusal` at the top of the tool-call branch of `on_mcp_request`, before the watch, write and read paths).
+  The check is exact string equality on `conversation_id` and refuses by default: a tool that is not a write and is not
+  named in `refusal` is refused, so a new read tool must be given its place there. `ChatSettings::all_chats` (the last
+  field of the settings dialog) lifts it; `apply_agent_settings` re-briefs on a change and ends the session's watches
+  when it is turned off. Writes are deliberately outside it (each is a reviewed draft naming its recipient). The main
+  and workspace sessions are bound to nothing and unrestricted. The briefing's reach text has to follow `Reach`
+  (`briefing::briefing` takes `all_chats`), or the agent is told it can reach what is refused. The bound chat is the
+  open one, so it is read and marked read like any chat; one that is not open is
   polled quietly.
 - **Attachments** (`app/attachments.rs`, held per session in `AgentHost.attachments`; chips on the prompt box's bottom
   border, `ui::attachment_chips`). Only while prompting, three ways in: a paste (terminal or Ctrl-V text) that

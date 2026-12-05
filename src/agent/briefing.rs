@@ -18,8 +18,12 @@ const OPEN: &str = "<vtteams-briefing>";
 const CLOSE: &str = "</vtteams-briefing>";
 
 /// The briefing for one session, in its tags and followed by a blank line, to be put straight before the first prompt.
-pub fn briefing(kind: &SessionKind, instructions: &str) -> String {
-    format!("{OPEN}\n{}\n{CLOSE}\n\n", briefing_text(kind, instructions))
+/// `all_chats` is whether the person lets this session's assistant reach every chat (see [`super::scope`]).
+pub fn briefing(kind: &SessionKind, instructions: &str, all_chats: bool) -> String {
+    format!(
+        "{OPEN}\n{}\n{CLOSE}\n\n",
+        briefing_text(kind, instructions, all_chats)
+    )
 }
 
 /// `text` without a briefing at its very start, which is the only place one is ever put. A tag anywhere else, such as
@@ -34,7 +38,12 @@ pub fn strip(text: &str) -> &str {
     }
 }
 
-fn briefing_text(kind: &SessionKind, instructions: &str) -> String {
+/// Said to an assistant that may reach only its own conversation, so it does not spend calls finding out.
+const NARROW: &str = "Reading, searching or watching any other conversation is refused, and so is listing chats or \
+     teams. If the user needs something from another conversation, say so: they can allow it with \"Reach all chats\" \
+     in this chat's assistant settings.";
+
+fn briefing_text(kind: &SessionKind, instructions: &str, all_chats: bool) -> String {
     let mut text = String::from(
         "You are working inside vtteams, a terminal client for Microsoft Teams. Your Teams tools are connected through \
          the MCP server named vtteams (teams_list_chats, teams_read_messages, teams_search, teams_me, \
@@ -63,12 +72,23 @@ fn briefing_text(kind: &SessionKind, instructions: &str) -> String {
         SessionKind::Channel(id) if plain_id(id) => Some(("channel", id)),
         _ => None,
     };
+    let narrow = super::scope::Reach::of(kind, all_chats).is_narrow();
     match focus {
-        Some((what, id)) => text.push_str(&format!(
-            "\n\nThis session is focused on one {what}, with conversation_id {id}. Questions about what was said, \
-             decided or done mean this {what} unless the user names something else: read it with \
-             teams_read_messages using that conversation_id, and search it with teams_search, before answering. \
-             Go to other conversations only when asked."
+        Some((what, id)) => {
+            text.push_str(&format!(
+                "\n\nThis session is focused on one {what}, with conversation_id {id}. Questions about what was said, \
+                 decided or done mean this {what} unless the user names something else: read it with \
+                 teams_read_messages using that conversation_id, and search it with teams_search, before answering. "
+            ));
+            if narrow {
+                text.push_str(&format!("You can reach only this {what}. {NARROW}"));
+            } else {
+                text.push_str("Go to other conversations only when asked.");
+            }
+        }
+        // A conversation whose id is not passed on can still be all the session may reach.
+        None if narrow => text.push_str(&format!(
+            "\n\nThis session is bound to one conversation and can reach only that one. {NARROW}"
         )),
         None => text.push_str(
             "\n\nThis session is not tied to one conversation: you can reach all of the user's chats and channels. \
@@ -108,22 +128,51 @@ mod tests {
 
     #[test]
     fn a_bound_session_is_focused_on_its_conversation() {
-        let chat = briefing(&SessionKind::Chat("19:abc-123@thread.v2".into()), "");
+        let chat = briefing(&SessionKind::Chat("19:abc-123@thread.v2".into()), "", false);
         assert!(
             chat.contains("conversation_id 19:abc-123@thread.v2"),
             "{chat}"
         );
         assert!(chat.contains("focused on one chat"), "{chat}");
-        assert!(chat.contains("Go to other conversations only when asked"));
         assert!(!chat.contains("all of the user's chats"), "{chat}");
-        let channel = briefing(&SessionKind::Channel("19:xyz@thread.tacv2".into()), "");
+        let channel = briefing(
+            &SessionKind::Channel("19:xyz@thread.tacv2".into()),
+            "",
+            false,
+        );
         assert!(channel.contains("focused on one channel"));
+    }
+
+    #[test]
+    fn a_bound_session_is_told_it_reaches_only_its_conversation_unless_all_chats_are_allowed() {
+        let kind = SessionKind::Chat("19:abc-123@thread.v2".into());
+        let narrow = briefing(&kind, "", false);
+        assert!(narrow.contains("You can reach only this chat."), "{narrow}");
+        assert!(narrow.contains("\"Reach all chats\""), "{narrow}");
+        assert!(!narrow.contains("Go to other conversations only when asked"));
+
+        let wide = briefing(&kind, "", true);
+        assert!(
+            wide.contains("Go to other conversations only when asked"),
+            "{wide}"
+        );
+        assert!(!wide.contains("can reach only"), "{wide}");
+
+        // An id that is not passed on is still all the session may reach.
+        let hidden = briefing(&SessionKind::Chat("19:a b".into()), "", false);
+        assert!(!hidden.contains("conversation_id"), "{hidden}");
+        assert!(hidden.contains("can reach only that one"), "{hidden}");
+        // An unbound session has no conversation to be held to, whatever the setting.
+        assert_eq!(
+            briefing(&SessionKind::Main, "", false),
+            briefing(&SessionKind::Main, "", true)
+        );
     }
 
     #[test]
     fn an_unbound_session_is_told_it_can_reach_every_chat() {
         for unbound in [SessionKind::Main, SessionKind::Workspace] {
-            let text = briefing(&unbound, "");
+            let text = briefing(&unbound, "", false);
             assert!(!text.contains("conversation_id"), "{text}");
             assert!(
                 text.contains("all of the user's chats and channels"),
@@ -141,7 +190,7 @@ mod tests {
             SessionKind::Main,
             SessionKind::Chat("19:a@thread.v2".into()),
         ] {
-            let text = briefing(&kind, "");
+            let text = briefing(&kind, "", false);
             assert!(text.contains("vtteams"));
             assert!(text.contains("load them before use"));
             assert!(text.contains("teams_wait_for_messages"));
@@ -158,7 +207,7 @@ mod tests {
             SessionKind::Main,
             SessionKind::Chat("19:a@thread.v2".into()),
         ] {
-            let text = briefing(&kind, "");
+            let text = briefing(&kind, "", false);
             assert!(text.contains("latest message or the last few"), "{text}");
             assert!(text.contains("NEWEST messages, oldest to newest"), "{text}");
             assert!(
@@ -173,7 +222,7 @@ mod tests {
     #[test]
     fn the_briefing_is_found_and_removed_only_at_the_start_of_a_message() {
         let kind = SessionKind::Chat("19:a@thread.v2".into());
-        let sent = format!("{}what was the last build?", briefing(&kind, ""));
+        let sent = format!("{}what was the last build?", briefing(&kind, "", false));
         assert_eq!(strip(&sent), "what was the last build?");
         assert_eq!(strip("no briefing here"), "no briefing here");
         // A person's own text that mentions the tags is theirs to keep.
@@ -193,6 +242,7 @@ mod tests {
         let text = briefing(
             &SessionKind::Main,
             "Keep this\u{202e} hidden\nand this \u{e001} too.",
+            false,
         );
         assert!(!text.contains(['\u{202e}', '\u{e001}']), "{text:?}");
         assert!(text.contains("Keep this hidden\nand this  too."), "{text}");
@@ -207,9 +257,9 @@ mod tests {
             "19:abc\"; drop",
             &"a".repeat(MAX_ID_BYTES + 1),
         ] {
-            let text = briefing(&SessionKind::Chat(hostile.to_owned()), "");
+            let text = briefing(&SessionKind::Chat(hostile.to_owned()), "", true);
             assert!(!text.contains("conversation_id"), "{hostile:?}");
-            assert_eq!(text, briefing(&SessionKind::Main, ""), "{hostile:?}");
+            assert_eq!(text, briefing(&SessionKind::Main, "", true), "{hostile:?}");
         }
     }
 }

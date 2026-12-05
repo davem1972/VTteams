@@ -85,6 +85,9 @@ pub struct ChatSettings {
     /// The agent's permission mode; none keeps the profile's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// The assistant may read, search and list every conversation the account can see. Off, it reaches only this chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_chats: bool,
 }
 
 impl ChatSettings {
@@ -179,6 +182,7 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("high".into()),
             mode: Some("default".into()),
+            all_chats: true,
         };
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(
@@ -187,6 +191,23 @@ mod tests {
         );
         assert!(settings.is_valid() && !settings.is_default());
         assert_eq!(settings.directory_paths(), [PathBuf::from(absolute())]);
+    }
+
+    #[test]
+    fn reaching_all_chats_is_off_unless_the_person_turned_it_on() {
+        // A file with nothing about it, or an old one from before the setting, keeps the narrow reach.
+        let none = serde_json::from_str::<ChatSettings>("{}").unwrap();
+        assert!(!none.all_chats);
+        let on = ChatSettings {
+            all_chats: true,
+            ..ChatSettings::default()
+        };
+        assert!(!on.is_default());
+        assert_eq!(serde_json::to_string(&on).unwrap(), r#"{"all_chats":true}"#);
+        assert!(
+            serde_json::from_str::<ChatSettings>(r#"{"all_chats":"yes"}"#).is_err(),
+            "only a real boolean turns it on"
+        );
     }
 
     #[test]

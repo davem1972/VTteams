@@ -746,7 +746,8 @@ mod tests {
 
     #[test]
     fn a_replayed_history_rebuilds_the_turns_in_order_without_the_briefing() {
-        let briefing = crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "");
+        let briefing =
+            crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "", false);
         let mut transcript = Transcript::default();
         transcript.begin_replay();
         for update in [
@@ -782,7 +783,8 @@ mod tests {
 
     #[test]
     fn the_briefing_is_gone_as_soon_as_the_user_message_is_complete_not_when_the_load_ends() {
-        let briefing = crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "");
+        let briefing =
+            crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "", false);
         let mut transcript = Transcript::default();
         transcript.begin_replay();
         transcript.replay(user(&format!("{briefing}the question")));
@@ -800,7 +802,8 @@ mod tests {
 
     #[test]
     fn a_user_message_that_arrives_in_pieces_is_one_row() {
-        let briefing = crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "");
+        let briefing =
+            crate::agent::briefing::briefing(&crate::agent::SessionKind::Main, "", false);
         let mut transcript = Transcript::default();
         transcript.begin_replay();
         // The briefing itself can be split across chunks; it is only taken out once the message is whole.

@@ -2489,7 +2489,7 @@ fn earlier_exchange() -> Vec<crate::agent::SessionUpdate> {
             message_id: None,
             text: format!(
                 "{}what was the last build?",
-                crate::agent::briefing::briefing(&SessionKind::Main, "")
+                crate::agent::briefing::briefing(&SessionKind::Main, "", false)
             ),
         },
         SessionUpdate::ToolCall {

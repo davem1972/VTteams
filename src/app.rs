@@ -1887,17 +1887,18 @@ impl App {
         }
         // The first prompt of a session carries the briefing; the transcript shows only what the person typed.
         let briefing = self.agent.as_ref().and_then(|agent| {
-            let (kind, briefed, instructions) = if session == agent.session {
-                (SessionKind::Main, agent.briefed, String::new())
+            let (kind, briefed, instructions, all_chats) = if session == agent.session {
+                (SessionKind::Main, agent.briefed, String::new(), false)
             } else {
                 let state = agent.additional_sessions.get(&session)?;
                 (
                     state.kind.clone(),
                     state.briefed,
                     state.settings.instructions.clone(),
+                    state.settings.all_chats,
                 )
             };
-            (!briefed).then(|| crate::agent::briefing::briefing(&kind, &instructions))
+            (!briefed).then(|| crate::agent::briefing::briefing(&kind, &instructions, all_chats))
         });
         let wire_text = match &briefing {
             Some(briefing) => format!("{briefing}{text}"),
@@ -3795,6 +3796,19 @@ impl App {
         ids
     }
 
+    /// Why `session` may not make this call, when the conversation it is bound to is all it may reach. The main session
+    /// and a workspace are bound to nothing, and a chat's assistant may be allowed every chat in its settings.
+    fn reach_refusal(
+        &self,
+        session: SessionId,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<&'static str> {
+        let state = self.agent.as_ref()?.additional_sessions.get(&session)?;
+        crate::agent::scope::Reach::of(&state.kind, state.settings.all_chats)
+            .refusal(tool, arguments)
+    }
+
     fn on_mcp_request(&mut self, request: McpRequest) {
         if request.protocol_version.is_some() {
             log::debug!("assistant MCP request included per-request protocol version metadata");
@@ -3842,6 +3856,14 @@ impl App {
                     request.session,
                     if known { name.as_str() } else { "(unknown)" }
                 );
+                if let Some(refusal) = self.reach_refusal(request.session, &name, &arguments) {
+                    log::info!(
+                        "assistant: session {:?} call refused: outside the conversation it is bound to",
+                        request.session
+                    );
+                    send_tool_response(request.response, ToolResult::error(refusal));
+                    return;
+                }
                 if name == "teams_wait_for_messages" {
                     self.start_watch(request.session, &arguments, request.response);
                     return;

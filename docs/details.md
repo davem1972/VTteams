@@ -68,7 +68,8 @@ to something earlier; the conversation's newest topic wins; topics are kept apar
 recently discussed; and an unclear reference is taken as the latest message, saying which was taken.
 `teams_read_messages` returns the newest messages (at most 20, oldest to newest, so the last is the latest) and its
 continuation goes back in time; when a result is cut for size it is the oldest rows that wait, never the newest. A chat or channel
-assistant adds the conversation id and says to use it for "this chat". The id is passed only if it is made of letters, digits and
+assistant adds the conversation id and says to use it for "this chat", and, unless the chat allows all chats, that it
+can reach only that conversation and how the person can allow more. The id is passed only if it is made of letters, digits and
 `:@._;=-` (at most 256 bytes), and a title is never included, because other people write titles. The tab shows only what the
 person typed.
 
@@ -136,7 +137,9 @@ Each chat's assistant has its own settings, in a dialog that opens the first tim
 chat, so that they are in place before the assistant starts, and from `:agent settings` afterwards: more **folders** the
 agent may work in (absolute paths, or starting with `~` for your home folder on every system (`USERPROFILE` on Windows), added to its profile's working directory as `additionalDirectories`), **instructions**
 for the chat (told to the agent after vtteams's own briefing, and it is told they replace any earlier ones), and the
-**model**, **effort** and **permission mode** to ask for, which come before the profile's. Empty means the profile's. A
+**model**, **effort** and **permission mode** to ask for, which come before the profile's (empty means the profile's), and
+**Reach all chats**, a checkbox that is off by default and lets the assistant read, search, watch and list every
+conversation the account can, not only this one. A
 running assistant takes a changed model, effort or mode at once and a changed instruction with the next prompt; folders
 apply when it next loads, and an emptied model, effort or mode returns to the profile's at the next start. The settings
 are kept with the chat's saved session, using the same key-dependent sealed or plaintext storage described above. In the
@@ -157,8 +160,16 @@ selects it. Tool calls and thoughts are not stops.
 Chats with an assistant that are not open are quietly polled on their
 existing schedule. The chat that is open is read, and marked read, as any chat is.
 
-Every assistant session can use the read tools for the signed-in account; a binding is context, not a per-conversation
-permission boundary. Writes use the same backend capabilities as the human UI and are checked against
+An assistant bound to a chat or channel may read only that conversation. Before a tool runs, vtteams compares the
+`conversation_id` of `teams_read_messages`, `teams_search` and `teams_wait_for_messages` with the bound conversation's id
+(an exact match), and refuses a different one, and also `teams_list_chats`, `teams_list_teams` and any tool it does not
+know, with a result that says why and how to allow more; nothing is read or started. `teams_me` is not limited. The
+chat's "Reach all chats" setting (off by default) removes the limit for that chat at once; turning it off again ends the
+session's waiting watches. The main session and a workspace session are bound to nothing and are not limited. The limit
+does not cover writes, each of which is a draft you review with its recipient named, or what the agent reads with its own
+tools.
+
+Writes use the same backend capabilities as the human UI and are checked against
 `assistant_confirm`. With `always`, each prepared operation requires approval. With `session`, approval arms that ACP
 session and conversation in memory until the process exits, allowing later link-free writes without a dialog. Writes with
 link or image destinations always require a new review; unverifiable HTML cannot be approved. At most 256 session and
