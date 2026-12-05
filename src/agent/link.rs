@@ -191,7 +191,54 @@ pub enum SessionUpdate {
         title: Option<String>,
         /// Where the call has got to, when the agent says.
         status: Option<ToolStatus>,
+        /// What sort of call it is, as the agent says (ACP's `kind`); only the announcement carries it reliably.
+        kind: Option<ToolKind>,
+        /// This is the announcement of the call (`tool_call`), not a later update of it (`tool_call_update`).
+        announced: bool,
     },
+}
+
+/// What sort of thing an agent's tool call does, as ACP names it. The agent chooses it, and an unknown name is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// Reading files or data.
+    Read,
+    /// Changing files or content.
+    Edit,
+    /// Removing files or data.
+    Delete,
+    /// Moving or renaming files.
+    Move,
+    /// Searching for information.
+    Search,
+    /// Running commands or code.
+    Execute,
+    /// Internal reasoning or planning.
+    Think,
+    /// Retrieving external data.
+    Fetch,
+    /// Switching the session's mode.
+    SwitchMode,
+    /// Anything else, including a name this program does not know.
+    Other,
+}
+
+impl ToolKind {
+    /// The kind a protocol name stands for.
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "read" => Self::Read,
+            "edit" => Self::Edit,
+            "delete" => Self::Delete,
+            "move" => Self::Move,
+            "search" => Self::Search,
+            "execute" => Self::Execute,
+            "think" => Self::Think,
+            "fetch" => Self::Fetch,
+            "switch_mode" => Self::SwitchMode,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// How far an agent's tool call has got.
@@ -381,6 +428,9 @@ pub enum Inbound {
         effort: ConfigChoice,
         mode: ConfigChoice,
     },
+    /// The permission mode of a session changed, as the agent says (`current_mode_update`, or a changed mode option):
+    /// the mode's id, cleaned and bounded.
+    SessionMode { session: SessionId, mode: String },
     /// An earlier session could not be loaded (the agent no longer has it, or refused). The host decides what to do;
     /// nothing was opened.
     LoadFailed { local_id: SessionId },

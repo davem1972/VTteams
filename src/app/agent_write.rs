@@ -5,6 +5,7 @@ use crate::agent::SessionId;
 use crate::agent::confirm::{WriteFinish, WriteState};
 use crate::agent::mcp::McpResponse;
 use crate::agent::permit::WritePermit;
+use crate::agent::reads::{self, Place, Who};
 use crate::agent::tools::{self, PreparedWrite, WriteInput, WriteIntent, WriteOperation};
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
@@ -21,7 +22,72 @@ pub(super) struct FinishedAgentWrite {
     pub(super) edited: Option<String>,
 }
 
+/// The row a dialog shows when session mode is on but this write's approval cannot cover later ones.
+fn withheld_notice(reason: &str) -> String {
+    format!(
+        "Session mode: Allow covers this write only, because {reason}. Later writes will ask again."
+    )
+}
+
+/// `permit` with the rows a person must see before allowing: why this approval cannot cover later writes (in session
+/// mode only), then what the session has read.
+fn with_notices(mut permit: WritePermit, withheld: Option<&str>, rows: &[String]) -> WritePermit {
+    if let Some(reason) = withheld {
+        permit = permit.with_notice(withheld_notice(reason));
+    }
+    for row in rows {
+        permit = permit.with_notice(row.clone());
+    }
+    permit
+}
+
 impl App {
+    /// Who can see a conversation, leaving out the signed-in person: a chat's members, if the roster is known.
+    fn who_sees(&self, id: &str) -> Who {
+        let me = self.me_id();
+        match self.chats.items().iter().find(|chat| chat.id == id) {
+            Some(chat) if !chat.members.is_empty() => Who::People(
+                chat.members
+                    .iter()
+                    .filter(|member| member.id != me)
+                    .map(|member| member.id.clone())
+                    .collect(),
+            ),
+            _ => Who::Unknown,
+        }
+    }
+
+    /// A conversation the assistant read, named for a dialog row and with who can see it.
+    fn read_place(&self, id: &str) -> Place {
+        let label = if let Some(chat) = self.chats.items().iter().find(|chat| chat.id == id) {
+            chat.title(self.me_id())
+        } else if let Some((team, channel, _)) = self.channel_target(id) {
+            format!("{team} › {}", channel.name)
+        } else {
+            "a conversation that is no longer listed".to_owned()
+        };
+        Place {
+            label: reads::short_label(&crate::inline_style::strip(&teams_client::clean(&label))),
+            who: self.who_sees(id),
+        }
+    }
+
+    /// What the person must be shown beside a write to `conversation` from `session`, from what it has read: other
+    /// conversations the people who will see the message cannot see, whatever vtteams could not compare, and the
+    /// assistant's own tools. Empty when there is nothing to say.
+    fn write_rows(&self, session: SessionId, conversation: &str) -> Vec<String> {
+        let Some(reads) = self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.reads.get(&session))
+        else {
+            return Vec::new();
+        };
+        reads::notes(reads, conversation, &self.who_sees(conversation), |id| {
+            self.read_place(id)
+        })
+    }
+
     pub(super) fn prepare_agent_write(
         &self,
         name: &str,
@@ -428,6 +494,10 @@ impl App {
             send_tool_response(response, tools::ToolResult::error(reason));
             return;
         }
+        let rows = self.write_rows(session, &prepared.conversation);
+        let withheld = self.session_approval_withheld(session, &rows);
+        let session_mode = self.assistant_confirm == crate::settings::AssistantConfirm::Session;
+        let session_policy = session_mode && withheld.is_none();
         let Some(agent) = self.agent.as_mut() else {
             send_tool_response(
                 response,
@@ -454,9 +524,13 @@ impl App {
         // unverified payload must reach the fail-closed dialog rather than bypassing it.
         let requires_target_review = crate::convert::outgoing_html_targets(&prepared.payload)
             .is_none_or(|targets| !targets.is_empty());
+        // A draft the person asked for the changes of is theirs and opens at once.
+        let drafted_by_person = edited.is_some();
+        let watching = agent.watching_turns.contains(&session);
         let confirm_always = self.assistant_confirm == crate::settings::AssistantConfirm::Always
             || requires_target_review
-            || edited.is_some();
+            || edited.is_some()
+            || withheld.is_some();
         let registered = agent.confirm.register_aliases(
             session,
             prepared.conversation.clone(),
@@ -475,21 +549,28 @@ impl App {
                 return;
             }
         };
+        // What a watching assistant writes answers other people's messages, which they choose when it happens. A dialog
+        // for each would let anyone who posts in the chat take the screen, so it waits for the person to ask for it.
+        let parked = needs_modal && watching && !drafted_by_person;
         let pending = PendingAgentWrite {
             session,
             prepared: prepared.clone(),
             response,
             edited,
+            rows: rows.clone(),
+            parked,
         };
         agent.pending_writes.insert(id, pending);
-        if needs_modal {
-            let session_policy =
-                self.assistant_confirm == crate::settings::AssistantConfirm::Session;
-            self.overlay = Overlay::AgentWrite(
-                WritePermit::new(id, &prepared, session_policy).with_session_approval_unavailable(
-                    session_policy && !agent.confirm.can_arm(id),
-                ),
+        if parked {
+            self.set_status(
+                "the assistant has a draft waiting; review it with :agent drafts",
+                false,
             );
+        } else if needs_modal {
+            let permit = WritePermit::new(id, &prepared, session_policy)
+                .with_session_approval_unavailable(session_policy && !agent.confirm.can_arm(id));
+            let permit = with_notices(permit, session_mode.then_some(withheld).flatten(), &rows);
+            self.overlay = Overlay::AgentWrite(permit);
             self.set_status("assistant Teams write awaits approval", false);
         } else {
             self.dispatch_agent_write(id);
@@ -555,8 +636,91 @@ impl App {
         self.restore_agent_modal();
     }
 
+    /// Why an approval given for a conversation cannot cover the later writes of `session`, if it cannot.
+    ///
+    /// An approval stands for "I have seen what this assistant is doing and trust the next write like it". That holds
+    /// while the person is prompting it and reading what it reads. It does not hold while the assistant is watching a
+    /// conversation, where the next write answers a message the person has not seen, nor in a session that came back
+    /// from the agent's saved history, where vtteams has no record of what was read. Nor does it hold once the session
+    /// has taken in what the people who will see the next message may not be able to see: `rows` is what
+    /// [`write_rows`](Self::write_rows) found for this write.
+    fn session_approval_withheld(
+        &self,
+        session: SessionId,
+        rows: &[String],
+    ) -> Option<&'static str> {
+        let agent = self.agent.as_ref()?;
+        if agent.watching_turns.contains(&session) {
+            Some("the assistant is watching a conversation and answering other people's messages")
+        } else if agent.restored_sessions.contains(&session) {
+            Some("this session came back from earlier history that vtteams has no record of")
+        } else if !rows.is_empty() {
+            Some(
+                "what this session has read may not be visible to everyone who will see this message",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Whether approving write `id` may arm its conversation for the session's later link-free writes.
+    fn session_approval_applies(&self, id: u64) -> bool {
+        self.assistant_confirm == crate::settings::AssistantConfirm::Session
+            && self
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.pending_writes.get(&id))
+                .is_some_and(|pending| {
+                    self.session_approval_withheld(pending.session, &pending.rows)
+                        .is_none()
+                })
+    }
+
+    /// When what the session has read changed while write `id` waited, the dialog is shown again with the new rows
+    /// and the write is not allowed by this press. Returns whether it did.
+    fn rows_changed_while_waiting(&mut self, id: u64) -> bool {
+        let Some((session, conversation, shown)) = self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.pending_writes.get(&id))
+            .map(|pending| {
+                (
+                    pending.session,
+                    pending.prepared.conversation.clone(),
+                    pending.rows.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        let now = self.write_rows(session, &conversation);
+        if now == shown {
+            return false;
+        }
+        if let Some(pending) = self
+            .agent
+            .as_mut()
+            .and_then(|agent| agent.pending_writes.get_mut(&id))
+        {
+            pending.rows = now;
+        }
+        if matches!(&self.overlay, Overlay::AgentWrite(write) if write.id == id)
+            && let Some(permit) = self.write_permit(id)
+        {
+            self.overlay = Overlay::AgentWrite(permit);
+        }
+        self.set_status(
+            "what the assistant has read changed; review the updated notice before allowing",
+            true,
+        );
+        true
+    }
+
     pub(super) fn answer_agent_write(&mut self, id: u64, allow: bool) {
-        let session_policy = self.assistant_confirm == crate::settings::AssistantConfirm::Session;
+        if allow && self.rows_changed_while_waiting(id) {
+            return;
+        }
+        let session_policy = self.session_approval_applies(id);
         if allow && let Some(reason) = self.agent_write_block_reason(id) {
             self.reject_agent_write_before_dispatch(id, reason);
             return;
@@ -949,11 +1113,65 @@ impl App {
         let agent = self.agent.as_ref()?;
         let pending = agent.pending_writes.get(&id)?;
         (agent.confirm.state(id) == Some(WriteState::AwaitingApproval)).then(|| {
-            let session_policy =
-                self.assistant_confirm == crate::settings::AssistantConfirm::Session;
-            WritePermit::new(id, &pending.prepared, session_policy)
-                .with_session_approval_unavailable(session_policy && !agent.confirm.can_arm(id))
+            let session_policy = self.session_approval_applies(id);
+            let permit = WritePermit::new(id, &pending.prepared, session_policy)
+                .with_session_approval_unavailable(session_policy && !agent.confirm.can_arm(id));
+            let withheld = self.session_approval_withheld(pending.session, &pending.rows);
+            let session_mode = self.assistant_confirm == crate::settings::AssistantConfirm::Session;
+            with_notices(
+                permit,
+                session_mode.then_some(withheld).flatten(),
+                &pending.rows,
+            )
         })
+    }
+
+    /// How many drafts the assistant made while watching that wait for the person to ask to see them.
+    pub fn parked_drafts(&self) -> usize {
+        self.agent.as_ref().map_or(0, |agent| {
+            agent
+                .pending_writes
+                .iter()
+                .filter(|(id, pending)| {
+                    pending.parked
+                        && agent.confirm.state(**id) == Some(WriteState::AwaitingApproval)
+                })
+                .count()
+        })
+    }
+
+    /// `:agent drafts`: open the oldest draft that waits, as the dialog it would have been.
+    pub(super) fn review_parked_draft(&mut self) {
+        if self.overlay != Overlay::None || self.write_edit.is_some() {
+            self.set_status("close this first, then ask for the draft again", true);
+            return;
+        }
+        let oldest = self.agent.as_ref().and_then(|agent| {
+            agent
+                .pending_writes
+                .iter()
+                .filter(|(id, pending)| {
+                    pending.parked
+                        && agent.confirm.state(**id) == Some(WriteState::AwaitingApproval)
+                })
+                .map(|(id, _)| *id)
+                .min()
+        });
+        let Some(id) = oldest else {
+            self.set_status("the assistant has no draft waiting", false);
+            return;
+        };
+        if let Some(pending) = self
+            .agent
+            .as_mut()
+            .and_then(|agent| agent.pending_writes.get_mut(&id))
+        {
+            pending.parked = false;
+        }
+        match self.write_permit(id) {
+            Some(permit) => self.overlay = Overlay::AgentWrite(permit),
+            None => self.set_status("that draft is no longer waiting", true),
+        }
     }
 
     pub(super) fn restore_agent_modal(&mut self) {
@@ -964,8 +1182,9 @@ impl App {
         let waiting_write = self.agent.as_ref().and_then(|agent| {
             agent
                 .pending_writes
-                .keys()
-                .find_map(|id| self.write_permit(*id))
+                .iter()
+                .filter(|(_, pending)| !pending.parked)
+                .find_map(|(id, _)| self.write_permit(*id))
         });
         if let Some(write) = waiting_write {
             self.overlay = super::Overlay::AgentWrite(write);

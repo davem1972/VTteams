@@ -4,7 +4,7 @@ use super::guard::AgentGuard;
 use super::link::{
     AgentError, AgentInfo, AgentLink, ConfigChoice, Inbound, IoOperation, Launch, NewSession,
     Outbound, PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResult,
-    PromptAttachment, PromptStop, RequestHandle, SessionId, SessionUpdate, ToolStatus,
+    PromptAttachment, PromptStop, RequestHandle, SessionId, SessionUpdate, ToolKind, ToolStatus,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -564,6 +564,7 @@ fn is_control_event(event: &Inbound) -> bool {
         Inbound::Initialized(_)
             | Inbound::SessionOpened { .. }
             | Inbound::SessionConfig { .. }
+            | Inbound::SessionMode { .. }
             | Inbound::LoadFailed { .. }
             | Inbound::NeedsReply { .. }
             | Inbound::PromptFinished { .. }
@@ -2248,6 +2249,20 @@ fn handle_server_request(
             kind,
         });
     }
+    // "Always" is the agent's own memory of a decision: it will not ask vtteams about the same thing again, and vtteams
+    // cannot see or take it back. When the agent also offers to allow this one call, only that is offered.
+    if parsed
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowOnce)
+    {
+        parsed.retain(|option| {
+            let keep = option.kind != PermissionOptionKind::AllowAlways;
+            if !keep {
+                ids.remove(&option.id);
+            }
+            keep
+        });
+    }
     let tool_call = params.get("toolCall");
     if tool_call.is_some_and(|tool_call| !tool_call.is_object()) {
         reviewable = false;
@@ -2541,6 +2556,11 @@ fn handle_notification(
                     .get("status")
                     .and_then(Value::as_str)
                     .and_then(parse_tool_status),
+                kind: update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(ToolKind::parse),
+                announced: kind == "tool_call",
             };
             return if shared.events.push(
                 Inbound::Update {
@@ -2549,6 +2569,31 @@ fn handle_notification(
                 },
                 None,
             ) {
+                Ok(())
+            } else {
+                Err(AgentError::Busy)
+            };
+        }
+        // The permission mode changed. Which mode it is decides how much of the agent's own work vtteams is asked about.
+        "current_mode_update" | "config_option_update" => {
+            log::debug!(
+                "assistant: session {session:?} update: {}",
+                update_name(kind)
+            );
+            let mode = if kind == "current_mode_update" {
+                optional_string(update.get("currentModeId")).map(|mode| short_text(&mode))
+            } else {
+                update
+                    .get("configOptions")
+                    .and_then(|options| config_choice(options, "mode").current)
+            };
+            let Some(mode) = mode.filter(|mode| !mode.is_empty()) else {
+                return Ok(());
+            };
+            return if shared
+                .events
+                .push(Inbound::SessionMode { session, mode }, None)
+            {
                 Ok(())
             } else {
                 Err(AgentError::Busy)
@@ -3650,6 +3695,150 @@ mod tests {
             pending.option_ids.iter().next().map(String::as_str),
             Some(option_id.as_str())
         );
+    }
+
+    /// The permission request `options` as the agent would send it, and what vtteams offers.
+    fn offered(options: &Value) -> (Vec<(String, PermissionOptionKind)>, Vec<String>) {
+        let shared = Shared::new();
+        let mut state = AcpState::new();
+        state
+            .reverse_sessions
+            .insert("remote-session".to_owned(), SessionId::new(5));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "always",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "remote-session",
+                "toolCall": { "title": "Run a command?", "toolCallId": "t1", "kind": "execute" },
+                "options": options
+            }
+        });
+        handle_server_request(&shared, &mut state, &request).unwrap();
+        let Some(Inbound::NeedsReply {
+            request,
+            permission,
+            ..
+        }) = shared.events.drain(1).into_iter().next()
+        else {
+            panic!("permission request was not emitted");
+        };
+        let mut accepted: Vec<String> = state
+            .permissions
+            .get(&request.id())
+            .unwrap()
+            .option_ids
+            .iter()
+            .cloned()
+            .collect();
+        accepted.sort();
+        (
+            permission
+                .options
+                .iter()
+                .map(|option| (option.id.clone(), option.kind))
+                .collect(),
+            accepted,
+        )
+    }
+
+    #[test]
+    fn an_always_allow_is_not_offered_when_this_one_call_can_be_allowed_and_cannot_be_chosen_either()
+     {
+        let (shown, accepted) = offered(&json!([
+            { "optionId": "always", "name": "Always allow", "kind": "allow_always" },
+            { "optionId": "once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+            { "optionId": "never", "name": "Never", "kind": "reject_always" }
+        ]));
+        assert_eq!(
+            shown,
+            [
+                ("once".to_owned(), PermissionOptionKind::AllowOnce),
+                ("no".to_owned(), PermissionOptionKind::RejectOnce),
+                ("never".to_owned(), PermissionOptionKind::RejectAlways),
+            ]
+        );
+        assert_eq!(
+            accepted,
+            ["never", "no", "once"],
+            "an answer naming the one not shown is not accepted"
+        );
+    }
+
+    #[test]
+    fn an_always_allow_that_is_the_only_way_to_allow_is_kept() {
+        let (shown, accepted) = offered(&json!([
+            { "optionId": "always", "name": "Always allow", "kind": "allow_always" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" }
+        ]));
+        assert_eq!(shown.len(), 2);
+        assert_eq!(accepted, ["always", "no"]);
+    }
+
+    #[test]
+    fn a_change_of_mode_is_passed_on_as_its_id_whichever_way_the_agent_says_it() {
+        let shared = Shared::new();
+        let mut state = AcpState::new();
+        state
+            .reverse_sessions
+            .insert("remote-session".to_owned(), SessionId::new(5));
+        let notify = |update: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "remote-session", "update": update }
+            })
+        };
+        handle_notification(
+            &shared,
+            &mut state,
+            &notify(json!({ "sessionUpdate": "current_mode_update", "currentModeId": "auto" })),
+        )
+        .unwrap();
+        handle_notification(
+            &shared,
+            &mut state,
+            &notify(json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{
+                    "id": "mode", "category": "mode", "currentValue": "acceptEdits",
+                    "options": [{ "value": "acceptEdits", "name": "Accept edits" }]
+                }]
+            })),
+        )
+        .unwrap();
+        // A mode with nothing in it, and a hostile one, say nothing worth passing on or are made safe.
+        handle_notification(
+            &shared,
+            &mut state,
+            &notify(json!({ "sessionUpdate": "current_mode_update", "currentModeId": "" })),
+        )
+        .unwrap();
+        handle_notification(
+            &shared,
+            &mut state,
+            &notify(
+                json!({ "sessionUpdate": "current_mode_update", "currentModeId": "x\u{1b}[31my" }),
+            ),
+        )
+        .unwrap();
+        let modes: Vec<String> = shared
+            .events
+            .drain(10)
+            .into_iter()
+            .filter_map(|event| match event {
+                Inbound::SessionMode { session, mode } => {
+                    assert_eq!(session, SessionId::new(5));
+                    Some(mode)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes.len(), 3, "{modes:?}");
+        assert_eq!(modes[0], "auto");
+        assert_eq!(modes[1], "acceptEdits · Accept edits");
+        assert!(!modes[2].contains('\u{1b}'), "{:?}", modes[2]);
     }
 
     #[test]

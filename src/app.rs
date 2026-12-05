@@ -29,10 +29,11 @@ mod teams;
 use crate::agent::{
     AgentError, AgentGuardSignal, AgentLink, FocusTab, Inbound as AgentInbound, Launch, McpServer,
     NewSession, Outbound, PermissionRequest, PermissionResult, PromptStop, RequestHandle,
-    SessionId, SessionKind,
+    SessionId, SessionKind, SessionUpdate,
     confirm::WriteGate,
     mcp::{McpEndpoint, McpMethod, McpRequest, McpResponse},
     permit::{PendingPermission, WritePermit},
+    reads::SessionReads,
     tools::{self, LoadedData, Scope, ToolData, ToolJob, ToolRegistry, ToolResult},
     transcript::Transcript,
 };
@@ -492,6 +493,18 @@ struct AgentHost {
     composer: String,
     transcript: Transcript,
     permissions: VecDeque<PendingPermission>,
+    /// Sessions whose current turn has called `teams_wait_for_messages`. The person asked for the watching, but what
+    /// it brings in is written by others, and nobody is reading when the agent answers it, so an approval given
+    /// earlier does not cover what the agent writes meanwhile. Cleared when the turn ends.
+    watching_turns: HashSet<SessionId>,
+    /// Sessions that came back from the agent's saved history. What that history holds, and which chats it read, is
+    /// not known here, so an approval given in them covers one write only.
+    restored_sessions: HashSet<SessionId>,
+    /// What each session has read through vtteams's tools, and which calls of its own tools the agent reported
+    /// (`agent::reads`). A write's dialog shows it, so the person sees what the draft may be built on.
+    reads: HashMap<SessionId, SessionReads>,
+    /// The permission mode each session is in, as the agent last said (an id; `agent::mode` says what it leaves unasked).
+    modes: HashMap<SessionId, String>,
 }
 
 /// The fields of one assistant session that loading an earlier session changes, main or not.
@@ -577,6 +590,11 @@ struct PendingAgentWrite {
     response: SyncSender<McpResponse>,
     /// The Markdown the person changed the agent's draft to, when they did: the agent is told what was really sent.
     edited: Option<String>,
+    /// What the person must be shown beside the write, from what the session has read. Worked out again when they
+    /// press Allow, and the write goes only if it is unchanged.
+    rows: Vec<String>,
+    /// Made while the assistant was watching: it waits for `:agent drafts` instead of opening a dialog.
+    parked: bool,
 }
 pub struct App {
     pub backend: Arc<dyn Backend>,
@@ -1032,6 +1050,10 @@ impl App {
             composer: String::new(),
             transcript: Transcript::default(),
             permissions: VecDeque::new(),
+            watching_turns: HashSet::new(),
+            restored_sessions: HashSet::new(),
+            reads: HashMap::new(),
+            modes: HashMap::new(),
         });
         for (chat_id, draft) in self.drafts.drain() {
             self.boxes.entry(chat_id).or_default().text = draft;
@@ -1486,6 +1508,10 @@ impl App {
                 agent.additional_sessions.remove(&session);
                 agent.session_order.retain(|id| *id != session);
                 agent.additional_mcp_endpoints.remove(&session);
+                agent.watching_turns.remove(&session);
+                agent.restored_sessions.remove(&session);
+                agent.reads.remove(&session);
+                agent.modes.remove(&session);
             }
             self.set_status(format!("assistant session did not open: {error}"), true);
             return None;
@@ -1684,6 +1710,19 @@ impl App {
         })
     }
 
+    /// The permission mode of the open chat's assistant, in the words for its title and whether it leaves some of the
+    /// agent's own work unasked. `None` before the agent has said, or when the assistant is off here.
+    pub fn agent_mode_pill(&self) -> Option<(String, bool)> {
+        if !self.agent_on_here() {
+            return None;
+        }
+        let session = self.bound_session_of(self.current.as_deref()?)?;
+        let mode = self.agent.as_ref()?.modes.get(&session)?;
+        let words =
+            crate::agent::mode::pill(&crate::inline_style::strip(&teams_client::clean(mode)));
+        Some((words, crate::agent::mode::oversight(mode).skips_asking()))
+    }
+
     /// What the open chat's title says of its assistant ("agent", "agent offline"), when it is on. What it is doing in a
     /// turn is said above the message box instead (`agent_activity`).
     pub fn agent_chat_status(&self) -> Option<String> {
@@ -1753,6 +1792,10 @@ impl App {
         }
         if let Some(agent) = self.agent.as_mut() {
             agent.additional_sessions.remove(&session);
+            agent.watching_turns.remove(&session);
+            agent.restored_sessions.remove(&session);
+            agent.reads.remove(&session);
+            agent.modes.remove(&session);
             agent
                 .session_order
                 .retain(|candidate| *candidate != session);
@@ -3360,6 +3403,13 @@ impl App {
                     *slots.used = restored;
                 }
                 *slots.ready = true;
+                if let Some(agent) = self.agent.as_mut() {
+                    if restored {
+                        agent.restored_sessions.insert(local_id);
+                    } else {
+                        agent.restored_sessions.remove(&local_id);
+                    }
+                }
                 self.save_agent_sessions();
                 // Either the agent gave a different session for the id (it cannot load), or it refused the load and
                 // this is the replacement: in both the person is told, because the screen is empty.
@@ -3378,12 +3428,25 @@ impl App {
                     self.set_status("assistant session ready", false);
                 }
             }
+            AgentInbound::SessionMode { session, mode } => {
+                if let Some(agent) = self.agent.as_mut() {
+                    agent
+                        .modes
+                        .insert(session, crate::agent::mode::id_of(&mode).to_owned());
+                }
+            }
             AgentInbound::SessionConfig {
                 session,
                 model,
                 effort,
                 mode,
             } => {
+                // Every session has a mode of its own, and the title says which.
+                if let Some((agent, current)) = self.agent.as_mut().zip(mode.current.as_deref()) {
+                    agent
+                        .modes
+                        .insert(session, crate::agent::mode::id_of(current).to_owned());
+                }
                 // Only the main session: it has the profile's settings and nothing chosen for one chat.
                 if let Some(agent) = self.agent.as_mut().filter(|a| a.session == session) {
                     agent.reported = agent_settings::Reported {
@@ -3417,6 +3480,17 @@ impl App {
             }
             AgentInbound::Update { session, update } => {
                 if let Some(agent) = self.agent.as_mut() {
+                    // The agent's own tools run where vtteams cannot see them. It can only note that a call of some
+                    // kind was announced; what the call read stays unknown.
+                    if let SessionUpdate::ToolCall {
+                        id,
+                        kind: Some(kind),
+                        announced: true,
+                        ..
+                    } = &update
+                    {
+                        agent.reads.entry(session).or_default().own_call(id, *kind);
+                    }
                     if session == agent.session && agent.prompt_open {
                         agent.transcript.append(update);
                     } else if let Some(state) = agent.additional_sessions.get_mut(&session)
@@ -3449,6 +3523,9 @@ impl App {
             AgentInbound::PromptFinished { session, stop } => {
                 // A turn that is over is not waiting for anything, whatever its tool call was told.
                 self.end_watches(Some(session), "the assistant's turn ended");
+                if let Some(agent) = self.agent.as_mut() {
+                    agent.watching_turns.remove(&session);
+                }
                 if stop == PromptStop::Cancelled {
                     self.cancel_agent_writes(
                         session,
@@ -3557,6 +3634,10 @@ impl App {
         if !self.agent_session_ready(session) {
             refuse(response, "assistant ACP session is not ready");
             return;
+        }
+        // Marked even if the call is refused below: the agent is following a standing request either way.
+        if let Some(agent) = self.agent.as_mut() {
+            agent.watching_turns.insert(session);
         }
         if !self.sign_in.is_online() {
             refuse(response, "Teams is signed out; wait for sign-in to recover");
@@ -3809,6 +3890,33 @@ impl App {
             .refusal(tool, arguments)
     }
 
+    /// Record what a Teams tool call is about to read, once it has passed the reach check. A call that goes on to fail
+    /// still counts: whether any of it was delivered is not worth betting on.
+    fn note_read(&mut self, session: SessionId, tool: &str, arguments: &Value) {
+        let Some(agent) = self.agent.as_mut() else {
+            return;
+        };
+        match tool {
+            "teams_read_messages" | "teams_search" | "teams_wait_for_messages" => {
+                if let Some(id) = arguments.get("conversation_id").and_then(Value::as_str) {
+                    agent
+                        .reads
+                        .entry(session)
+                        .or_default()
+                        .read_conversation(id);
+                }
+            }
+            "teams_list_chats" | "teams_list_teams" => {
+                agent
+                    .reads
+                    .entry(session)
+                    .or_default()
+                    .listed_conversations();
+            }
+            _ => {}
+        }
+    }
+
     fn on_mcp_request(&mut self, request: McpRequest) {
         if request.protocol_version.is_some() {
             log::debug!("assistant MCP request included per-request protocol version metadata");
@@ -3864,6 +3972,7 @@ impl App {
                     send_tool_response(request.response, ToolResult::error(refusal));
                     return;
                 }
+                self.note_read(request.session, &name, &arguments);
                 if name == "teams_wait_for_messages" {
                     self.start_watch(request.session, &arguments, request.response);
                     return;

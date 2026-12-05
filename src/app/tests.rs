@@ -1012,6 +1012,411 @@ fn assistant_session_mode_dialog_discloses_that_later_writes_skip_confirmation()
     assert!(result.try_recv().is_err(), "approval is still required");
 }
 
+/// The assistant proposes a send to the demo chat; the receiver gets the answer, and the flag says whether it waits for
+/// the person.
+fn propose_send(
+    app: &mut App,
+    session: crate::agent::SessionId,
+    body: &str,
+) -> (
+    std::sync::mpsc::Receiver<crate::agent::mcp::McpResponse>,
+    bool,
+) {
+    let prepared = prepared_agent_send(app, "demo-platform", body);
+    let (response, result) = std::sync::mpsc::sync_channel(1);
+    app.queue_agent_write(session, prepared, response);
+    let asked = matches!(app.overlay, Overlay::AgentWrite(_));
+    (result, asked)
+}
+
+/// Allow the write that waits, as the person would: after the dialog has been drawn and the pause has passed.
+fn allow_waiting_write(app: &mut App) {
+    let _ = age_agent_write_modal(app);
+    crate::ui::render_to_string(app, 100, 30);
+    let write = age_agent_write_modal(app);
+    app.confirm_agent_write(write, true);
+    app.on_tick();
+}
+
+#[test]
+fn a_session_approval_does_not_cover_what_the_assistant_writes_while_watching() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let (first, asked) = propose_send(&mut app, session, "first, in conversation");
+    assert!(asked);
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    let (second, asked) = propose_send(&mut app, session, "second, same conversation");
+    assert!(
+        !asked,
+        "the approval covers a later write while the person is prompting"
+    );
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(second.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+
+    // The agent is now told to watch a chat. What it writes meanwhile answers messages nobody has read.
+    let (watch, _) = std::sync::mpsc::sync_channel(1);
+    app.on_mcp_request(crate::agent::mcp::McpRequest {
+        session,
+        protocol_version: None,
+        method: crate::agent::mcp::McpMethod::Call {
+            name: "teams_wait_for_messages".into(),
+            arguments: serde_json::json!({ "conversation_id": "demo-platform" }),
+        },
+        response: watch,
+    });
+    let (third, asked) = propose_send(&mut app, session, "third, while watching");
+    assert!(!asked, "a watching turn opens no dialog by itself");
+    assert_eq!(app.parked_drafts(), 1);
+    app.run_command("agent drafts");
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("Allow covers this write only")
+            && screen.contains("watching a conversation"),
+        "the dialog says why: {screen}"
+    );
+    assert!(
+        !screen.contains("Allow arms this conversation"),
+        "and does not offer to arm: {screen}"
+    );
+    assert_eq!(sent.lock().unwrap().len(), 2, "nothing went out unasked");
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(third.try_recv().unwrap()));
+    let (fourth, asked) = propose_send(&mut app, session, "fourth, still watching");
+    assert!(!asked);
+    app.run_command("agent drafts");
+    assert!(
+        matches!(app.overlay, Overlay::AgentWrite(_)),
+        "allowing one write while watching arms nothing"
+    );
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(fourth.try_recv().unwrap()));
+
+    // When the turn ends the person is back in charge, and what they approved before covers the next prompt.
+    app.on_agent_event(crate::agent::Inbound::PromptFinished {
+        session,
+        stop: crate::agent::PromptStop::EndTurn,
+    });
+    let (fifth, asked) = propose_send(&mut app, session, "fifth, a new turn");
+    assert!(!asked);
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(fifth.try_recv().unwrap()));
+}
+
+#[test]
+fn a_session_approval_covers_one_write_in_a_session_restored_from_history() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    // The agent loads the session it was asked to: its history came back, and with it whatever it had read.
+    let agent = app.agent.as_mut().unwrap();
+    agent.restoring = true;
+    agent.remote_id = Some("earlier".into());
+    app.on_agent_event(crate::agent::Inbound::SessionOpened {
+        local_id: session,
+        remote_id: "earlier".into(),
+    });
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .restored_sessions
+            .contains(&session)
+    );
+
+    let (first, asked) = propose_send(&mut app, session, "first in a restored session");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("Allow covers this write only") && screen.contains("earlier history"),
+        "{screen}"
+    );
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    let (_second, asked) = propose_send(&mut app, session, "second in a restored session");
+    assert!(asked, "the first approval armed nothing");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // A session the agent opened afresh has no such history.
+    let agent = app.agent.as_mut().unwrap();
+    agent.restoring = false;
+    app.on_agent_event(crate::agent::Inbound::SessionOpened {
+        local_id: session,
+        remote_id: "new".into(),
+    });
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .restored_sessions
+            .contains(&session)
+    );
+}
+
+/// The assistant calls one of the Teams tools; the answer is not waited for.
+fn assistant_calls(
+    app: &mut App,
+    session: crate::agent::SessionId,
+    tool: &str,
+    arguments: serde_json::Value,
+) {
+    let (response, answer) = std::sync::mpsc::sync_channel(1);
+    app.on_mcp_request(crate::agent::mcp::McpRequest {
+        session,
+        protocol_version: None,
+        method: crate::agent::mcp::McpMethod::Call {
+            name: tool.into(),
+            arguments,
+        },
+        response,
+    });
+    app.on_tick();
+    drop(answer);
+}
+
+/// The assistant reports a call of one of its own tools, as an agent does while it works.
+fn assistant_announces(
+    app: &mut App,
+    session: crate::agent::SessionId,
+    id: &str,
+    kind: crate::agent::ToolKind,
+) {
+    app.on_agent_event(crate::agent::Inbound::Update {
+        session,
+        update: crate::agent::SessionUpdate::ToolCall {
+            id: id.into(),
+            title: Some("A tool".into()),
+            status: Some(crate::agent::ToolStatus::InProgress),
+            kind: Some(kind),
+            announced: true,
+        },
+    });
+}
+
+#[test]
+fn a_session_approval_does_not_cover_a_write_to_people_who_cannot_see_what_the_assistant_read() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    // A one-to-one chat with Ada, then a write to the Platform group, which has two people who are not Ada.
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": "demo-ada" }),
+    );
+    let (first, asked) = propose_send(&mut app, session, "first, to the group");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("This session has read")
+            && screen.contains("2 people who will see this message cannot see"),
+        "the dialog says what was read and who cannot see it: {screen}"
+    );
+    assert!(
+        screen.contains("Allow covers this write only"),
+        "and that the approval is for this write only: {screen}"
+    );
+    assert!(!screen.contains("Allow arms this conversation"), "{screen}");
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    let (_second, asked) = propose_send(&mut app, session, "second, to the group");
+    assert!(asked, "allowing one write armed nothing");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reading_only_what_the_recipients_can_see_leaves_the_session_approval_alone() {
+    let (mut app, _sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    // The group's own messages, and a chat with Ada, who is in the group: everyone in the group can see both.
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": "demo-platform" }),
+    );
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_search",
+        serde_json::json!({ "conversation_id": "demo-platform", "query": "p99" }),
+    );
+    let (first, asked) = propose_send(&mut app, session, "first, to the group");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        !screen.contains("This session has read") && !screen.contains("own tools"),
+        "nothing to add: {screen}"
+    );
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    let (second, asked) = propose_send(&mut app, session, "second, to the group");
+    assert!(!asked, "the approval covers the next write");
+    app.on_tick();
+    assert!(!mcp_tool_result_is_error(second.try_recv().unwrap()));
+}
+
+#[test]
+fn the_assistants_own_tools_and_the_chat_list_are_shown_with_a_write_and_end_the_session_approval()
+{
+    use crate::agent::ToolKind;
+    let (mut app, _sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    assistant_announces(&mut app, session, "a", ToolKind::Read);
+    assistant_announces(&mut app, session, "a", ToolKind::Read);
+    assistant_announces(&mut app, session, "b", ToolKind::Execute);
+    assistant_announces(&mut app, session, "c", ToolKind::Think);
+    assistant_calls(&mut app, session, "teams_list_chats", serde_json::json!({}));
+    let (first, asked) = propose_send(&mut app, session, "first, to the group");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 110, 40);
+    assert!(
+        screen.contains("own tools in this session (1 read, 1 command)"),
+        "each call counted once, and only the kinds that bring something in: {screen}"
+    );
+    assert!(screen.contains("listed your chats or teams"), "{screen}");
+    assert!(screen.contains("Allow covers this write only"), "{screen}");
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    let (_second, asked) = propose_send(&mut app, session, "second, to the group");
+    assert!(asked);
+}
+
+#[test]
+fn what_the_assistant_reads_while_a_write_waits_must_be_seen_before_it_is_allowed() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let (write, asked) = propose_send(&mut app, session, "waiting for the person");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(!screen.contains("This session has read"), "{screen}");
+    // While the dialog is open the assistant reads a chat the group's other people cannot see.
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": "demo-ada" }),
+    );
+    allow_waiting_write(&mut app);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "this press did not allow it"
+    );
+    assert!(write.try_recv().is_err());
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("This session has read") && screen.contains("cannot see"),
+        "the dialog came back with what changed: {screen}"
+    );
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(write.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn drafts_made_while_the_assistant_watches_wait_until_the_person_asks_for_them() {
+    let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let session = app.agent.as_ref().unwrap().session;
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_wait_for_messages",
+        serde_json::json!({ "conversation_id": "demo-platform" }),
+    );
+    let (first, asked) = propose_send(&mut app, session, "first draft, from a guest's question");
+    assert!(!asked, "no dialog takes the screen");
+    assert!(matches!(app.overlay, Overlay::None));
+    let (second, _) = propose_send(&mut app, session, "second draft");
+    assert_eq!(app.parked_drafts(), 2);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("2 drafts wait for you: :agent drafts"),
+        "the person is told, where they look: {screen}"
+    );
+
+    // Asking opens the oldest, as the dialog it would have been, with the usual checks before Allow.
+    app.run_command("agent drafts");
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        matches!(app.overlay, Overlay::AgentWrite(_)) && screen.contains("first draft"),
+        "{screen}"
+    );
+    allow_waiting_write(&mut app);
+    assert!(!mcp_tool_result_is_error(first.try_recv().unwrap()));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(
+        matches!(app.overlay, Overlay::None),
+        "the next draft does not open by itself"
+    );
+    assert_eq!(app.parked_drafts(), 1);
+
+    app.run_command("agent drafts");
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("the second draft opens when asked for");
+    };
+    app.answer_agent_write(write.id, false);
+    assert!(mcp_tool_result_is_error(second.try_recv().unwrap()));
+    assert_eq!(app.parked_drafts(), 0);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    app.run_command("agent drafts");
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|(text, ..)| text.contains("no draft waiting"))
+    );
+}
+
+#[test]
+fn a_draft_is_not_opened_over_another_dialog_and_one_made_outside_a_watch_still_opens_at_once() {
+    let (mut app, _sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let session = app.agent.as_ref().unwrap().session;
+    let (_ordinary, asked) = propose_send(&mut app, session, "not while watching");
+    assert!(asked, "outside a watch the dialog opens as before");
+    assert_eq!(app.parked_drafts(), 0);
+
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_wait_for_messages",
+        serde_json::json!({ "conversation_id": "demo-platform" }),
+    );
+    let (_parked, _) = propose_send(&mut app, session, "while watching, different text");
+    assert_eq!(app.parked_drafts(), 1);
+    app.run_command("agent drafts");
+    assert!(
+        matches!(&app.overlay, Overlay::AgentWrite(w) if w.preview.contains("not while watching")),
+        "the dialog already open is not replaced"
+    );
+    assert_eq!(app.parked_drafts(), 1);
+}
+
+#[test]
+fn a_write_in_always_mode_shows_what_was_read_too() {
+    let (mut app, _sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let session = app.agent.as_ref().unwrap().session;
+    assistant_calls(
+        &mut app,
+        session,
+        "teams_read_messages",
+        serde_json::json!({ "conversation_id": "demo-grace" }),
+    );
+    let (_write, asked) = propose_send(&mut app, session, "to the group");
+    assert!(asked);
+    let screen = crate::ui::render_to_string(&mut app, 100, 30);
+    assert!(
+        screen.contains("This session has read") && screen.contains("cannot see"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("Session mode:"),
+        "there is no session approval to explain when every write asks: {screen}"
+    );
+}
+
 #[test]
 fn assistant_session_confirmation_is_scoped_and_rejection_does_not_arm_it() {
     let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Session, false);
@@ -1894,6 +2299,8 @@ fn a_reply_is_rendered_as_markdown_and_a_long_wait_shows_what_the_agent_is_doing
             id: "t1".into(),
             title: Some("Read Teams messages".into()),
             status: Some(ToolStatus::InProgress),
+            kind: None,
+            announced: true,
         },
     });
 
@@ -2496,6 +2903,8 @@ fn earlier_exchange() -> Vec<crate::agent::SessionUpdate> {
             id: "t1".into(),
             title: Some("Read Teams messages".into()),
             status: Some(ToolStatus::Completed),
+            kind: None,
+            announced: false,
         },
         SessionUpdate::AgentMessageChunk {
             message_id: Some("m1".into()),

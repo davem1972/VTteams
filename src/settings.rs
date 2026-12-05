@@ -210,7 +210,7 @@ pub const KEYS: [Key; 25] = [
         name: "assistant_confirm",
         flag: "--assistant-confirm",
         env: "VTTEAMS_ASSISTANT_CONFIRM",
-        doc: "How Teams writes requested by the assistant are confirmed: always (default; ask for each write) or session (remember an approval for link-free writes in this ACP session and conversation; links always ask again). When approval capacity is full, the dialog says the current write only will be approved.",
+        doc: "How Teams writes requested by the assistant are confirmed: always (default; ask for each write) or session (remember an approval for link-free writes in this ACP session and conversation; links always ask again; each write also asks while the assistant is watching a conversation, in a session restored from earlier history, and after it has read something the people receiving the write may not see). When approval capacity is full, the dialog says the current write only will be approved.",
         sample: "\"always\"",
     },
 ];

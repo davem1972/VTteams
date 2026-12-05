@@ -319,7 +319,9 @@ impl Transcript {
             SessionUpdate::AgentThoughtChunk { message_id, text } => {
                 (RowKind::Thought, message_id, text)
             }
-            SessionUpdate::ToolCall { id, title, status } => {
+            SessionUpdate::ToolCall {
+                id, title, status, ..
+            } => {
                 self.apply_tool(turn, id, title, status);
                 return;
             }
@@ -602,6 +604,8 @@ mod tests {
             id: id.into(),
             title: title.map(str::to_owned),
             status,
+            kind: None,
+            announced: true,
         }
     }
 

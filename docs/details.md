@@ -122,6 +122,16 @@ directories are refused. `assistant_confirm` is `always` by default or `session`
 requested by an assistant. An ACP permission request for the agent's own tools is a separate decision from confirmation
 of a Teams write.
 
+The agent's own tools (its files, its shell, the web) are not run by vtteams, and vtteams is asked about them only when
+the agent's permission mode makes the agent ask. The chat's title shows the mode the agent says it is in (`mode default`).
+`default` and `plan` ask before changing files or running commands, though an agent reads files without asking in any
+mode. `acceptEdits` changes files without asking and the title says "edits unasked". `auto` and `bypassPermissions` run
+commands and make changes without asking and the title says "runs unasked", on a warning colour. A mode vtteams does not
+know is shown as "unchecked". The Claude agent starts in `auto` when its account allows it, so set `permission mode` to
+`default` in the chat's assistant settings if you want to be asked. When the agent offers both "allow this call" and
+"always allow", only the first is shown, because "always" is the agent's own memory of the decision, which vtteams
+cannot see or undo; when "always" is the only way to allow, it is shown.
+
 There are no assistant tabs. An assistant belongs to a chat or channel, and its turns appear in that chat's timeline, in
 time order among the messages: each turn is a block set apart by a dotted bar down its left side, with the prompt labelled
 "Prompt", so it is plain that it is not part of the conversation. The chat's own messages are never changed or stored
@@ -129,7 +139,7 @@ differently. `Ctrl-g` turns the message box into a prompt for the open chat's as
 none, and back again; the title row says "agent" (and "working", "restoring", "starting" or "offline") while it is on. The
 prompt box is red and labelled PROMPT, so it is not mistaken for a message to a person; a message box keeps its usual
 colours. Opening another chat makes the box a message again, and so does editing a message you sent or replying to one (F4, `e`, `r`): what is written then is a message, so Enter saves the edit or sends the reply and never goes to the assistant. The
-command panel accepts `:agent on`, `:agent off`, `:agent settings`, `:agent unbind` and `:agent stop`. `off` hides the turns and the prompt and
+command panel accepts `:agent on`, `:agent off`, `:agent settings`, `:agent unbind`, `:agent stop` and `:agent drafts`. `off` hides the turns and the prompt and
 keeps the conversation (turning it `on` shows the same one); only `unbind` removes the assistant from the chat. Sessions
 share one ACP process and connection, with at most four in all (the unseen main session included).
 
@@ -173,7 +183,29 @@ Writes use the same backend capabilities as the human UI and are checked against
 `assistant_confirm`. With `always`, each prepared operation requires approval. With `session`, approval arms that ACP
 session and conversation in memory until the process exits, allowing later link-free writes without a dialog. Writes with
 link or image destinations always require a new review; unverifiable HTML cannot be approved. At most 256 session and
-conversation pairs are remembered; when full the dialog says that Allow covers the current write only. A channel confirmation names the audience. The dialog shows
+conversation pairs are remembered; when full the dialog says that Allow covers the current write only. An approval also
+stops covering later writes in three cases, and the dialog then says why in a row of its own and that Allow covers this
+write only: while the assistant's turn has called `teams_wait_for_messages` (the turn is following a request you made
+earlier, and what it writes answers messages you have not read; the turn's end puts the earlier approval back in force),
+in a session that came back from the agent's saved history (vtteams has no record of what that history read, and the
+state resets only by opening a new session), and once the session has read something the people who will see the write
+may not be able to see (next paragraph). Approving a write in any of these cases arms nothing.
+
+What a watching assistant writes does not open a dialog. A draft made while the assistant's turn has called `teams_wait_for_messages` waits unanswered, so that someone who posts in the chat cannot take over the screen, and the row above the message box says "1 draft waits for you: :agent drafts" (or the count). `:agent drafts` opens the oldest as the dialog described here, and answering it does not open the next; with another dialog open it says to close that first. A draft you changed yourself opens at once. The agent's tool call waits until you answer, as it does for any dialog, and a draft stays until you answer it or the assistant is replaced. A channel confirmation names the audience.
+
+Beside every write the dialog also says what the session has read, whatever `assistant_confirm` is. vtteams records
+each conversation a Teams tool read, searched or watched for the session, and compares it with the chat the write goes
+to: a chat's members are known, so it counts the people who will see the message and are not members of the conversation
+that was read (up to three conversations are named, with the rest counted, and a name is cut at 60 characters). A
+channel, a chat whose members did not load and a conversation vtteams no longer lists cannot be compared, so the dialog
+says how many were not. It also says when the session listed chats or teams, because the list shows other conversations'
+titles and newest messages, and how many calls of its own tools the agent reported (reads, fetches and commands, each call
+once, as the agent announces them; vtteams does not see what they read, so the count is a minimum). Nothing is added when
+the session has read only the conversation being written to. If what the session has read changes while the dialog is
+open, Allow shows the dialog again with the new rows and sends nothing; the next press allows it. The record is kept in
+memory per session and is empty in a session restored from history, which the restored-session row already says.
+
+The dialog shows
 the recipient's name, the conversation id on a row of its own, the action and the message drawn as it will look (the HTML that goes
 out, converted back to Markdown and drawn by the same renderer as a Teams message: emphasis and code styled, no escape
 backslashes). Link and image destinations are extracted from the exact outgoing HTML and shown in the preview, even

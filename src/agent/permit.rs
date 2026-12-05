@@ -151,6 +151,13 @@ impl WritePermit {
         self
     }
 
+    /// Add a row the person must see before allowing, such as why this write cannot be approved for the session.
+    pub fn with_notice(mut self, notice: impl Into<String>) -> Self {
+        self.details.push(notice.into());
+        self.layout_stale = true;
+        self
+    }
+
     /// Select Allow or Reject.
     pub fn select_allow(&mut self, allow: bool) {
         self.allow_selected = allow;

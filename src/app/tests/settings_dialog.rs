@@ -313,6 +313,83 @@ fn an_empty_model_effort_and_mode_show_what_the_profile_gives_them_until_somethi
 }
 
 #[test]
+fn the_title_says_the_mode_the_assistant_is_in_and_marks_one_that_lets_its_tools_act_unasked() {
+    use crate::agent::{ConfigChoice, Inbound};
+    let (mut app, _, chat) = app_in_a_chat();
+    app.agent_on();
+    pump(&mut app, |app| app.agent_ready());
+    let session = app.bound_session_of(&chat).expect("the chat's own session");
+    let in_mode = |app: &mut App, mode: &str| {
+        app.on_agent_event(Inbound::SessionConfig {
+            session,
+            model: ConfigChoice::default(),
+            effort: ConfigChoice::default(),
+            mode: ConfigChoice {
+                current: Some(mode.into()),
+                values: Vec::new(),
+            },
+        });
+    };
+    assert!(app.agent_mode_pill().is_none(), "nothing before it says");
+
+    in_mode(&mut app, "default · Manual");
+    assert_eq!(app.agent_mode_pill(), Some(("mode default".into(), false)));
+    let screen = crate::ui::render_to_string(&mut app, 120, 40);
+    assert!(screen.contains("mode default"), "{screen}");
+
+    in_mode(&mut app, "auto · Auto");
+    assert_eq!(
+        app.agent_mode_pill(),
+        Some(("mode auto · runs unasked".into(), true))
+    );
+    // A change the agent announces while it works is followed, whichever session it is told for.
+    app.on_agent_event(Inbound::SessionMode {
+        session,
+        mode: "acceptEdits".into(),
+    });
+    assert_eq!(
+        app.agent_mode_pill(),
+        Some(("mode acceptEdits · edits unasked".into(), true))
+    );
+    app.on_agent_event(Inbound::SessionMode {
+        session,
+        mode: "something-new".into(),
+    });
+    let (words, unasked) = app.agent_mode_pill().unwrap();
+    assert!(unasked && words.contains("unchecked"), "{words}");
+    let screen = crate::ui::render_to_string(&mut app, 140, 40);
+    assert!(
+        screen.contains("mode something-new · unchecked"),
+        "{screen}"
+    );
+
+    // The warning colour is for a mode that leaves something unasked, and only for it.
+    let background_of = |app: &mut App, text: &str| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        let buffer = terminal
+            .draw(|f| crate::ui::render(f, app))
+            .unwrap()
+            .buffer
+            .clone();
+        (0..buffer.area.height).find_map(|y| {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect();
+            let at = row.find(text)?;
+            let x = row[..at].chars().count() as u16;
+            Some(buffer[(x, y)].bg)
+        })
+    };
+    in_mode(&mut app, "default");
+    let plain = background_of(&mut app, "mode default").expect("the pill is drawn");
+    in_mode(&mut app, "auto");
+    let warned = background_of(&mut app, "mode auto").expect("the pill is drawn");
+    assert_eq!(warned, crate::theme::WARN);
+    assert_ne!(plain, crate::theme::WARN);
+}
+
+#[test]
 fn what_the_agent_reports_as_its_own_default_is_shown_and_its_choices_are_listed() {
     use crate::agent::{ConfigChoice, Inbound};
     let (mut app, _, _) = app_in_a_chat();

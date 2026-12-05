@@ -45,6 +45,55 @@ update it in the same change when the mechanism changes. Facts about the service
   selection and required details; display coverage does not establish that a person read them. ACP permission requests
   show bounded operation details and option kinds; unknown, truncated or clipped details block Allow, not rejection or
   cancellation. Keep the drawn plan, mouse hitboxes and keyboard selection tied to that successful frame.
+- **A session approval covers only turns the person is part of.** `App::session_approval_withheld` names the cases
+  where `assistant_confirm = session` must not skip the dialog: a session in `AgentHost::watching_turns` (its turn has
+  called `teams_wait_for_messages`, set in `start_watch` even for a refused call and cleared at `PromptFinished`); one
+  in `AgentHost::restored_sessions` (`SessionOpened` with a restored id; the agent's history holds reads vtteams has no
+  record of); and one whose reads cannot all be shown to be visible to the recipients (next item). Registration then
+  uses `confirm_always`, the dialog gets a `with_notice` row instead of the session notice, and `answer_agent_write`
+  approves without arming, so a write made in such a state never extends to later ones. A restored session stays in
+  this list because its record of reads starts empty. Tests: `a_session_approval_does_not_cover_what_the_assistant_writes_while_watching`,
+  `a_session_approval_covers_one_write_in_a_session_restored_from_history`.
+- **A watching assistant's drafts wait for the person.** In `queue_prepared_write` a write that needs a dialog, from a
+  session in `watching_turns`, and not one the person edited, is stored with `PendingAgentWrite::parked` and opens no
+  overlay (a guest who posts in a watched chat would otherwise take the screen with every reply). `restore_agent_modal`
+  skips parked writes, `App::parked_drafts` counts them for the banner row (`ui::prepare`, above the activity row),
+  and `:agent drafts` (`review_parked_draft`) opens the lowest id, refusing while any other overlay or a draft edit is
+  open; answering it opens nothing further. The MCP call stays open until the draft is answered, which is the same wait
+  as for any dialog and has no limit; a draft ends when answered, when the gate cancels it or when the assistant is replaced.
+  ACP permission requests for the agent's own tools still open their dialog at once, so a steered agent can still raise
+  one of those. Tests: `drafts_made_while_the_assistant_watches_wait_until_the_person_asks_for_them`,
+  `a_draft_is_not_opened_over_another_dialog_and_one_made_outside_a_watch_still_opens_at_once`.
+- **The agent's mode is shown, and "always allow" is not offered.** `agent::mode::oversight` classifies a mode id by
+  what the agent leaves unasked (`Asks`, `EditsUnasked`, `Unasked`, `Unknown`; the ids are the Claude adapter's
+  `default`, `plan`, `acceptEdits`, `auto`, `bypassPermissions`, plus Codex's `read-only` and `full-access`, which are
+  not verified; anything else is `Unknown`, never `Asks`). The mode of each session is `AgentHost::modes`, set from
+  `Inbound::SessionConfig` (any session) and `Inbound::SessionMode`, which `handle_notification` sends for
+  `current_mode_update` and `config_option_update`; `App::agent_mode_pill` feeds a pill in `draw_chat_title`, drawn on
+  `WARN` when it skips asking. `session/new`'s legacy `modes` field is not read, so an agent that lists no mode option
+  shows no pill. `handle_server_request` drops `allow_always` options (and their ids from the accepted set) when the
+  request also offers `allow_once`, because the agent keeps an "always" itself and vtteams can neither see nor take it
+  back. An agent that only offers "always" still shows it. Tests: `an_always_allow_is_not_offered_when_this_one_call_can_be_allowed_and_cannot_be_chosen_either`,
+  `an_always_allow_that_is_the_only_way_to_allow_is_kept`, `a_change_of_mode_is_passed_on_as_its_id_whichever_way_the_agent_says_it`,
+  `the_title_says_the_mode_the_assistant_is_in_and_marks_one_that_lets_its_tools_act_unasked`.
+- **What a session has read is recorded and shown beside each write.** `AgentHost::reads` holds a
+  `agent::reads::SessionReads` per session, never written to disk. `App::note_read` records the `conversation_id` of
+  `teams_read_messages`, `teams_search` and `teams_wait_for_messages` and that `teams_list_chats`/`teams_list_teams` was
+  called, after the reach check and before the call runs (a call that then fails still counts). The agent's own tools run
+  in the agent: the live `tool_call` update (`announced`, not a `tool_call_update`; the replay of a restored session is
+  skipped) is counted by its ACP `kind` (`read`, `fetch`, `execute`; each call id once). That is a minimum: the agent may
+  not report a call, and vtteams never learns what it read. What the Claude adapter reports as the `kind` of vtteams's
+  own MCP tools and of its tool search is not verified, so an own-tool count may include them. Advertising `fs` and `terminal` would not put the agent's own Read, Edit and Bash behind vtteams: in `@agentclientprotocol/claude-agent-acp` 0.113.0 (read, not run) nothing consults the client's `fs` or `terminal` capability to choose a tool, and the `fs/*` and `terminal/*` requests are never sent; its `terminalOutput` capability only changes how a command's result is reported. Those tools run inside the Claude Code process, so vtteams hears of them only through `tool_call` updates and, outside the `auto` mode, `session/request_permission`. The Codex adapter has not been looked at. `App::write_rows` turns the
+  record into dialog rows with `reads::notes`: a destination chat's members (the signed-in person left out) against each
+  read conversation's members, counting the recipients who are not members; a channel or a roster that did not load is
+  `Who::Unknown` and is counted as not comparable, never as safe. `PendingAgentWrite::rows` holds what the dialog showed.
+  Any row withholds the session approval (`session_approval_withheld`), and `answer_agent_write` computes the rows again
+  when Allow is pressed, and if they differ stores them, shows the dialog again and sends nothing
+  (`rows_changed_while_waiting`). Not covered: the agent's own tools can read anything the account can, so the rows cannot
+  say that something was not read. Tests: `a_session_approval_does_not_cover_a_write_to_people_who_cannot_see_what_the_assistant_read`,
+  `reading_only_what_the_recipients_can_see_leaves_the_session_approval_alone`,
+  `the_assistants_own_tools_and_the_chat_list_are_shown_with_a_write_and_end_the_session_approval`,
+  `what_the_assistant_reads_while_a_write_waits_must_be_seen_before_it_is_allowed`, and the unit tests in `reads.rs`.
 - **Bounded assistant state must preserve safety.** `WriteGate` caps active writes and retained approvals within its
   sessions; the app's active and uncertain registries also block duplicates across sessions and session replacement
   using validated-request and rendered-operation identities. Ambiguous delivery fingerprints are not evicted during the

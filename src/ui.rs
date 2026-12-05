@@ -45,6 +45,23 @@ pub fn prepare(app: &mut App, area: Rect) {
             Span::styled(format!("Agent is {what}…"), Style::new().fg(DIM)),
         ])
     });
+    // Drafts the assistant made while watching, which wait for the person to ask for them.
+    let drafts = app.parked_drafts();
+    let waiting = (drafts > 0).then(|| {
+        let what = if drafts == 1 {
+            "1 draft waits".to_owned()
+        } else {
+            format!("{drafts} drafts wait")
+        };
+        Line::from(vec![
+            Span::styled(" ✎ ", Style::new().fg(ACCENT)),
+            Span::styled(
+                format!("{what} for you: :agent drafts"),
+                Style::new().fg(DIM),
+            ),
+        ])
+    });
+    let extra: Vec<Line<'static>> = waiting.into_iter().chain(activity).collect();
     // Only worth working out while there is an `@` to colour (a channel's people are found from its messages).
     let people = if !prompting && app.editor.lines().iter().any(|l| l.contains('@')) {
         MentionPeople::new(app.mention_candidates().into_owned(), app.me_id())
@@ -56,14 +73,9 @@ pub fn prepare(app: &mut App, area: Rect) {
         area,
         chats_focused,
         |width, most| {
-            view.banner = crate::banner::lines(
-                &notes,
-                width,
-                most.saturating_sub(usize::from(activity.is_some())),
-                now,
-                &Local,
-            );
-            view.banner.extend(activity);
+            view.banner =
+                crate::banner::lines(&notes, width, most.saturating_sub(extra.len()), now, &Local);
+            view.banner.extend(extra.iter().cloned());
             view.banner.len()
         },
         |width| {
@@ -1132,6 +1144,13 @@ fn draw_chat_title(frame: &mut Frame<'_>, app: &App, chat: &Chat, area: Rect) {
     l0.extend([Span::raw("  "), pill(kind, color)]);
     if let Some(status) = app.agent_chat_status() {
         l0.extend([Span::raw(" "), pill(&status, ACCENT)]);
+        // A mode that lets the agent's own tools act without asking is drawn so it cannot be missed.
+        if let Some((mode, unasked)) = app.agent_mode_pill() {
+            l0.extend([
+                Span::raw(" "),
+                pill(&mode, if unasked { WARN } else { SUBTLE }),
+            ]);
+        }
     }
     // Said in words in a 1:1 chat, whose title is just that name.
     if chat.kind == ChatKind::OneOnOne
@@ -3883,6 +3902,10 @@ pub(crate) fn help_lines_for_assistant(
             (
                 ":agent unbind  :agent stop",
                 "remove it from this chat for good / stop the assistant process",
+            ),
+            (
+                ":agent drafts",
+                "review the oldest draft the assistant made while watching a chat",
             ),
         ] {
             lines.push(Line::from(vec![

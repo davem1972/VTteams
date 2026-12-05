@@ -810,9 +810,10 @@ impl App {
             "off" => self.agent_off(),
             "unbind" | "delete" => self.agent_unbind(),
             "stop" => self.stop_agent(),
+            "drafts" => self.review_parked_draft(),
             other => self.set_status(
                 format!(
-                    "unknown agent command '{other}'; use :agent [on|off|settings|unbind|stop]"
+                    "unknown agent command '{other}'; use :agent [on|off|settings|unbind|stop|drafts]"
                 ),
                 true,
             ),
