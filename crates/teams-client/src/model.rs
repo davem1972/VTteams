@@ -831,10 +831,13 @@ pub enum CodeBlockStyle {
 pub enum PushHint {
     /// This chat may have changed; refresh it (or, if it is not open this session, the chat list).
     Chat(String),
-    /// Something changed, but which chat is not known from the push alone; refresh broadly. A backend that does its
-    /// own slow, best-effort work after a list was returned (reading who is in a group chat so it can be titled) says
-    /// so this way when that work has made a new read of the list worth having.
+    /// Something changed, but which chat is not known from the push alone; refresh broadly.
     Unknown,
+    /// The backend did slow, best-effort work after a list was returned (reading who is in a group chat so it can
+    /// be titled) that makes a new read of the list worth having. Nothing in a chat changed, so nothing but the list
+    /// needs reading, and nothing needs it soon: it is the backend's own work, not the service's news, so a receiver
+    /// should not let it set the pace of its reads.
+    Titles,
 }
 
 /// A source of chats. Implementations block the calling thread, so call them from a worker thread.

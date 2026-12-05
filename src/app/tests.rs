@@ -7246,6 +7246,16 @@ fn demo_app() -> (App, Arc<DemoBackend>) {
     (app, demo)
 }
 
+/// [`demo_app`] with nothing in flight, so an answer that is still on its way cannot reach the schedules in the
+/// middle of a test about them (an answer sets the time of the last read).
+fn calm_app() -> (App, Arc<DemoBackend>) {
+    let (mut app, demo) = demo_app();
+    pump(&mut app, |a| {
+        !a.chats.is_fetching() && a.states.values().all(|s| !s.is_fetching())
+    });
+    (app, demo)
+}
+
 fn ticks(app: &mut App, n: usize) {
     for _ in 0..n {
         app.on_tick();
@@ -7254,15 +7264,11 @@ fn ticks(app: &mut App, n: usize) {
 
 #[test]
 fn a_push_hint_for_the_open_chat_makes_it_fetch_sooner_than_its_own_schedule_would() {
-    let (mut app, demo) = demo_app();
+    let (mut app, demo) = calm_app();
     let open = app.current.clone().unwrap();
-    // Nothing due on its own: both schedules were just touched.
-    app.states
-        .get_mut(&open)
-        .unwrap()
-        .sched
-        .set_last(Instant::now());
-    app.chats.sched.set_last(Instant::now());
+    // Nothing due on its own (the intervals are 8 and 30 seconds), but past the floors a hint is held to.
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(12));
     demo.queue_push(PushHint::Chat(open.clone()));
     app.on_tick();
     assert!(
@@ -7274,14 +7280,10 @@ fn a_push_hint_for_the_open_chat_makes_it_fetch_sooner_than_its_own_schedule_wou
 
 #[test]
 fn a_push_hint_for_a_chat_not_open_this_session_makes_the_list_fetch_sooner() {
-    let (mut app, demo) = demo_app();
+    let (mut app, demo) = calm_app();
     let open = app.current.clone().unwrap();
-    app.states
-        .get_mut(&open)
-        .unwrap()
-        .sched
-        .set_last(Instant::now());
-    app.chats.sched.set_last(Instant::now());
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(12));
     demo.queue_push(PushHint::Chat("not-open-this-session".to_string()));
     app.on_tick();
     assert!(
@@ -7296,20 +7298,74 @@ fn a_push_hint_for_a_chat_not_open_this_session_makes_the_list_fetch_sooner() {
 
 #[test]
 fn an_unknown_push_hint_makes_both_the_open_chat_and_the_list_fetch_sooner() {
-    let (mut app, demo) = demo_app();
+    let (mut app, demo) = calm_app();
     let open = app.current.clone().unwrap();
-    app.states
-        .get_mut(&open)
-        .unwrap()
-        .sched
-        .set_last(Instant::now());
-    app.chats.sched.set_last(Instant::now());
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(12));
     demo.queue_push(PushHint::Unknown);
     app.on_tick();
     assert!(app.states[&open].is_fetching());
     assert!(app.chats.is_fetching());
 }
 
+#[test]
+fn push_hints_that_come_in_a_stream_do_not_make_a_read_each() {
+    let (mut app, demo) = calm_app();
+    let open = app.current.clone().unwrap();
+    // The reads were a moment ago: inside every floor.
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(1));
+    app.chats.sched.set_last(ago(1));
+    app.presences.sched.set_last(ago(1));
+    for _ in 0..20 {
+        demo.queue_push(PushHint::Unknown);
+        demo.queue_push(PushHint::Chat(open.clone()));
+        demo.queue_push(PushHint::Chat("somebody-else".to_string()));
+        demo.queue_push(PushHint::Titles);
+        app.on_tick();
+    }
+    assert!(
+        !app.states[&open].is_fetching(),
+        "the open chat waits out its floor"
+    );
+    assert!(!app.chats.is_fetching(), "the list waits out its floor");
+    // Past the floors, the hints that came are answered by one read each, not by one for every hint.
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(12));
+    app.on_tick();
+    assert!(app.states[&open].is_fetching());
+    assert!(app.chats.is_fetching());
+}
+
+#[test]
+fn the_backends_own_work_on_titles_makes_only_the_list_fetch_and_not_before_its_floor() {
+    let (mut app, demo) = calm_app();
+    let open = app.current.clone().unwrap();
+    app.states.get_mut(&open).unwrap().sched.set_last(ago(5));
+    app.presences.sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(5));
+    demo.queue_push(PushHint::Titles);
+    app.on_tick();
+    assert!(
+        !app.chats.is_fetching(),
+        "five seconds ago is inside the floor"
+    );
+    app.chats.sched.set_last(ago(12));
+    app.on_tick();
+    assert!(app.chats.is_fetching());
+    assert!(
+        !app.states[&open].is_fetching(),
+        "nothing in a chat changed, so the chat is left alone"
+    );
+}
+
+#[test]
+fn a_person_asking_for_a_refresh_is_not_held_to_the_floor() {
+    let (mut app, _demo) = calm_app();
+    app.chats.sched.set_last(ago(1));
+    app.refresh_soon();
+    app.on_tick();
+    assert!(app.chats.is_fetching());
+}
 #[test]
 fn a_chat_that_is_read_is_marked_read_on_the_service_once_per_newest_message() {
     let (mut app, demo) = demo_app();
@@ -10340,12 +10396,8 @@ fn a_push_hint_for_a_chat_visited_earlier_but_not_open_makes_the_list_fetch_soon
     app.select_chat(&first);
     pump(&mut app, |a| a.state().is_some_and(|s| s.loaded));
     assert!(app.states.contains_key(&other), "it has a state");
-    app.states
-        .get_mut(&first)
-        .unwrap()
-        .sched
-        .set_last(Instant::now());
-    app.chats.sched.set_last(Instant::now());
+    app.states.get_mut(&first).unwrap().sched.set_last(ago(5));
+    app.chats.sched.set_last(ago(12));
     demo.queue_push(PushHint::Chat(other));
     app.on_tick();
     assert!(

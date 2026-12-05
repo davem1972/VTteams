@@ -190,8 +190,14 @@ sign-in browser, which is the browser's own.
   resets the backoff, `SILENCE_LIMIT` replaces a silent connection). Queue, frame size and timeouts are bounded by named
   constants.
 - **It is only a hint, never a second way to apply an update.** `Backend::poll_pushes` is drained every tick and a
-  `PushHint::Chat(id)` or `Unknown` only calls `refresh_soon()` on the existing schedules, so the tested poll-and-merge
-  path fires sooner. A frame's body is JSON inside a string; `extract_chat_id` tries `conversationid` and
+  `PushHint::Chat(id)`, `Unknown` or `Titles` only calls `Schedule::hint(floor)` on the existing schedules, so the tested
+  poll-and-merge path fires sooner but never closer to the last read than `HINT_FLOOR_MESSAGES` (3 s), `HINT_FLOOR_CHATS`
+  (10 s) or `HINT_FLOOR_PRESENCE` (15 s), and not at all sooner than the interval while reads are failing. Hints that
+  come close together are one read (`started()` answers every hint so far). `Titles` (the backend's own roster work, see
+  "Conventions in detail") reads only the list. A person's `F5`, a returned window or a send use `refresh_soon()`, which
+  has no floor. Without the floors a stream of hints (the roster work after each list read, or events when the
+  connection opens) read the list, every roster and the names in a loop: ten list reads, 39 roster reads and eleven
+  name lookups in thirteen seconds, ending in a 429. A frame's body is JSON inside a string; `extract_chat_id` tries `conversationid` and
   `conversationLink` on `resource` and the body, and `trailing_id` cuts `;messageid=` so a channel reply names the
   channel. An unrecognised shape broadens to `Unknown`. `handle_frame` is pure.
 - `connect_push(self: &Arc<Self>)` is called once from `main`; the thread holds only a `Weak`, so it cannot keep the
@@ -718,11 +724,12 @@ sign-in browser, which is the browser's own.
   values are cleaned and masked. Extend `WITHHELD` and its tests when a credential-bearing name turns up.
 - **Rosters for titles are read off the list's path when attached.** `chats()` returns at once with what it has: an
   untitled group whose roster is not known yet has no members and reads "(untitled chat)". The rosters (`fetch_rosters`:
-  the first alone, then `MEMBER_LOOKUPS_AT_ONCE`, at most `MEMBER_LOOKUPS_PER_READ` a job; a 429 pauses, a failure is
+  the first alone, then `MEMBER_LOOKUPS_AT_ONCE` (2) with `MEMBER_BATCH_GAP` (250 ms) between the groups, at most
+  `MEMBER_LOOKUPS_PER_READ` a job; a 429 pauses, a failure is
   remembered in `failed_members`) are read on the `teams-names` thread (`start_roster_job`, the same one-at-a-time flag
   as the name lookup; `Running` frees it even after a panic), then the names of everyone the list holds. When rosters
-  were read it queues `PushHint::Unknown`, once after the rosters and once more when the thread is free, so the app
-  refreshes at once and the next read starts the next job. A backend that is not attached reads them in the call and
+  were read it queues `PushHint::Titles`, once after the rosters and once more when the thread is free, so the app
+  reads the list again (not within `HINT_FLOOR_CHATS` of the last read) and that read starts the next job. A backend that is not attached reads them in the call and
   queues no hint. The app keeps a group's known members until the real list has a roster for it (`ChatList::receive`),
   so the start-up cache's titles are not downgraded.
 - **People the directory no longer lists.** `fetchShortProfile` answers 200 and leaves some ids out (see the protocol
@@ -731,7 +738,7 @@ sign-in browser, which is the browser's own.
   `Member::not_in_directory`. The chat list's lookups (`resolve_names(.., named_too: true)`: the list, rosters,
   favourites) ask about every member once per session even when a name is known from messages, since a departed person's
   name usually is; the reactor-name lookups ask only about unknown names. When the set changes the helper thread queues
-  `PushHint::Unknown` (`marks_changed_since`), so the app reads the list again and redraws. Such a person has no
+  `PushHint::Titles` (`marks_changed_since`), so the app reads the list again and redraws. Such a person has no
   availability: `App::partner_of` skips them, so it is neither asked for nor shown. `Chat::title_parts` says which
   pieces of a title are such names; the chat list, the chat header (a 1:1 also says "no longer in the directory") and
   the sender line of their messages draw them with `ui::unlisted_style` (dim, italic, not bold). The set is part of

@@ -15,6 +15,11 @@
 //! [`Schedule`] tracks one polled resource (the chat list, or one chat's messages): when it was last fetched, whether
 //! it should be fetched at once, how many fetches failed in a row, and a hold-off after the service asked us to wait.
 //!
+//! A push hint (the service saying that something changed) brings a fetch forward, but never closer to the last one than
+//! a floor ([`HINT_FLOOR_MESSAGES`] and the others): hints can arrive in a stream, and each is only a reason to look,
+//! so a stream must not become a request for every one. A person asking (`F5`, a send, a returned window) is not held
+//! to a floor.
+//!
 //! Everything here is pure, so the policy can be tested without a clock or a service.
 
 use std::time::{Duration, Instant};
@@ -29,6 +34,14 @@ const AWAY_AFTER: Duration = Duration::from_secs(30 * 60);
 pub const THROTTLED_WAIT: Duration = Duration::from_secs(30);
 /// The longest hold-off honoured, however long the service asks for.
 pub(crate) const MAX_HOLD: Duration = Duration::from_secs(10 * 60);
+/// The least time between two fetches of a chat's messages when a push hint is what asks for the second. A message
+/// answer is a few kilobytes.
+pub const HINT_FLOOR_MESSAGES: Duration = Duration::from_secs(3);
+/// The same for the chat list, whose answer is hundreds of kilobytes and which the service's change feed returns
+/// in many steps after a full read.
+pub const HINT_FLOOR_CHATS: Duration = Duration::from_secs(10);
+/// The same for availability.
+pub const HINT_FLOOR_PRESENCE: Duration = Duration::from_secs(15);
 
 /// What the policy needs to know about the user.
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +130,8 @@ pub struct Schedule {
     fails: u32,
     /// The service asked us to wait until then.
     hold_until: Option<Instant>,
+    /// A push hint asked for a fetch, not sooner than this after the last one.
+    hinted: Option<Duration>,
 }
 
 impl Schedule {
@@ -126,6 +141,7 @@ impl Schedule {
             now: false,
             fails: 0,
             hold_until: None,
+            hinted: None,
         }
     }
 
@@ -133,6 +149,7 @@ impl Schedule {
     pub fn started(&mut self) {
         self.last = Instant::now();
         self.now = false;
+        self.hinted = None;
     }
 
     /// A fetch succeeded.
@@ -157,13 +174,24 @@ impl Schedule {
         self.now = true;
     }
 
+    /// A push hint says that this may have changed: fetch at the next opportunity, but not within `floor` of the
+    /// last fetch, and not at all sooner than the interval says while fetches are failing. Hints that come close
+    /// together are one fetch.
+    pub fn hint(&mut self, floor: Duration) {
+        self.hinted = Some(self.hinted.map_or(floor, |f| f.min(floor)));
+    }
+
     /// Whether to fetch now, given the interval the user's activity calls for. A hold-off from the service beats
     /// everything else; failures stretch the interval.
     pub fn due(&self, interval: Duration) -> bool {
         if self.held() {
             return false;
         }
-        self.now || self.last.elapsed() > backoff(interval, self.fails)
+        self.now
+            || self
+                .hinted
+                .is_some_and(|floor| self.fails == 0 && self.last.elapsed() >= floor)
+            || self.last.elapsed() > backoff(interval, self.fails)
     }
 
     /// Whether the service asked us to wait and the wait is not over.
@@ -318,6 +346,59 @@ mod tests {
         assert!(s.due(secs(8)));
         s.started();
         assert!(!s.due(secs(8)));
+    }
+
+    #[test]
+    fn a_hint_brings_a_fetch_forward_but_never_closer_than_its_floor() {
+        let mut s = Schedule::new();
+        s.set_last(ago(1));
+        s.hint(secs(3));
+        assert!(!s.due(secs(30)), "the last fetch was a second ago");
+        s.set_last(ago(4));
+        assert!(
+            s.due(secs(30)),
+            "past the floor, though not past the interval"
+        );
+        s.started();
+        assert!(
+            !s.due(secs(30)),
+            "a fetch that starts answers every hint so far"
+        );
+    }
+
+    #[test]
+    fn a_stream_of_hints_is_one_fetch_and_the_smallest_floor_counts() {
+        let mut s = Schedule::new();
+        s.set_last(ago(5));
+        s.hint(secs(10));
+        s.hint(secs(3));
+        s.hint(secs(10));
+        assert!(s.due(secs(30)), "the 3 s floor is past");
+        s.started();
+        s.hint(secs(10));
+        assert!(
+            !s.due(secs(30)),
+            "a hint after the start is a new reason, and waits for its own floor"
+        );
+    }
+
+    #[test]
+    fn a_hint_does_not_override_a_failing_service_or_a_hold_off() {
+        let mut s = Schedule::new();
+        s.failed(None);
+        s.set_last(ago(20));
+        s.hint(secs(3));
+        assert!(
+            !s.due(secs(30)),
+            "after a failure only the backed-off interval counts"
+        );
+        let mut s = Schedule::new();
+        s.failed(Some(secs(120)));
+        s.succeeded();
+        s.failed(Some(secs(120)));
+        s.set_last(ago(100));
+        s.hint(secs(3));
+        assert!(!s.due(secs(4)), "asked to wait");
     }
 
     #[test]

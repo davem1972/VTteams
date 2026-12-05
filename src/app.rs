@@ -2765,7 +2765,7 @@ impl App {
             self.on_mcp_request(request);
         }
         // A hint from a backend's own push channel, if it has one (Trouter, for Teams web): make the one resource
-        // it is about due at once, so the existing poll-and-merge path picks it up sooner rather than waiting out
+        // it is about due soon, so the existing poll-and-merge path picks it up sooner rather than waiting out
         // its normal interval. Not a second way to apply an update -- an empty result either way is business as
         // usual for a purely poll-based backend.
         for hint in self.backend.poll_pushes() {
@@ -2773,17 +2773,29 @@ impl App {
                 // The open chat polls itself, so waking its schedule is enough. Any other chat -- one never opened this
                 // session, or one visited earlier whose state is kept but is no longer polled -- has nothing of its
                 // own to wake, so its preview, unread mark and place in the list are refreshed instead.
+                //
+                // A hint only brings a read forward, and never closer to the last one than its floor: they can come
+                // in a stream (a burst of events when the connection opens, the backend's own work on titles), and a
+                // read for each would be a request for each.
                 PushHint::Chat(id) => {
                     if let Some(st) = self.states.get_mut(&id) {
-                        st.sched.refresh_soon();
+                        st.sched.hint(cadence::HINT_FLOOR_MESSAGES);
                     }
                     if self.current.as_deref() != Some(id.as_str()) {
-                        self.chats.sched.refresh_soon();
+                        self.chats.sched.hint(cadence::HINT_FLOOR_CHATS);
                     }
                 }
+                // The backend's own work made a better title possible: only the list has anything new.
+                PushHint::Titles => self.chats.sched.hint(cadence::HINT_FLOOR_CHATS),
                 // `PushHint::Unknown`, and anything a later library version adds: refresh broadly rather than
                 // risk silently ignoring a hint `PushHint` is `#[non_exhaustive]` for exactly this reason.
-                _ => self.refresh_soon(),
+                _ => {
+                    self.chats.sched.hint(cadence::HINT_FLOOR_CHATS);
+                    self.presences.hint(cadence::HINT_FLOOR_PRESENCE);
+                    if let Some(st) = self.current.as_ref().and_then(|id| self.states.get_mut(id)) {
+                        st.sched.hint(cadence::HINT_FLOOR_MESSAGES);
+                    }
+                }
             }
         }
         if self

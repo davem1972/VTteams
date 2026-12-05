@@ -109,7 +109,10 @@ const SPLIT_BUDGET: Duration = Duration::from_secs(40);
 /// Group and meeting chats without a name need their member list to be titled. At most this many are asked about in
 /// one read of the list, a few at a time, so a long list is titled over several refreshes instead of in one burst.
 const MEMBER_LOOKUPS_PER_READ: usize = 24;
-const MEMBER_LOOKUPS_AT_ONCE: usize = 4;
+/// Rosters asked for at the same time, and how long to wait between one group of them and the next: about four requests
+/// a second for the few seconds a job takes, where twelve a second in a burst got a refusal.
+const MEMBER_LOOKUPS_AT_ONCE: usize = 2;
+const MEMBER_BATCH_GAP: Duration = Duration::from_millis(250);
 /// How long lookups wait when the service says to slow down without saying for how long, and the longest they wait.
 const DEFAULT_THROTTLE_PAUSE: Duration = Duration::from_secs(10);
 const MAX_THROTTLE_PAUSE: Duration = Duration::from_secs(300);
@@ -285,6 +288,8 @@ pub struct TeamsBackend {
     panic_in_lookup: AtomicBool,
     /// Member lookups (for titles) are not attempted before this instant (set when the service asks us to slow down).
     members_paused_until: Mutex<Option<Instant>>,
+    /// Milliseconds to wait between groups of roster lookups ([`MEMBER_BATCH_GAP`]; the tests make it short).
+    member_gap_ms: AtomicU64,
     /// When a member lookup last failed for a reason other than throttling (a chat left or no longer visible, say).
     /// Such a chat is not retried for [`Self::full_refresh`]: without this, a handful of permanently failing chats
     /// would occupy the whole [`MEMBER_LOOKUPS_PER_READ`] budget on every read and no other chat would ever get a
@@ -392,6 +397,7 @@ impl TeamsBackend {
             #[cfg(test)]
             panic_in_lookup: AtomicBool::new(false),
             members_paused_until: Mutex::new(None),
+            member_gap_ms: AtomicU64::new(u64::try_from(MEMBER_BATCH_GAP.as_millis()).unwrap_or(0)),
             failed_members: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
             chat_index: Mutex::new(None),
@@ -1813,10 +1819,15 @@ impl TeamsBackend {
         let mut learned = 0;
         let mut failure: Option<Error> = None;
         let (first, rest) = wanted.split_at(wanted.len().min(1));
-        for batch in std::iter::once(first)
+        let gap = Duration::from_millis(self.member_gap_ms.load(Ordering::Relaxed));
+        for (n, batch) in std::iter::once(first)
             .chain(rest.chunks(MEMBER_LOOKUPS_AT_ONCE))
             .filter(|batch| !batch.is_empty())
+            .enumerate()
         {
+            if n > 0 {
+                thread::sleep(gap);
+            }
             let fetched: Vec<(String, Result<Vec<String>>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = batch
                     .iter()
@@ -1932,7 +1943,7 @@ impl TeamsBackend {
     /// Say, through the push hints, that a list read now would be titled better than the last one: the app refreshes
     /// at once instead of at its next scheduled read.
     fn titles_can_improve(&self) {
-        trouter::queue_hint(&mut lock(&self.push_queue), PushHint::Unknown);
+        trouter::queue_hint(&mut lock(&self.push_queue), PushHint::Titles);
     }
 
     fn fetch_members(&self, live: &Live, chat_id: &str) -> Result<Vec<String>> {
@@ -3050,6 +3061,8 @@ mod tests {
             BrowserOptions::new("unused-profile"),
         )
         .with_favourites(false);
+        // Tests do not wait between groups of roster lookups; the one about the waiting sets it itself.
+        b.member_gap_ms.store(0, Ordering::Relaxed);
         *lock(&b.live) = Some(Live {
             spaces_token: "spaces-token".into(),
             spaces_exp: now() + 3600,
@@ -5242,6 +5255,26 @@ mod tests {
     }
 
     #[test]
+    fn rosters_are_read_a_couple_at_a_time_with_a_wait_between_the_groups() {
+        // Seven rosters: the first alone, then three groups of two, so three waits.
+        const GROUPS: usize = 7;
+        let groups: Vec<Value> = (0..GROUPS).map(unnamed_group).collect();
+        let mut script = vec![Reply::status(200).json(&list(&groups, None))];
+        script.extend((0..GROUPS).map(|_| Reply::status(200).json(&two_members())));
+        let server = serve(script);
+        let b = backend(&server);
+        b.member_gap_ms.store(60, Ordering::Relaxed);
+        let started = Instant::now();
+        b.chats().unwrap();
+        assert_eq!(lock(&b.members).len(), GROUPS);
+        assert!(
+            started.elapsed() >= Duration::from_millis(3 * 60),
+            "the groups of lookups ran back to back: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn a_lookup_that_fails_for_any_other_reason_is_still_reported() {
         let one = list(&[unnamed_group(1)], None);
         let server = serve(vec![
@@ -6170,7 +6203,7 @@ mod tests {
         );
         assert_eq!(
             b.poll_pushes(),
-            [PushHint::Unknown],
+            [PushHint::Titles],
             "the app is told a read would draw the list differently"
         );
         let second = b.chats().unwrap();
@@ -6369,7 +6402,7 @@ mod tests {
             !b.lookup_running.load(Ordering::SeqCst) && lock(&b.members).len() == GROUPS
         });
         assert!(
-            b.poll_pushes().contains(&PushHint::Unknown),
+            b.poll_pushes().contains(&PushHint::Titles),
             "the app is told a new read of the list is worth having"
         );
         let second = b.chats().unwrap();
@@ -6516,13 +6549,13 @@ mod tests {
             !b.lookup_running.load(Ordering::SeqCst)
                 && lock(&b.members).len() == MEMBER_LOOKUPS_PER_READ
         });
-        assert!(b.poll_pushes().contains(&PushHint::Unknown));
+        assert!(b.poll_pushes().contains(&PushHint::Titles));
         // The app's read, prompted by the hint, finds the thread free and starts the next job.
         b.chats().unwrap();
         wait_until("the second job", || {
             !b.lookup_running.load(Ordering::SeqCst) && lock(&b.members).len() == n
         });
-        assert!(b.poll_pushes().contains(&PushHint::Unknown));
+        assert!(b.poll_pushes().contains(&PushHint::Titles));
         assert!(b.take_warnings().is_empty());
     }
 

@@ -56,6 +56,11 @@ impl Presences {
         self.sched.refresh_soon();
     }
 
+    /// Ask again soon because a push hint said something changed, but not within `floor` of the last answer.
+    pub(super) fn hint(&mut self, floor: Duration) {
+        self.sched.hint(floor);
+    }
+
     /// What is shown of `id` until the service next says.
     pub(super) fn set_known(&mut self, id: &str, presence: Presence) {
         self.known.insert(id.to_string(), presence);

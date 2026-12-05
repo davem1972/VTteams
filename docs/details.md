@@ -23,8 +23,10 @@ when you want to know precisely what vtteams does.
 
 vtteams polls. With the Teams web backend a background connection to Teams' push channel (the `push` setting, on by
 default) also tells it when something has happened in a chat, which makes the next poll of that chat, or of the list,
-happen at once instead of after its interval; the poll still fetches the update, so with `push = "off"`, or where the
-connection cannot be made, everything below still holds. Graph has no such channel. The open chat is fetched every 8
+happen sooner instead of after its interval, though never within 3 seconds of the last poll of a chat, 10 seconds of
+the last read of the list, or 15 seconds of the last availability read, so a stream of hints is one read and not one for
+each; the poll still fetches the update, so with `push = "off"`, or where the connection cannot be made, everything
+below still holds. Graph has no such channel. The open chat is fetched every 8
 seconds while you are using it, every 4 seconds for two minutes after a message is sent or received there (even when the terminal is
 behind other windows), every 30 seconds once you have been idle for 5 minutes (or the terminal is behind other
 windows), and every 2 minutes after 30 minutes without input. The chat list, which shows new messages and unread dots
