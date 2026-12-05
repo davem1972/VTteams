@@ -449,7 +449,8 @@ opened, and the message says so: run `vtteams logout` and sign in again.
 **The cache** (`cache = on`, the default) is what lets the chat list and the Teams tab appear at once at start-up, marked
 `cached`, while Teams is asked for the real ones, which then replace them. It holds, for chats: the id, kind, title, the people
 in it (names and ids, which the titles and the presence marks need), when it last changed, your read marker, whether it is a
-favourite and where, and for the newest message only *when* it was sent, *by whom* (an id) and whether a service posted it (which
+favourite and where, for a group chat with no name of its own (Teams web) when Teams last said who is in it (so the next
+start does not ask about every such chat again; an answer a day old is asked for again), and for the newest message only *when* it was sent, *by whom* (an id) and whether a service posted it (which
 is what "unread" is worked out from). For teams: the names, the channels and their flags, their order, which are favourites
 and which are unread. It holds **no message text, no preview text, no subject, no attachment name and no link.** It is one file
 per service in the cache folder, written in the background at most once a minute after a successful refresh, and thrown away

@@ -40,9 +40,13 @@ impl App {
             chats_at,
             teams,
             teams_at,
+            rosters,
         } = restored;
         if let Some(at) = chats_at {
             self.chats.receive_cached(chats, at);
+            // The people of the group chats the last session had to ask about are not asked about again while the
+            // answer is young; this goes in before the first read of the list, which is what would ask.
+            self.backend.seed_rosters(rosters);
         }
         // A backend with no teams has nothing to show them for, whatever an old file says.
         if let Some(at) = teams_at.filter(|_| self.backend.can_list_teams()) {
@@ -91,7 +95,8 @@ impl App {
             .read_at()
             .filter(|_| self.teams.loaded())
             .map(|at| (self.teams.items(), at));
-        let snapshot = Snapshot::capture(cache.account(), Utc::now(), chats, teams);
+        let snapshot = Snapshot::capture(cache.account(), Utc::now(), chats, teams)
+            .with_rosters(&self.backend.rosters_read());
         self.cache_dirty = false;
         self.cache_last = Some(Instant::now());
         if snapshot.is_empty() {
@@ -657,6 +662,114 @@ mod tests {
             "the teams were not read this session, so they are still five days old"
         );
         assert!((Utc::now() - back.chats_at.unwrap()) < chrono::Duration::minutes(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A backend that keeps its own rosters: it lists one chat, remembers what it is seeded with and reports a roster
+    /// it "read" for that chat.
+    struct Rostering {
+        seeded: std::sync::Mutex<Vec<teams_client::RosterRead>>,
+        read: teams_client::RosterRead,
+    }
+
+    impl Backend for Rostering {
+        fn label(&self) -> String {
+            "rostering".into()
+        }
+        fn me(&self) -> Result<teams_client::Me, Error> {
+            Ok(teams_client::Me {
+                id: ME.into(),
+                name: "Me".into(),
+            })
+        }
+        fn chats(&self) -> Result<Vec<Chat>, Error> {
+            Ok(vec![cached_chat("c1", "Chat", false)])
+        }
+        fn find_people(&self, _: &str) -> Result<Vec<teams_client::Contact>, Error> {
+            Ok(vec![])
+        }
+        fn open_chat(&self, _: &teams_client::Contact) -> Result<Chat, Error> {
+            Err(Error::Unexpected {
+                operation: "open",
+                detail: "not here",
+            })
+        }
+        fn messages(&self, _: &str, _: Option<&str>) -> Result<teams_client::Page, Error> {
+            Ok(teams_client::Page {
+                messages: vec![],
+                older: None,
+            })
+        }
+        fn send(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[teams_client::OutMention],
+            _: Option<&teams_client::ReplyTarget>,
+        ) -> Result<teams_client::Msg, Error> {
+            Err(Error::Unexpected {
+                operation: "send",
+                detail: "not here",
+            })
+        }
+        fn serves_image(&self, _: &str) -> bool {
+            false
+        }
+        fn image(&self, _: &str) -> Result<image::RgbImage, Error> {
+            Err(Error::Unexpected {
+                operation: "image",
+                detail: "not here",
+            })
+        }
+        fn rosters_read(&self) -> Vec<teams_client::RosterRead> {
+            vec![self.read.clone()]
+        }
+        fn seed_rosters(&self, rosters: Vec<teams_client::RosterRead>) {
+            self.seeded.lock().unwrap().extend(rosters);
+        }
+    }
+
+    #[test]
+    fn the_rosters_a_backend_read_go_to_the_cache_and_come_back_to_the_backend_next_session() {
+        let dir = temp("rosters");
+        let keys = MemoryKeys::new();
+        let read = Utc::now() - chrono::Duration::hours(3);
+        let backend = Arc::new(Rostering {
+            seeded: Default::default(),
+            read: teams_client::RosterRead {
+                chat_id: "c1".into(),
+                member_ids: vec!["u-ada".into()],
+                read_at: read,
+            },
+        });
+        let cache = cache_in(&dir, &keys);
+        let mut app = app_for(backend.clone());
+        app.use_cache(cache.clone());
+        assert!(
+            backend.seeded.lock().unwrap().is_empty(),
+            "no cache yet, nothing to seed"
+        );
+        first_real_refresh(&mut app);
+        app.cache_gap = Duration::ZERO;
+        app.on_tick();
+        assert_eq!(cache.writes(), 1);
+
+        // The next session: the backend is given what the last one read, before it is asked for anything.
+        let next = Arc::new(Rostering {
+            seeded: Default::default(),
+            read: backend.read.clone(),
+        });
+        let mut app = app_for(next.clone());
+        app.use_cache(cache);
+        let seeded = next.seeded.lock().unwrap().clone();
+        assert_eq!(seeded.len(), 1, "{seeded:?}");
+        assert_eq!(seeded[0].chat_id, "c1");
+        assert_eq!(seeded[0].member_ids, ["u-ada"]);
+        assert_eq!(
+            seeded[0].read_at.timestamp_millis(),
+            read.timestamp_millis(),
+            "with the time the service answered, not the time of the file"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

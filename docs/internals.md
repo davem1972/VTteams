@@ -618,7 +618,11 @@ sign-in browser, which is the browser's own.
   on a version/account/seal mismatch or when oversize; a cache that cannot be used is a log line and a normal first
   load. Never written without the key; not used for `--demo` or `--dump`; `cache = off` deletes it. `App::use_cache`
   shows cached lists marked `cached` until the first real answer replaces them; nothing is selected or fetched from it
-  and the bell never sees it.
+  and the bell never sees it. The one thing it does send to the backend is the rosters (see "Rosters for titles"
+  below): `CachedChat::roster_at` is when the backend itself read a chat's people (`Backend::rosters_read`, joined to
+  the snapshot by `Snapshot::with_rosters`), and `apply_cache` hands the restored ones to `Backend::seed_rosters` before
+  the first list read. The field is absent for a chat whose people the list gave and in a file from before it existed
+  (no version bump); a time after the file's own is cut back to it.
 
 ## Pictures
 
@@ -732,6 +736,14 @@ sign-in browser, which is the browser's own.
   reads the list again (not within `HINT_FLOOR_CHATS` of the last read) and that read starts the next job. A backend that is not attached reads them in the call and
   queues no hint. The app keeps a group's known members until the real list has a roster for it (`ChatList::receive`),
   so the start-up cache's titles are not downgraded.
+- **A roster is used until it is a day old.** `store_roster` stamps each answer (`roster_read_at`, taken after
+  `members`), and `roster_wanted` is what the list read and `members()` ask: no roster, or one read `roster_max_age()`
+  (24 h) ago, is read; one with no stamp (given with the list) never is. The old roster shows until the new one is in,
+  and `members()` keeps it if the read fails. A new session is seeded from the cache with the previous session's
+  stamps, so a start reads only the rosters that have aged out or are new; before that every start read each unnamed
+  group again, the burst that got a 429. `PushHint::Titles` follows only a roster that came out different
+  (`store_roster` says so), so a re-read that changed nothing does not cost a list read. Names are not seeded: the list
+  read looks every id up in bulk (50 a request) anyway.
 - **People the directory no longer lists.** `fetchShortProfile` answers 200 and leaves some ids out (see the protocol
   doc): an id asked about in an answer that listed anyone is put in `TeamsBackend::unlisted` (taken out again when an
   answer lists it; an empty answer says nothing; the signed-in person never), and `TeamsBackend::member` gives it as

@@ -48,7 +48,7 @@ use crate::lock;
 use crate::model::{
     Availability, Backend, ChannelActivity, ChannelPost, Chat, ChatKind, Contact, Delivery, Me,
     Member, Msg, OutMention, OutgoingFile, Page, Presence, PushHint, Reaction, ReplyTarget,
-    SearchPage, Team, UploadSupport, Uploaded,
+    RosterRead, SearchPage, Team, UploadSupport, Uploaded,
 };
 use crate::record::ShapeRecorder;
 use crate::shares;
@@ -113,6 +113,12 @@ const MEMBER_LOOKUPS_PER_READ: usize = 24;
 /// a second for the few seconds a job takes, where twelve a second in a burst got a refusal.
 const MEMBER_LOOKUPS_AT_ONCE: usize = 2;
 const MEMBER_BATCH_GAP: Duration = Duration::from_millis(250);
+/// How long a roster is used as it was read. A chat's people change rarely and only the title of an unnamed group
+/// chat depends on them; after this a roster is read again (the old one shows until the new one is in), and a
+/// session that starts from the last one's rosters reads none of the younger ones.
+fn roster_max_age() -> chrono::Duration {
+    chrono::Duration::hours(24)
+}
 /// How long lookups wait when the service says to slow down without saying for how long, and the longest they wait.
 const DEFAULT_THROTTLE_PAUSE: Duration = Duration::from_secs(10);
 const MAX_THROTTLE_PAUSE: Duration = Duration::from_secs(300);
@@ -218,6 +224,9 @@ pub struct TeamsBackend {
     names: Mutex<HashMap<String, String>>,
     /// Chat id -> member object ids, for chats whose list entry doesn't say.
     members: Mutex<HashMap<String, Vec<String>>>,
+    /// When each roster in `members` that the service gave us (not the chat list) was read. Taken after `members`,
+    /// never before it.
+    roster_read_at: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Substrate (directory search) token and its expiry.
     substrate: Mutex<Option<(String, i64)>>,
     /// Chat service aggregator token (conversation folders) and its expiry.
@@ -364,6 +373,7 @@ impl TeamsBackend {
             sharepoint: Mutex::new(None),
             names: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
+            roster_read_at: Mutex::new(HashMap::new()),
             substrate: Mutex::new(None),
             csa: Mutex::new(None),
             presence: Mutex::new(None),
@@ -1808,9 +1818,35 @@ impl TeamsBackend {
         Ok(())
     }
 
+    /// Keep the roster the service has just given for `chat_id`, stamped with now. Returns whether it is new or
+    /// differs from the one held, that is whether a title could come out differently.
+    fn store_roster(&self, chat_id: String, member_ids: Vec<String>) -> bool {
+        let mut known = lock(&self.members);
+        lock(&self.roster_read_at).insert(chat_id.clone(), Utc::now());
+        let changed = known.get(&chat_id) != Some(&member_ids);
+        known.insert(chat_id, member_ids);
+        changed
+    }
+
+    /// Whether the roster of `chat_id` has to be read: none is held, or the one held was read long ago. A roster with
+    /// no read time (one given with the chat list, or the one a test put there) is never old.
+    fn roster_wanted(
+        known: &HashMap<String, Vec<String>>,
+        read_at: &HashMap<String, DateTime<Utc>>,
+        chat_id: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !known.contains_key(chat_id) {
+            return true;
+        }
+        read_at
+            .get(chat_id)
+            .is_some_and(|at| now - *at >= roster_max_age())
+    }
+
     /// Read the rosters of the chats in `wanted` (group chats without a name, whose title needs their people) into
-    /// the member cache the list is titled from. Returns how many were read and the first failure that is not the
-    /// service asking us to slow down (that one only pauses the lookups: a title is not worth a warning).
+    /// the member cache the list is titled from. Returns how many came out new or different and the first failure that
+    /// is not the service asking us to slow down (that one only pauses the lookups: a title is not worth a warning).
     ///
     /// The first read goes alone and the rest only follow if it was not turned away, `MEMBER_LOOKUPS_AT_ONCE` at a
     /// time: a service that is throttling answers every request of a burst with a refusal (seen live at start-up, four
@@ -1846,14 +1882,10 @@ impl TeamsBackend {
                     })
                     .collect()
             });
-            let mut known = lock(&self.members);
             let mut slow_down: Option<Duration> = None;
             for (id, result) in fetched {
                 match result {
-                    Ok(ids) => {
-                        known.insert(id, ids);
-                        learned += 1;
-                    }
+                    Ok(ids) => learned += usize::from(self.store_roster(id, ids)),
                     Err(e) => match throttle_pause(&e) {
                         Some(wait) => slow_down = slow_down.max(Some(wait)),
                         None => {
@@ -1898,7 +1930,10 @@ impl TeamsBackend {
                     let result = me.live(None).and_then(|live| {
                         let (read, failure) = me.fetch_rosters(&live, &wanted);
                         learned = read;
-                        log::debug!("chat titles: {read} of {} roster(s) read", wanted.len());
+                        log::debug!(
+                            "chat titles: {} roster(s) asked for, {read} new or changed",
+                            wanted.len()
+                        );
                         if read > 0 {
                             // Titles made from names already known need no more waiting for; the names still to be
                             // looked up may take a while.
@@ -2236,14 +2271,24 @@ impl Backend for TeamsBackend {
         /// Most people of one chat that are returned (a very large meeting): the rest are not asked about.
         const MAX_ROSTER: usize = 500;
         let live = self.live(None)?;
-        let known = lock(&self.members).get(chat_id).cloned();
+        // A person asked, so a roster that has grown old is read again; if that fails the old one is better than none.
+        let (known, stale) = {
+            let known = lock(&self.members);
+            let read_at = lock(&self.roster_read_at);
+            (
+                known.get(chat_id).cloned(),
+                Self::roster_wanted(&known, &read_at, chat_id, Utc::now()),
+            )
+        };
         let mut ids = match known {
-            Some(ids) => ids,
-            None => {
-                let ids = self.fetch_members(&live, chat_id)?;
-                lock(&self.members).insert(chat_id.to_string(), ids.clone());
-                ids
-            }
+            Some(ids) if !stale => ids,
+            old => match self.fetch_members(&live, chat_id) {
+                Ok(ids) => {
+                    self.store_roster(chat_id.to_string(), ids.clone());
+                    ids
+                }
+                Err(e) => old.ok_or(e)?,
+            },
         };
         ids.truncate(MAX_ROSTER);
         // Names are looked up (on a thread of their own when attached) and found by a later call; a failure to look
@@ -2287,14 +2332,16 @@ impl Backend for TeamsBackend {
         let paused = lock(&self.members_paused_until).is_some_and(|until| Instant::now() < until);
         let wanted: Vec<String> = {
             let known = lock(&self.members);
+            let read_at = lock(&self.roster_read_at);
             let failed = lock(&self.failed_members);
+            let now = Utc::now();
             parsed
                 .iter()
                 .filter(|(c, ids)| {
                     ids.is_empty()
                         && c.topic.is_none()
                         && c.kind != ChatKind::OneOnOne
-                        && !known.contains_key(&c.id)
+                        && Self::roster_wanted(&known, &read_at, &c.id, now)
                         && !failed
                             .get(&c.id)
                             .is_some_and(|at| at.elapsed() < self.full_refresh)
@@ -2969,6 +3016,38 @@ impl Backend for TeamsBackend {
 
     fn poll_pushes(&self) -> Vec<PushHint> {
         std::mem::take(&mut *lock(&self.push_queue))
+    }
+
+    fn rosters_read(&self) -> Vec<RosterRead> {
+        let known = lock(&self.members);
+        let read_at = lock(&self.roster_read_at);
+        read_at
+            .iter()
+            .filter_map(|(chat_id, at)| {
+                Some(RosterRead {
+                    chat_id: chat_id.clone(),
+                    member_ids: known.get(chat_id)?.clone(),
+                    read_at: *at,
+                })
+            })
+            .collect()
+    }
+
+    fn seed_rosters(&self, rosters: Vec<RosterRead>) {
+        let now = Utc::now();
+        let mut known = lock(&self.members);
+        let mut read_at = lock(&self.roster_read_at);
+        let mut seeded = 0;
+        for r in rosters {
+            if known.contains_key(&r.chat_id) {
+                continue;
+            }
+            // A time in the future, from a clock that was wrong, is not trusted to say how old the roster is.
+            read_at.insert(r.chat_id.clone(), r.read_at.min(now));
+            known.insert(r.chat_id, r.member_ids);
+            seeded += 1;
+        }
+        log::debug!("chat titles: {seeded} roster(s) from the last session");
     }
 
     fn can_post_to_channels(&self) -> bool {
@@ -5059,6 +5138,115 @@ mod tests {
         );
     }
 
+    /// What the last session read: three unnamed groups, one read an hour ago, one read a day and an hour ago, one
+    /// never.
+    fn rosters_of_the_last_session() -> Vec<RosterRead> {
+        let now = Utc::now();
+        vec![
+            RosterRead {
+                chat_id: "19:grp0@thread.v2".into(),
+                member_ids: vec![ADA.into(), ME.into()],
+                read_at: now - chrono::Duration::hours(1),
+            },
+            RosterRead {
+                chat_id: "19:grp1@thread.v2".into(),
+                member_ids: vec![ADA.into()],
+                read_at: now - chrono::Duration::hours(25),
+            },
+        ]
+    }
+
+    #[test]
+    fn rosters_from_the_last_session_are_used_until_a_day_old_and_then_read_again() {
+        let groups: Vec<Value> = (0..3).map(unnamed_group).collect();
+        let server = serve(vec![
+            Reply::status(200).json(&list(&groups, None)),
+            Reply::status(200).json(&two_members()),
+            Reply::status(200).json(&two_members()),
+        ]);
+        let b = backend(&server);
+        b.seed_rosters(rosters_of_the_last_session());
+        let chats = b.chats().unwrap();
+        let asked: Vec<String> = server.seen().iter().map(|s| s.path.clone()).collect();
+        assert_eq!(asked.len(), 3, "the list, and two rosters: {asked:?}");
+        assert!(
+            !asked.iter().any(|p| p.contains("grp0@thread.v2?view")),
+            "the roster read an hour ago is not read again: {asked:?}"
+        );
+        assert!(asked.iter().any(|p| p.contains("grp1@thread.v2?view")));
+        assert!(asked.iter().any(|p| p.contains("grp2@thread.v2?view")));
+        let grp0 = chats.iter().find(|c| c.id == "19:grp0@thread.v2").unwrap();
+        assert_eq!(grp0.members.len(), 2, "titled from the seeded roster");
+
+        // What is held now: the one never read before was just read, the one an hour old keeps its own time.
+        let held = b.rosters_read();
+        let age = |id: &str| {
+            let r = held.iter().find(|r| r.chat_id == id).unwrap();
+            Utc::now() - r.read_at
+        };
+        assert!(age("19:grp0@thread.v2") >= chrono::Duration::minutes(59));
+        assert!(age("19:grp1@thread.v2") < chrono::Duration::minutes(5));
+        assert!(age("19:grp2@thread.v2") < chrono::Duration::minutes(5));
+    }
+
+    #[test]
+    fn a_seeded_roster_never_replaces_one_already_held_and_a_future_time_is_not_trusted() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        lock(&b.members).insert("19:grp0@thread.v2".into(), vec![ME.into()]);
+        let now = Utc::now();
+        b.seed_rosters(vec![
+            RosterRead {
+                chat_id: "19:grp0@thread.v2".into(),
+                member_ids: vec![ADA.into()],
+                read_at: now,
+            },
+            RosterRead {
+                chat_id: "19:grp1@thread.v2".into(),
+                member_ids: vec![ADA.into()],
+                read_at: now + chrono::Duration::days(30),
+            },
+        ]);
+        assert_eq!(lock(&b.members)["19:grp0@thread.v2"], [ME]);
+        let held = b.rosters_read();
+        assert_eq!(held.len(), 1, "a roster with no read time is not reported");
+        assert!(
+            held[0].read_at <= Utc::now(),
+            "a time from the future is cut to now"
+        );
+    }
+
+    #[test]
+    fn a_roster_a_person_asks_for_is_read_again_when_old_and_the_old_one_stands_if_that_fails() {
+        let server = serve(vec![Reply::status(500).body("boom")]);
+        let b = backend(&server);
+        b.seed_rosters(rosters_of_the_last_session());
+        assert_eq!(
+            b.members("19:grp0@thread.v2").unwrap().len(),
+            2,
+            "young: used as it is, nothing asked"
+        );
+        assert!(server.seen().is_empty());
+        let old = b.members("19:grp1@thread.v2").unwrap();
+        assert_eq!(server.seen().len(), 1, "a day old: asked again");
+        assert_eq!(old.len(), 1, "the service failed, so the old roster stands");
+    }
+
+    #[test]
+    fn a_roster_read_again_says_whether_it_came_out_different() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        assert!(b.store_roster("c".into(), vec![ADA.into()]), "new");
+        assert!(
+            !b.store_roster("c".into(), vec![ADA.into()]),
+            "read again, the same"
+        );
+        assert!(
+            b.store_roster("c".into(), vec![ADA.into(), ME.into()]),
+            "changed"
+        );
+    }
+
     #[test]
     fn a_failed_member_lookup_is_a_warning_and_is_not_retried_until_the_next_full_refresh() {
         // A chat that permanently fails (left, or no longer visible) must not keep occupying a lookup slot on every
@@ -6579,7 +6767,7 @@ mod tests {
         let log = lock(&LOGGED).join("\n");
         for expected in [
             "chat titles: reading 1 roster(s) on the helper thread",
-            "chat titles: 1 of 1 roster(s) read",
+            "chat titles: 1 roster(s) asked for, 1 new or changed",
         ] {
             assert!(log.contains(expected), "missing {expected:?} in:\n{log}");
         }

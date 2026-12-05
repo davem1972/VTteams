@@ -33,6 +33,19 @@ pub struct Member {
     pub not_in_directory: bool,
 }
 
+/// The people of one chat as a backend read them from the service, and when. A backend that has to read each chat's
+/// roster on its own (the Teams web API) can be given the ones an earlier session read ([`Backend::seed_rosters`]) so
+/// that a new session does not read them all again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterRead {
+    /// The chat's id.
+    pub chat_id: String,
+    /// The Entra object ids of its people.
+    pub member_ids: Vec<String>,
+    /// When the service gave this answer.
+    pub read_at: DateTime<Utc>,
+}
+
 /// The signed-in user.
 #[derive(Debug, Clone)]
 pub struct Me {
@@ -1360,6 +1373,20 @@ pub trait Backend: Send + Sync {
     /// cadence alone is authoritative, and callers should treat an empty result the same way either way.
     fn poll_pushes(&self) -> Vec<PushHint> {
         Vec::new()
+    }
+
+    /// The rosters this backend read from the service itself and holds, each with when it was read, so a caller can
+    /// keep them for the next session. A roster that came with the chat list is not here: the list gives it again.
+    /// The default holds none.
+    fn rosters_read(&self) -> Vec<RosterRead> {
+        Vec::new()
+    }
+
+    /// Hand the backend rosters an earlier session read. A roster is used as read until it is old (see
+    /// [`RosterRead::read_at`]), and read again after that; one the backend already holds is left alone. Call it
+    /// before the first [`Backend::chats`]. The default ignores them.
+    fn seed_rosters(&self, rosters: Vec<RosterRead>) {
+        let _ = rosters;
     }
 }
 

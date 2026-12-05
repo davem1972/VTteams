@@ -148,7 +148,7 @@ pub use model::{
     Attachment, Availability, Backend, Channel, ChannelActivity, ChannelKind, ChannelPost, Chat,
     ChatKind, CodeBlockStyle, Contact, Delivery, Download, EmojiInfo, MAX_SEARCH_CONVERSATIONS, Me,
     Member, Msg, OutMention, OutgoingFile, Page, Presence, Preview, PushHint, Reaction,
-    ReplyTarget, SearchHit, SearchPage, StatusNote, Team, UploadSupport, Uploaded,
+    ReplyTarget, RosterRead, SearchHit, SearchPage, StatusNote, Team, UploadSupport, Uploaded,
 };
 #[cfg(any(feature = "graph", feature = "teams"))]
 pub use record::ShapeRecorder;

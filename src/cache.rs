@@ -14,13 +14,15 @@
 use crate::vault::{Aad, KeyError, KeyProvider, OpenError, open, seal};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use teams_client::{
-    Channel, ChannelKind, Chat, ChatKind, CredentialStore, FileStore, Member, Preview, Team, clean,
+    Channel, ChannelKind, Chat, ChatKind, CredentialStore, FileStore, Member, Preview, RosterRead,
+    Team, clean,
 };
 
 /// The version of the file's contents. A file of another version is ignored.
@@ -84,6 +86,10 @@ struct CachedChat {
     kind: CachedChatKind,
     topic: Option<String>,
     members: Vec<CachedMember>,
+    /// When the backend itself read `members` from the service (unix milliseconds), for a chat whose people the chat
+    /// list does not give. Absent when the list gave them, and in a cache written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster_at: Option<i64>,
     /// Unix milliseconds.
     updated: i64,
     last_read: Option<i64>,
@@ -184,6 +190,22 @@ impl Snapshot {
         }
     }
 
+    /// Note when the backend read the rosters it holds, so the next session need not read the young ones again. Only a
+    /// chat the snapshot holds, with people, takes one.
+    pub fn with_rosters(mut self, rosters: &[RosterRead]) -> Self {
+        let read: HashMap<&str, DateTime<Utc>> = rosters
+            .iter()
+            .map(|r| (r.chat_id.as_str(), r.read_at))
+            .collect();
+        for c in &mut self.chats {
+            c.roster_at = read
+                .get(c.id.as_str())
+                .filter(|_| !c.members.is_empty())
+                .map(|at| ms(*at));
+        }
+        self
+    }
+
     /// Whether there is anything in it worth writing.
     pub fn is_empty(&self) -> bool {
         self.chats_at.is_none() && self.teams_at.is_none()
@@ -210,6 +232,7 @@ fn cached_chat(c: &Chat) -> CachedChat {
                 not_in_directory: m.not_in_directory,
             })
             .collect(),
+        roster_at: None,
         updated: ms(c.updated),
         last_read: c.last_read.map(ms),
         favorite: c.favorite,
@@ -259,6 +282,9 @@ pub struct Restored {
     pub chats_at: Option<DateTime<Utc>>,
     pub teams: Vec<Team>,
     pub teams_at: Option<DateTime<Utc>>,
+    /// The rosters of the chats the backend read for itself, each with when (see `Backend::seed_rosters`). Empty
+    /// along with `chats` when those were too old.
+    pub rosters: Vec<RosterRead>,
 }
 
 fn time(ms: i64) -> Result<DateTime<Utc>, Ignored> {
@@ -317,8 +343,17 @@ impl Snapshot {
             return Err(Ignored::Stale);
         }
         let mut chats = Vec::new();
+        let mut rosters = Vec::new();
         if chats_at.is_some() {
             for c in &self.chats {
+                if let Some(at) = c.roster_at.filter(|_| !c.members.is_empty()) {
+                    rosters.push(RosterRead {
+                        chat_id: c.id.clone(),
+                        member_ids: c.members.iter().map(|m| m.id.clone()).collect(),
+                        // A roster stamped after the file was written has a wrong clock behind it.
+                        read_at: time(at)?.min(saved),
+                    });
+                }
                 chats.push(Chat {
                     id: c.id.clone(),
                     kind: match c.kind {
@@ -384,6 +419,7 @@ impl Snapshot {
             chats_at,
             teams,
             teams_at,
+            rosters,
         })
     }
 }
@@ -751,6 +787,67 @@ mod tests {
         assert_eq!(ch.kind, ChannelKind::Private);
         assert_eq!(ch.last.as_ref().unwrap().text, "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn roster(chat_id: &str, read_at: DateTime<Utc>) -> RosterRead {
+        RosterRead {
+            chat_id: chat_id.into(),
+            member_ids: vec!["me".into(), "zaphod-id".into()],
+            read_at,
+        }
+    }
+
+    #[test]
+    fn the_time_a_roster_was_read_survives_the_file_for_a_chat_that_has_one() {
+        let dir = temp("rosters");
+        let keys = MemoryKeys::new();
+        let cache = cache(&dir, &keys, "me");
+        let read = Utc::now() - Duration::hours(30);
+        let written = snapshot("me", 0, 0).with_rosters(&[
+            roster("chat-planted-id", read),
+            roster("a-chat-the-list-does-not-hold", read),
+        ]);
+        cache.write(&written).unwrap();
+        let back = cache.read(Utc::now()).unwrap();
+        assert_eq!(
+            back.rosters,
+            [RosterRead {
+                chat_id: "chat-planted-id".into(),
+                member_ids: vec!["me".into(), "zaphod-id".into()],
+                read_at: DateTime::from_timestamp_millis(read.timestamp_millis()).unwrap(),
+            }],
+            "its own time, as read, and nothing for a chat the snapshot lacks"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chat_whose_people_the_list_gave_has_no_roster_time_and_an_old_file_still_reads() {
+        let dir = temp("rosters-none");
+        let keys = MemoryKeys::new();
+        let cache = cache(&dir, &keys, "me");
+        cache.write(&snapshot("me", 0, 0)).unwrap();
+        assert!(cache.read(Utc::now()).unwrap().rosters.is_empty());
+
+        // A file from before the time was kept has no such field, and the field is not written when absent.
+        let json = serde_json::to_string(&snapshot("me", 0, 0)).unwrap();
+        assert!(!json.contains("roster_at"));
+        let back: Snapshot = serde_json::from_str(&json).unwrap();
+        assert!(back.restore("me", Utc::now()).unwrap().rosters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rosters_are_dropped_with_chats_too_old_to_show_and_a_time_after_the_file_is_cut_back() {
+        let stale = snapshot("me", 8, 0).with_rosters(&[roster("chat-planted-id", at(8))]);
+        let restored = stale.restore("me", Utc::now()).unwrap();
+        assert!(restored.chats.is_empty() && restored.rosters.is_empty());
+
+        let future = Utc::now() + Duration::hours(5);
+        let written = snapshot("me", 0, 0).with_rosters(&[roster("chat-planted-id", future)]);
+        let saved = DateTime::from_timestamp_millis(written.saved_at).unwrap();
+        let restored = written.restore("me", Utc::now()).unwrap();
+        assert_eq!(restored.rosters[0].read_at, saved);
     }
 
     #[test]
