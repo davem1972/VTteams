@@ -260,6 +260,14 @@ sign-in browser, which is the browser's own.
   transcript's last column, which every message row leaves free: text, headers and reaction rows) and runs the left
   side, in the column between the sender bar and the text, on down to a `┴` on the box's top border; `↑` at the top when
   the message is above the screen, nothing when it is below it or not loaded.
+- **Blank lines are sent as blank paragraphs** (`convert::with_blank_lines`). Markdown ends a paragraph at a blank line
+  and says no more, and the Teams client draws consecutive `<p>` with no gap, so a sender's blank line vanished. Each
+  blank source line between two top-level blocks (paragraph, code block, list, rule, ...) becomes a `<p>&nbsp;</p>`, as
+  the Teams composer sends one, up to `MAX_BLANK_LINES` (10) in a row; leading and trailing blank lines are still
+  trimmed, and blank lines inside a block (a code block's, a loose list's) are left to it. The gap is measured from
+  the last non-blank character of the previous block, because pulldown-cmark's range for a list runs on over the blank
+  lines after it. Reading `<p>&nbsp;</p>` back gives the same single blank line (`tidy` collapses runs), so editing
+  a message does not grow its blank lines.
 - **Code blocks** are not a logical element: Teams draws HTML it is given as a card. Each backend gets its own form
   (`Backend::code_block_style`): Teams web `EditorCard` (a marker paragraph plus `<pre class="language-x">`; the service
   rewrites every other form), Graph `Codeblock` (documented, unverified). Teams colours only six classes but stores

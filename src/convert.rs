@@ -1527,6 +1527,53 @@ pub fn markdown_to_html(
     (html, mentions)
 }
 
+/// The most blank lines kept between two blocks of a message.
+const MAX_BLANK_LINES: usize = 10;
+
+/// `events` with a blank paragraph (`<p>&nbsp;</p>`, which is what the Teams composer sends for a blank line) put
+/// between two top-level blocks for each blank line the text had between them.
+///
+/// Markdown makes a blank line the end of a paragraph and nothing more, and the Teams client draws consecutive
+/// paragraphs with no gap, so "one", a blank line and "two" came out as two lines that touch. Blank lines inside a
+/// block (a code block's, a loose list's) are not touched here: a code block keeps its own, and a list is a list.
+fn with_blank_lines<'a>(
+    md: &str,
+    events: impl Iterator<Item = (Event<'a>, std::ops::Range<usize>)>,
+) -> Vec<Event<'a>> {
+    // The line (counting from 0) that the byte `at` starts, and the one a block that ends at `end` ends on. A block's
+    // range can run on over the line break after it, and a list's over the blank lines after it, so the line is that of
+    // the last thing in the range that is not blank.
+    let line_starting_at = |at: usize| md[..at].matches('\n').count();
+    let line_ending_at = |end: usize| line_starting_at(md[..end].trim_end().len());
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut ended_on: Option<usize> = None;
+    for (ev, range) in events {
+        if depth == 0
+            && !matches!(ev, Event::End(_))
+            && let Some(line) = ended_on
+        {
+            let blank = line_starting_at(range.start)
+                .saturating_sub(line + 1)
+                .min(MAX_BLANK_LINES);
+            for _ in 0..blank {
+                out.push(Event::Html("<p>&nbsp;</p>\n".into()));
+            }
+        }
+        match ev {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            // A block that has just closed, or one that is a single event (a rule).
+            ended_on = Some(line_ending_at(range.end));
+        }
+        out.push(ev);
+    }
+    out
+}
+
 /// Markdown -> HTML for Graph and Teams. Single newlines become `<br>` (chat semantics), `@Name` becomes `<at>` tags,
 /// and raw HTML in the input is escaped rather than passed through.
 ///
@@ -1546,15 +1593,23 @@ pub fn markdown_to_html_noting(
         &md,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     )
-    .map(|ev| match ev {
-        Event::SoftBreak => Event::HardBreak,
-        // Raw HTML in what the user typed is text, not markup: `Vec<String>` must arrive as written, and a pasted
-        // `<script>` must not be sent as a tag. Rich formatting comes from Markdown, never from raw HTML.
-        Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
-        other => other,
+    .into_offset_iter()
+    .map(|(ev, range)| {
+        let ev = match ev {
+            Event::SoftBreak => Event::HardBreak,
+            // Raw HTML in what the user typed is text, not markup: `Vec<String>` must arrive as written, and a pasted
+            // `<script>` must not be sent as a tag. Rich formatting comes from Markdown, never from raw HTML.
+            Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
+            other => other,
+        };
+        (ev, range)
     });
+    let events = with_blank_lines(&md, parser);
     let mut out = String::new();
-    html::push_html(&mut out, teams_code_blocks(parser, style).into_iter());
+    html::push_html(
+        &mut out,
+        teams_code_blocks(events.into_iter(), style).into_iter(),
+    );
     let mut out = out.trim().to_string();
     for m in &mentions {
         let marker = format!("{MENTION_OPEN}{}{MENTION_CLOSE}", m.id);
@@ -2229,6 +2284,72 @@ mod tests {
             ),
             "{html}"
         );
+    }
+
+    fn sent(md: &str) -> String {
+        markdown_to_html(md, &[], "me", CodeBlockStyle::default()).0
+    }
+
+    /// Teams draws consecutive paragraphs with no gap, so a blank line the sender typed has to be a paragraph of its
+    /// own (as the Teams composer sends it) or the two lines touch.
+    #[test]
+    fn a_blank_line_between_blocks_is_sent_as_a_blank_paragraph() {
+        assert_eq!(
+            sent("Thanks!\n\nSecond one"),
+            "<p>Thanks!</p>\n<p>&nbsp;</p>\n<p>Second one</p>"
+        );
+        assert_eq!(
+            sent("one\ntwo\n\n\nthree"),
+            "<p>one<br />\ntwo</p>\n<p>&nbsp;</p>\n<p>&nbsp;</p>\n<p>three</p>",
+            "each blank line is one"
+        );
+        // Without a blank line there is nothing to keep.
+        assert_eq!(sent("one\ntwo"), "<p>one<br />\ntwo</p>");
+    }
+
+    #[test]
+    fn blank_lines_round_a_code_block_and_before_a_list_or_rule_are_kept_and_those_inside_are_not_added_to()
+     {
+        let html = sent("before\n\n```\nfirst\n\nsecond\n```\n\nafter\n\n- a\n- b\n\n---\n\nend");
+        let blanks = html.matches("<p>&nbsp;</p>\n").count();
+        // before|code, code|after, after|list, list|rule, rule|end. The code's own blank line is `<br><br>`.
+        assert_eq!(blanks, 5, "{html}");
+        assert!(html.starts_with("<p>before</p>\n<p>&nbsp;</p>\n"), "{html}");
+        assert!(
+            html.contains("</codeblock><p>&nbsp;</p>\n<p>after</p>")
+                || html.contains("</codeblock>\n<p>&nbsp;</p>\n<p>after</p>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("first<br><br>second") || html.contains("first<br />\n<br />\nsecond"),
+            "the code's blank line is not a paragraph: {html}"
+        );
+        // A loose list's own blank lines are the list's business.
+        let loose = sent("- a\n\n- b");
+        assert!(!loose.contains("&nbsp;"), "{loose}");
+    }
+
+    #[test]
+    fn leading_and_trailing_blank_lines_are_not_sent_and_a_run_is_capped() {
+        assert_eq!(sent("\n\nhello\n\n"), "<p>hello</p>");
+        let many = format!("a{}b", "\n".repeat(40));
+        assert_eq!(
+            sent(&many).matches("<p>&nbsp;</p>").count(),
+            MAX_BLANK_LINES
+        );
+    }
+
+    #[test]
+    fn a_message_with_blank_lines_reads_back_with_the_same_blank_lines() {
+        let md = "Thanks!\n\nI think so\n\n```\nlog\n```\n\nMore\n\nBye";
+        let back = html_to_markdown(&sent(md), "me");
+        let shape = |s: &str| {
+            s.lines()
+                .map(str::trim)
+                .map(|l| if l.is_empty() { "." } else { "x" })
+                .collect::<String>()
+        };
+        assert_eq!(shape(&back), shape(md), "{back:?} against {md:?}");
     }
 
     #[test]
