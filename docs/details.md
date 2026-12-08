@@ -102,8 +102,7 @@ way to move a session between agents). The next run reads a set only if the prof
 is exactly one main session and it comes first, and every id is plain (no control characters, a conversation id only of
 letters, digits and `:@._;=-`); a set that is not is dropped and that agent starts fresh, without affecting the others.
 The main session is then requested with
-`session/load` in place of `session/new`, and the other tabs are created unloaded and requested the first time each is
-shown. The agent replays the history as `session/update` notifications (`user_message_chunk`, `tool_call`,
+`session/load` in place of `session/new`, and the other assistants are created asleep and requested when each is first needed. The agent replays the history as `session/update` notifications (`user_message_chunk`, `tool_call`,
 `tool_call_update`, `agent_message_chunk`) before it answers; the transcript rebuilds from them: a user message opens a
 turn, and the turn ends where the next one begins, since a replay carries no stop reasons. While a load runs the
 supervisor stops reading the agent's output whenever the event queue is half full, so a long history waits in the pipe.
@@ -116,7 +115,7 @@ A session is only worth loading once something has been said in it: the Claude a
 first prompt, and asked to load one that never had a prompt it answers `-32002` (not found). So each saved session carries
 `used`, set when a prompt is accepted (and for one that came back by loading), and an unused one is never asked for. The
 main session, if unused, simply opens as a new session at start; an unused tab comes back as a tab and starts a new session
-when it is first shown, with its id left empty. Neither says anything, because nothing was lost. A record written before the
+when it is first needed, with its id left empty. Neither says anything, because nothing was lost. A record written before the
 flag existed has no `used` and counts every session as used.
 
 Each `[assistant_mcp_servers.NAME]` table defines a stdio server with `command`, optional `args`, and optional `env`.
@@ -149,7 +148,24 @@ prompt box is red and labelled PROMPT, so it is not mistaken for a message to a 
 colours. Opening another chat makes the box a message again, and so does editing a message you sent or replying to one (F4, `e`, `r`): what is written then is a message, so Enter saves the edit or sends the reply and never goes to the assistant. The
 command panel accepts `:agent on`, `:agent off`, `:agent settings`, `:agent unbind`, `:agent stop` and `:agent drafts`. `off` hides the turns and the prompt and
 keeps the conversation (turning it `on` shows the same one); only `unbind` removes the assistant from the chat. Sessions
-share one ACP process and connection, with at most four in all (the unseen main session included).
+share one ACP process and connection. Every chat can have an assistant, but only `live_sessions` of them run at once.
+
+A profile's `live_sessions` (1 to 16, 4 when unset) is how many chat assistants may run in the agent at the same time. A
+running assistant costs what the agent spends on a session: the Claude adapter starts a Claude Code process of about
+200 MB for each one, and any MCP servers you configured for the profile start with it, so the default is small. An agent
+that holds less per session can be given more. The unseen main session is not counted. When a chat needs an assistant
+and the places are all taken, vtteams sends `session/close` for the running assistant that was used longest ago (a
+prompt, opening its chat or showing it counts as use). The agent frees what it holds and keeps the conversation, so this
+costs nothing but the wait to wake it. The chat's title then says `agent asleep` in grey and the turns it shows stay on
+screen, in grey. An assistant wakes when you press `Ctrl-g` in its chat, or when you open the chat and stay on it for a
+second (a person moving down the list does not start and stop a session for every chat passed; when a place is free the
+assistant wakes as soon as the chat opens). Waking is a `session/load`: the agent replays the conversation, which took
+about four seconds with the Claude adapter, and the grey turns stay until the replay has made them again. An assistant is
+never put to sleep while a turn is running, a question or a draft is waiting for you, it is watching a chat, its history
+is loading or its prompt is on screen. If every running assistant is like that, or the agent does not say it can close
+sessions (`agentCapabilities.sessionCapabilities.close`), the chat stays without a running assistant and the status line
+names the chats that hold the places and suggests `:agent unbind`. `:agent unbind` also closes the session at once.
+Up to 255 chats' assistants are remembered between runs, whether or not they run.
 
 Each chat's assistant has its own settings, in a dialog that opens the first time `Ctrl-g` (or `:agent on`) is used in a
 chat, so that they are in place before the assistant starts, and from `:agent settings` afterwards: more **folders** the
@@ -272,6 +288,11 @@ observed is marked *(unverified)*.
   result, so it holds Teams message text. vtteams neither encrypts nor deletes these files.
 - The adapter advertises `loadSession` and `sessionCapabilities` for `list`, `resume`, `delete`, `close`,
   `additionalDirectories` and `systemPrompt` (its mode list names `override`; whether `append` works is *(unverified)*).
+  A session capability is an empty object (`"close": {}`), not `true`: read it as present. Every session the adapter
+  holds starts its own Claude Code process (the adapter's comment: starting the CLI takes most of the load time), about
+  200 MB each on a Windows machine, plus one process for each MCP server given to the session. It has no limit or idle
+  timeout of its own. In its source, `session/close` ends that process and keeps the saved conversation, so the
+  session can be loaded again *(unverified: not yet watched in a live run)*.
 - `session/load` replays the history as `session/update` notifications and answers a few seconds later: one
   `user_message_chunk` per prompt (the whole prompt, including anything vtteams put in front of it), then the
   `tool_call` and `tool_call_update` of each call, then one `agent_message_chunk` with the final reply and a `messageId`.

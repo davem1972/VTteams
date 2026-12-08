@@ -37,6 +37,8 @@ pub struct ScriptedLink {
     fail_load: bool,
     /// Whether it says it takes pictures in a prompt.
     pictures: bool,
+    /// Whether it says it closes sessions on request.
+    closes: bool,
     next_session: u64,
     next_request: u64,
     started: bool,
@@ -66,6 +68,7 @@ impl ScriptedLink {
             history: Vec::new(),
             fail_load: false,
             pictures: true,
+            closes: true,
             next_session: 0,
             next_request: 1,
             started: false,
@@ -89,6 +92,12 @@ impl ScriptedLink {
     /// Say at start that pictures are not taken in a prompt.
     pub fn without_pictures(mut self) -> Self {
         self.pictures = false;
+        self
+    }
+
+    /// Say at start that sessions cannot be closed.
+    pub fn without_close(mut self) -> Self {
+        self.closes = false;
         self
     }
 
@@ -168,6 +177,7 @@ impl ScriptedLink {
                             name: Some("scripted".into()),
                             version: Some("test".into()),
                             images: self.pictures,
+                            closes_sessions: self.closes,
                         }));
                     }
                 }
@@ -284,6 +294,16 @@ impl ScriptedLink {
                             session,
                             stop: PromptStop::Cancelled,
                         });
+                    }
+                }
+                Outbound::CloseSession { session } => {
+                    if self.closes && self.pending_turn != Some(session) {
+                        // Closed: nothing more to say, and the peer keeps no state of a session.
+                    } else {
+                        self.events
+                            .push_back(Inbound::Failed(AgentError::InvalidState(
+                                "the session cannot be closed",
+                            )));
                     }
                 }
                 Outbound::Stop => self.exit_peer(),

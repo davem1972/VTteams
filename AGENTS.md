@@ -142,7 +142,7 @@ owner.
 | Remote JSON stays untyped; unreadable items are counted and warned (`Parsed::Malformed`) | Typed structs would reject shapes that cannot be checked against every tenant |
 | Fixed worker pool with panic containment; failing polls back off; throttling never triggers browser renewal | An in-flight flag must always clear; no retry storm |
 | Modeless `standard` keymap beside vim, and it is the default | Most people expect a text box that behaves like every other |
-| ACP assistant sessions share one supervised process and connection | The assistant owns provider tools; vtteams owns the UI and its session-scoped Teams MCP tools |
+| ACP assistant sessions share one supervised process and connection; only a profile's `live_sessions` run, the rest sleep (`session/close`, loaded again on need) | The assistant owns provider tools; vtteams owns the UI and its session-scoped Teams MCP tools; a Claude session costs a process of 200 MB, and every chat can have one |
 | Logging records names, types and counts, never content | A service change shows as a new field name without recording anyone's messages |
 
 ## Conventions

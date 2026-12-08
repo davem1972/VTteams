@@ -90,7 +90,9 @@ const OPEN_DWELL: Duration = Duration::from_millis(150);
 /// The least time between two steps of the animation clock (`App::tick`). The loop wakes every 60 ms when idle, and sooner
 /// when a key arrives or a picture is being encoded; the clock does not run faster for that.
 const TICK_EVERY: Duration = Duration::from_millis(50);
-const MAX_AGENT_SESSIONS: usize = 4;
+/// How long a chat with a sleeping assistant must stay open before it is woken at the cost of another's sleep, so that
+/// moving down the list does not start and stop an agent session for each chat passed.
+const AGENT_WAKE_DWELL: Duration = Duration::from_millis(1000);
 /// How many `teams_wait_for_messages` calls may be waiting at once.
 const MAX_WATCHES: usize = 8;
 /// How often a conversation an agent is watching is read, whoever is looking at it and however idle the person is. A
@@ -457,6 +459,8 @@ struct AgentHost {
     reported: agent_settings::Reported,
     /// The agent takes pictures in a prompt (said when it starts).
     takes_pictures: bool,
+    /// The agent closes a session on request (said when it starts), which is what lets one go to sleep.
+    closes_sessions: bool,
     /// What is attached to each session's prompt, not yet sent (`app/attachments.rs`).
     attachments: HashMap<SessionId, Vec<attachments::Attached>>,
     link: Box<dyn AgentLink>,
@@ -526,8 +530,16 @@ struct AgentSession {
     used: bool,
     /// The agent's own id for this session, which a later run can ask it to load.
     remote_id: Option<String>,
-    /// Brought back from the last run but not asked for yet: it loads when first shown.
+    /// Not running in the agent: brought back from the last run and not asked for yet, or put to sleep to make room.
+    /// It loads when it is next needed.
     unloaded: bool,
+    /// Put to sleep in this run (`unloaded` too): its transcript is kept and shown greyed, and `shadow` holds it while
+    /// the session loads again.
+    asleep: bool,
+    /// What a woken session showed when it went to sleep, kept on screen until the agent has replayed the history.
+    shadow: Option<Transcript>,
+    /// Which use of an assistant session this was (`App::agent_use_clock`), to find the one used longest ago.
+    last_used: u64,
     /// The agent is replaying this session's history into the transcript.
     restoring: bool,
     prompt_open: bool,
@@ -549,6 +561,9 @@ impl AgentSession {
             used: false,
             remote_id: None,
             unloaded: false,
+            asleep: false,
+            shadow: None,
+            last_used: 0,
             restoring: false,
             prompt_open: false,
             cancel_requested: false,
@@ -624,6 +639,16 @@ pub struct App {
     assistant_mcp_servers: Vec<McpServer>,
     /// Model, effort and mode from the profile, held until the agent link is installed.
     assistant_session_options: (Option<String>, Option<String>, Option<String>),
+    /// How many chat assistants may run at once (`assistant_profiles.NAME.live_sessions`); one more puts the one used
+    /// longest ago to sleep.
+    assistant_live_sessions: usize,
+    /// How long a chat stays open before its sleeping assistant is woken at another's expense.
+    agent_wake_dwell: Duration,
+    /// The open chat's sleeping assistant, to be woken once the chat has stayed open for `agent_wake_dwell` (set only
+    /// when waking it means putting another to sleep).
+    agent_wake: Option<String>,
+    /// Counts uses of assistant sessions, so the one used longest ago is the one with the lowest number.
+    agent_use_clock: u64,
     /// Where the sessions of this run are remembered, and the agent profile they belong to.
     assistant_state: Option<(Arc<dyn teams_client::CredentialStore>, String)>,
     /// Sessions whose earlier history could not be loaded and which are being opened anew; told when they open.
@@ -925,6 +950,7 @@ impl App {
             open_dwell: Duration::ZERO,
         };
         let mut app = Self::with_parts(backend, Workers::inline(), desktop);
+        app.agent_wake_dwell = Duration::ZERO;
         app.scratch = Some(scratch);
         (app, fakes)
     }
@@ -959,6 +985,11 @@ impl App {
         } else {
             self.assistant_session_options = (model, effort, mode);
         }
+    }
+
+    /// How many chat assistants may run at once (`1` to `settings::MAX_LIVE_SESSIONS`).
+    pub fn set_assistant_live_sessions(&mut self, count: usize) {
+        self.assistant_live_sessions = count.clamp(1, crate::settings::MAX_LIVE_SESSIONS);
     }
 
     pub fn set_assistant_mcp_servers(&mut self, servers: Vec<McpServer>) {
@@ -1020,6 +1051,7 @@ impl App {
             mode,
             reported: agent_settings::Reported::default(),
             takes_pictures: false,
+            closes_sessions: false,
             attachments: HashMap::new(),
             link,
             launch,
@@ -1132,16 +1164,14 @@ impl App {
         )
     }
 
-    /// Bring back the tabs after the main one as they were left: bound the same, in the same order, each waiting
-    /// unloaded until it is first shown (loading replays its whole history).
+    /// Bring back the assistants after the main one as they were left: bound the same, in the same order, each asleep
+    /// until it is first needed (loading replays its whole history). However many there are, none runs yet, so none
+    /// takes one of the live sessions.
     fn install_restored_sessions(&mut self, saved: &Saved) {
         let Some(agent) = self.agent.as_mut() else {
             return;
         };
         for session in saved.sessions().iter().skip(1) {
-            if agent.additional_sessions.len() + 1 >= MAX_AGENT_SESSIONS {
-                break;
-            }
             let Some(kind) = session.kind() else {
                 continue;
             };
@@ -1266,27 +1296,233 @@ impl App {
         Saved::new(profile, &agent.session_cwd.to_string_lossy(), sessions).save(store.as_ref());
     }
 
-    /// Start a restored tab the first time it is shown: a used one loads its history, and one nobody used (which the
-    /// agent never kept, so there is nothing to load) starts a new session without a word about it.
+    /// Start an assistant that is not running (one restored from the last run, or put to sleep) when it is needed: a
+    /// used one loads its history, and one nobody used (which the agent never kept, so there is nothing to load) starts
+    /// a new session without a word about it. When the live sessions are all taken, the one used longest ago goes to
+    /// sleep first; if none can, this one stays asleep and the person is told why.
     fn load_restored_session(&mut self, session: SessionId) {
+        if !self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.additional_sessions.get(&session))
+            .is_some_and(|state| state.unloaded)
+        {
+            return;
+        }
+        if let Err(why) = self.free_agent_slot(Some(session)) {
+            self.set_status(why, true);
+            return;
+        }
+        self.touch_agent_session(session);
         let Some(state) = self
             .agent
             .as_mut()
             .and_then(|agent| agent.additional_sessions.get_mut(&session))
-            .filter(|state| state.unloaded)
         else {
             return;
         };
+        let was_asleep = state.asleep;
         state.unloaded = false;
+        state.asleep = false;
         let restore = if state.used {
             state.remote_id.clone()
         } else {
             state.remote_id = None;
             None
         };
+        if was_asleep && restore.is_some() {
+            // The replay adds to what a transcript has, so it starts empty (keeping the times), and what was shown
+            // stays on screen until the replay has made it again.
+            let old = std::mem::take(&mut state.transcript);
+            state.transcript.expect_turn_times(old.turn_times());
+            state.shadow = Some(old);
+        }
         if let Err(error) = self.request_agent_session(session, restore) {
             self.set_status(format!("assistant session did not load: {error}"), true);
+            // Nothing was asked of the agent, so it is as asleep as it was.
+            if let Some(state) = self
+                .agent
+                .as_mut()
+                .and_then(|agent| agent.additional_sessions.get_mut(&session))
+            {
+                state.unloaded = true;
+                state.asleep = was_asleep;
+                if let Some(old) = state.shadow.take() {
+                    state.transcript = old;
+                }
+            }
         }
+    }
+
+    /// The sessions of chats and channels that are running in the agent, or starting there.
+    fn live_agent_sessions(&self) -> Vec<SessionId> {
+        self.agent
+            .as_ref()
+            .map(|agent| {
+                agent
+                    .additional_sessions
+                    .iter()
+                    .filter(|(_, state)| !state.unloaded && !state.dead)
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether another assistant can start without putting one to sleep.
+    fn agent_slot_is_free(&self) -> bool {
+        self.live_agent_sessions().len() < self.assistant_live_sessions
+    }
+
+    /// Note that `session` is in use now, so it is the last to be put to sleep.
+    fn touch_agent_session(&mut self, session: SessionId) {
+        self.agent_use_clock = self.agent_use_clock.wrapping_add(1);
+        let clock = self.agent_use_clock;
+        if let Some(state) = self
+            .agent
+            .as_mut()
+            .and_then(|agent| agent.additional_sessions.get_mut(&session))
+        {
+            state.last_used = clock;
+        }
+    }
+
+    /// Whether `session` can be put to sleep now: it is running, nothing is being said in it or asked of the person for
+    /// it, nobody is looking at it, and nothing it was told to watch for is waiting.
+    fn agent_session_can_sleep(&self, session: SessionId) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return false;
+        };
+        let Some(state) = agent.additional_sessions.get(&session) else {
+            return false;
+        };
+        state.ready
+            && !state.dead
+            && !state.unloaded
+            && !state.restoring
+            && !state.prompt_open
+            && self.active_agent_session() != Some(session)
+            && !agent.watching_turns.contains(&session)
+            && !agent.permissions.iter().any(|p| p.session == session)
+            && !agent
+                .pending_writes
+                .values()
+                .any(|write| write.session == session)
+    }
+
+    /// Make room for one more running assistant (`wanted`, if it is one that exists already): while the live sessions
+    /// are all taken, put to sleep the one used longest ago that can be. The reason it cannot is returned as text for
+    /// the person.
+    fn free_agent_slot(&mut self, wanted: Option<SessionId>) -> Result<(), String> {
+        loop {
+            let live: Vec<SessionId> = self
+                .live_agent_sessions()
+                .into_iter()
+                .filter(|id| Some(*id) != wanted)
+                .collect();
+            if live.len() < self.assistant_live_sessions {
+                return Ok(());
+            }
+            // An agent that cannot close a session has none to put to sleep: the limit is a limit.
+            let closes = self
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.closes_sessions);
+            let victim = live
+                .iter()
+                .copied()
+                .filter(|id| closes && self.agent_session_can_sleep(*id))
+                .min_by_key(|id| {
+                    self.agent
+                        .as_ref()
+                        .and_then(|agent| agent.additional_sessions.get(id))
+                        .map_or(0, |state| state.last_used)
+                });
+            let Some(victim) = victim else {
+                return Err(self.no_room_for_an_assistant(&live));
+            };
+            self.put_agent_session_to_sleep(victim)?;
+        }
+    }
+
+    /// Why one more assistant cannot run: which chats hold the places, and what to do about it.
+    fn no_room_for_an_assistant(&self, live: &[SessionId]) -> String {
+        let can_close = self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.closes_sessions);
+        let names = live
+            .iter()
+            .filter_map(|id| {
+                let agent = self.agent.as_ref()?;
+                match &agent.additional_sessions.get(id)?.kind {
+                    SessionKind::Chat(chat) | SessionKind::Channel(chat) => {
+                        Some(self.chat_name_for_agent(chat))
+                    }
+                    SessionKind::Main | SessionKind::Workspace => None,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let held = if names.is_empty() {
+            format!("{} assistants are running", live.len())
+        } else {
+            format!("{} assistants are running ({names})", live.len())
+        };
+        if can_close {
+            format!("{held} and none can sleep now: let one finish, or end it with :agent unbind")
+        } else {
+            format!(
+                "{held} and this agent cannot close a session: end one with :agent unbind, or raise live_sessions"
+            )
+        }
+    }
+
+    /// A chat's title for a message about its assistant, short and safe to show.
+    fn chat_name_for_agent(&self, id: &str) -> String {
+        let title = self
+            .chats
+            .items()
+            .iter()
+            .find(|chat| chat.id == id)
+            .map(|chat| chat.title(self.me_id()))
+            .unwrap_or_else(|| "a chat".to_owned());
+        let title = crate::inline_style::strip(&teams_client::clean(&title));
+        let mut short: String = title.chars().take(24).collect();
+        if title.chars().count() > 24 {
+            short.push('…');
+        }
+        short
+    }
+
+    /// Put a running assistant to sleep: the agent closes its session and frees what it holds, the conversation stays
+    /// the agent's to load again, and what the chat showed of it stays on screen, greyed, until it is woken.
+    fn put_agent_session_to_sleep(&mut self, session: SessionId) -> Result<(), String> {
+        let Some(agent) = self.agent.as_mut() else {
+            return Err("the assistant is not enabled".to_owned());
+        };
+        if !agent.closes_sessions {
+            return Err("this agent cannot close a session, so none can sleep".to_owned());
+        }
+        agent
+            .link
+            .request(Outbound::CloseSession { session })
+            .map_err(|error| format!("an assistant could not be put to sleep: {error}"))?;
+        if let Some(state) = agent.additional_sessions.get_mut(&session) {
+            state.ready = false;
+            state.unloaded = true;
+            state.asleep = true;
+        }
+        agent.restored_sessions.remove(&session);
+        if let Some(mut endpoint) = agent.additional_mcp_endpoints.remove(&session) {
+            endpoint.shutdown();
+        }
+        log::info!(
+            "assistant: session {session:?} put to sleep ({} of {} running)",
+            self.live_agent_sessions().len(),
+            self.assistant_live_sessions
+        );
+        Ok(())
     }
 
     /// Install where the sessions of this run are remembered, and the agent profile they belong to.
@@ -1485,11 +1721,9 @@ impl App {
         {
             return Some(existing);
         }
-        if agent.additional_sessions.len() + 1 >= MAX_AGENT_SESSIONS {
-            self.set_status(
-                format!("at most {MAX_AGENT_SESSIONS} assistant sessions can be open"),
-                true,
-            );
+        // Every chat can have an assistant; only so many run at once, and one over that puts another to sleep.
+        if let Err(why) = self.free_agent_slot(None) {
+            self.set_status(why, true);
             return None;
         }
         let session = SessionId::new(NEXT_AGENT_SESSION.fetch_add(1, Ordering::Relaxed));
@@ -1503,6 +1737,7 @@ impl App {
         let agent = self.agent.as_mut()?;
         agent.additional_sessions.insert(session, state);
         agent.session_order.push(session);
+        self.touch_agent_session(session);
         if let Err(error) = self.request_agent_session(session, None) {
             if let Some(agent) = self.agent.as_mut() {
                 agent.additional_sessions.remove(&session);
@@ -1523,8 +1758,18 @@ impl App {
         if self.active_agent_session() == Some(session) {
             return;
         }
-        // A tab restored from the last run is loaded now, the first time it is shown.
+        // An assistant that is asleep (restored from the last run, or put to sleep) is woken now.
         self.load_restored_session(session);
+        // No room for it (every running assistant is busy): the person has been told, and the prompt stays closed.
+        if self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.additional_sessions.get(&session))
+            .is_some_and(|state| state.unloaded)
+        {
+            return;
+        }
+        self.touch_agent_session(session);
         let mut carried: Option<String> = None;
         if let Some(previous) = self.active_agent_session() {
             let composer = self.editor.text();
@@ -1723,6 +1968,26 @@ impl App {
         Some((words, crate::agent::mode::oversight(mode).skips_asking()))
     }
 
+    /// Whether the assistant of session `session` is not running in the agent: asleep until it is next needed.
+    fn agent_session_asleep(&self, session: SessionId) -> bool {
+        self.agent.as_ref().is_some_and(|agent| {
+            agent
+                .additional_sessions
+                .get(&session)
+                .is_some_and(|state| state.unloaded && !state.dead)
+        })
+    }
+
+    /// Whether the open chat's assistant is on and asleep, which its title and its turns show by being greyed.
+    pub fn agent_asleep_here(&self) -> bool {
+        self.agent_on_here()
+            && self
+                .current
+                .as_deref()
+                .and_then(|id| self.bound_session_of(id))
+                .is_some_and(|session| self.agent_session_asleep(session))
+    }
+
     /// What the open chat's title says of its assistant ("agent", "agent offline"), when it is on. What it is doing in a
     /// turn is said above the message box instead (`agent_activity`).
     pub fn agent_chat_status(&self) -> Option<String> {
@@ -1735,6 +2000,8 @@ impl App {
             "agent offline".to_owned()
         } else if self.agent_session_restoring(session) {
             format!("agent {spinner} restoring")
+        } else if self.agent_session_asleep(session) {
+            "agent asleep".to_owned()
         } else if !self.agent_session_ready(session) {
             "agent starting".to_owned()
         } else {
@@ -1789,6 +2056,21 @@ impl App {
         }
         if self.active_agent_session() == Some(session) {
             self.show_teams_tab();
+        }
+        // A session still running in the agent is closed, so it stops holding what the agent keeps for it (and one of the
+        // places for running assistants).
+        if let Some(agent) = self.agent.as_mut()
+            && agent.closes_sessions
+            && agent
+                .additional_sessions
+                .get(&session)
+                .is_some_and(|state| state.ready && !state.unloaded && !state.prompt_open)
+            && let Err(error) = agent.link.request(Outbound::CloseSession { session })
+        {
+            log::warn!(
+                "assistant: session {session:?} was not closed: {}",
+                error.for_log()
+            );
         }
         if let Some(agent) = self.agent.as_mut() {
             agent.additional_sessions.remove(&session);
@@ -1972,6 +2254,7 @@ impl App {
         let text = shown;
         match result {
             Some(Ok(())) => {
+                self.touch_agent_session(session);
                 // The first prompt makes the session one the agent keeps, so it is worth loading next time.
                 let mut newly_used = false;
                 if let Some(agent) = self.agent.as_mut() {
@@ -2253,6 +2536,10 @@ impl App {
             agent_settings: None,
             assistant_mcp_servers: Vec::new(),
             assistant_session_options: (None, None, None),
+            assistant_live_sessions: crate::settings::DEFAULT_LIVE_SESSIONS,
+            agent_wake_dwell: AGENT_WAKE_DWELL,
+            agent_wake: None,
+            agent_use_clock: 0,
             assistant_state: None,
             replaced_sessions: HashSet::new(),
             watches: Vec::new(),
@@ -2754,6 +3041,7 @@ impl App {
         for event in agent_events {
             self.on_event(Ev::Agent(event));
         }
+        self.wake_agent_after_dwell();
         let mcp_requests = self.agent.as_mut().map_or_else(Vec::new, |agent| {
             let mut requests = Vec::new();
             while let Ok(request) = agent.mcp_requests.try_recv() {
@@ -3373,6 +3661,7 @@ impl App {
             AgentInbound::Initialized(info) => {
                 if let Some(agent) = self.agent.as_mut() {
                     agent.takes_pictures = info.images;
+                    agent.closes_sessions = info.closes_sessions;
                 }
                 self.set_status(
                     format!(
@@ -3416,6 +3705,10 @@ impl App {
                 }
                 *slots.ready = true;
                 if let Some(agent) = self.agent.as_mut() {
+                    // The replay has made the turns again, so what stood in for them is not needed.
+                    if let Some(state) = agent.additional_sessions.get_mut(&local_id) {
+                        state.shadow = None;
+                    }
                     if restored {
                         agent.restored_sessions.insert(local_id);
                     } else {
@@ -3471,6 +3764,14 @@ impl App {
             AgentInbound::LoadFailed { local_id } => {
                 // The agent no longer has the session, or would not load it: start a new one in its place.
                 self.stop_restoring(local_id);
+                if let Some(state) = self
+                    .agent
+                    .as_mut()
+                    .and_then(|agent| agent.additional_sessions.get_mut(&local_id))
+                {
+                    // What it said before is gone with the session, and the person is told so below.
+                    state.shadow = None;
+                }
                 self.replaced_sessions.insert(local_id);
                 if let Some(slots) = self.agent_slots(local_id) {
                     *slots.remote_id = None;
@@ -4480,9 +4781,33 @@ impl App {
             st.sel = st.messages().len().saturating_sub(1);
         }
         // The assistant this chat had when vtteams last ran is brought back now, so its turns are among the messages
-        // without anyone asking for it: loading it replays the conversation.
+        // without anyone asking for it: loading it replays the conversation. When that means putting another to sleep,
+        // it waits until the chat has stayed open for a moment (`on_tick`), so moving down the list does not start and
+        // stop a session for each chat passed.
+        self.agent_wake = None;
         if let Some(session) = self.bound_session_of(id)
             && !self.agent_hidden.contains(id)
+        {
+            self.touch_agent_session(session);
+            if self.agent_slot_is_free() {
+                self.load_restored_session(session);
+            } else if self.agent_session_asleep(session) {
+                self.agent_wake = Some(id.to_owned());
+            }
+        }
+    }
+
+    /// Wake the open chat's assistant once the chat has stayed open for `agent_wake_dwell`.
+    fn wake_agent_after_dwell(&mut self) {
+        if self.agent_wake.is_none() || self.selected_at.elapsed() < self.agent_wake_dwell {
+            return;
+        }
+        let Some(id) = self.agent_wake.take() else {
+            return;
+        };
+        if self.current.as_deref() == Some(id.as_str())
+            && !self.agent_hidden.contains(&id)
+            && let Some(session) = self.bound_session_of(&id)
         {
             self.load_restored_session(session);
         }
@@ -4574,16 +4899,19 @@ impl App {
         else {
             return (Vec::new(), 0);
         };
-        let rows = state.transcript.rows();
+        // A sleeping assistant, or one waking, shows what it said before; the turns it is replaying replace that.
+        let shown = state.shadow.as_ref().unwrap_or(&state.transcript);
+        let asleep = state.unloaded || state.shadow.is_some();
+        let rows = shown.rows();
         if rows.is_empty() {
             return (Vec::new(), 0);
         }
         // A prompt is dated by its turn, a reply by when it began if this run saw it (else by its turn).
         let time_of = |turn: u64, kind: crate::agent::transcript::RowKind| {
-            let began = state.transcript.turn_time(turn);
+            let began = shown.turn_time(turn);
             match kind {
                 crate::agent::transcript::RowKind::User => began,
-                _ => state.transcript.reply_time(turn).or(began),
+                _ => shown.reply_time(turn).or(began),
             }
         };
         // Nothing an agent writes is fetched: a picture it names is only listed.
@@ -4595,8 +4923,8 @@ impl App {
             fetchable: &never,
             keymap: self.keymap,
         };
-        let key = crate::agent_layout::overlay_key(rows, &time_of, spinner);
-        let blocks = crate::agent_layout::overlay_blocks(
+        let mut key = crate::agent_layout::overlay_key(rows, &time_of, spinner);
+        let mut blocks = crate::agent_layout::overlay_blocks(
             rows,
             &time_of,
             chrono::Utc::now(),
@@ -4604,6 +4932,11 @@ impl App {
             spinner,
             &ctx,
         );
+        if asleep {
+            crate::agent_layout::grey(&mut blocks);
+            // Not the key of the same turns awake, but never zero (zero means no overlay).
+            key ^= 2;
+        }
         (blocks, key)
     }
 

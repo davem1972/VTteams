@@ -135,6 +135,18 @@ pub fn overlay_blocks(
     blocks
 }
 
+/// Draw the blocks of an assistant that is asleep in the quiet colour, bar and text alike: still readable, plainly not
+/// running.
+pub fn grey(blocks: &mut [OverlayBlock]) {
+    for block in blocks {
+        for line in &mut block.lines {
+            for span in &mut line.spans {
+                span.style = span.style.fg(DIM);
+            }
+        }
+    }
+}
+
 /// What [`overlay_blocks`] is made from, short of laying it out: it changes when a turn's rows, their progress or the
 /// times do. It is never zero, so zero can mean "no overlay".
 pub fn overlay_key(

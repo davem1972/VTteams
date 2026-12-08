@@ -10933,4 +10933,5 @@ mod posting;
 mod saving;
 mod search;
 mod settings_dialog;
+mod sleeping;
 mod teams;

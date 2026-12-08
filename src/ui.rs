@@ -1143,7 +1143,9 @@ fn draw_chat_title(frame: &mut Frame<'_>, app: &App, chat: &Chat, area: Rect) {
     ));
     l0.extend([Span::raw("  "), pill(kind, color)]);
     if let Some(status) = app.agent_chat_status() {
-        l0.extend([Span::raw(" "), pill(&status, ACCENT)]);
+        // An assistant that is asleep is drawn as quiet as its turns are.
+        let look = if app.agent_asleep_here() { DIM } else { ACCENT };
+        l0.extend([Span::raw(" "), pill(&status, look)]);
         // A mode that lets the agent's own tools act without asking is drawn so it cannot be missed.
         if let Some((mode, unasked)) = app.agent_mode_pill() {
             l0.extend([

@@ -266,6 +266,9 @@ pub struct AgentInfo {
     /// The agent takes pictures in a prompt (`agentCapabilities.promptCapabilities.image`). Every agent takes links to
     /// files.
     pub images: bool,
+    /// The agent closes a session on request (`agentCapabilities.sessionCapabilities.close`), freeing what it holds
+    /// while keeping the conversation to load again. Without it a session stays open until the agent ends.
+    pub closes_sessions: bool,
 }
 
 /// Something sent with a prompt besides its text.
@@ -390,6 +393,9 @@ pub enum Outbound {
     },
     /// Cancel the active prompt for a session.
     Cancel { session: SessionId },
+    /// Close an open session that has no prompt running, so the agent frees what it holds for it. The conversation
+    /// stays the agent's to load again. Refused when the agent cannot close sessions (`AgentInfo::closes_sessions`).
+    CloseSession { session: SessionId },
     /// Answer an ACP reverse request.
     Reply {
         request: RequestHandle,

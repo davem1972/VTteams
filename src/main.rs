@@ -356,6 +356,8 @@ struct AssistantCommand {
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
+    /// How many chat assistants may run at once (`assistant_profiles.NAME.live_sessions`).
+    live_sessions: usize,
     profile: String,
 }
 
@@ -488,6 +490,24 @@ fn resolve_profile_command_from(
         profile.effort.as_deref(),
     )?;
     let mode = session_option(config_path, profile_name, "mode", profile.mode.as_deref())?;
+    let live_sessions = match profile.live_sessions {
+        None => settings::DEFAULT_LIVE_SESSIONS,
+        Some(count) => usize::try_from(count)
+            .ok()
+            .filter(|count| (1..=settings::MAX_LIVE_SESSIONS).contains(count))
+            .ok_or_else(|| {
+                profile_error(
+                    config_path,
+                    profile_name,
+                    "live_sessions",
+                    &format!(
+                        "must be from 1 to {}; leave it out for {}",
+                        settings::MAX_LIVE_SESSIONS,
+                        settings::DEFAULT_LIVE_SESSIONS
+                    ),
+                )
+            })?,
+    };
 
     let mut servers = Vec::new();
     let mut server_names = std::collections::HashSet::new();
@@ -604,6 +624,7 @@ fn resolve_profile_command_from(
         model,
         effort,
         mode,
+        live_sessions,
         profile: profile_name.to_owned(),
     })
 }
@@ -655,6 +676,10 @@ fn describe_assistant_command(command: &AssistantCommand) -> String {
         command.model.as_deref().unwrap_or("(the agent's default)"),
         command.effort.as_deref().unwrap_or("(the agent's default)"),
         command.mode.as_deref().unwrap_or("(the agent's default)")
+    ));
+    lines.push(format!(
+        "assistant live sessions: {}",
+        command.live_sessions
     ));
     lines.push(format!(
         "assistant command: {} ({} argument(s))",
@@ -996,6 +1021,7 @@ fn run(args: Args) -> Result<(), String> {
             Ok(Some(command)) => {
                 app.set_assistant_mcp_servers(command.mcp_servers);
                 app.set_assistant_session_options(command.model, command.effort, command.mode);
+                app.set_assistant_live_sessions(command.live_sessions);
                 // The tabs of this run are remembered next to the start-up cache. `credentials = file` does not disable
                 // an available vault key provider, and a missing provider selects plaintext only when no sealed state
                 // exists and its absence can be confirmed.
@@ -1841,6 +1867,45 @@ mod tests {
         }
         let error = resolve(&format!("model = \"{}\"", "m".repeat(65))).unwrap_err();
         assert!(error.contains("model"), "{error}");
+    }
+
+    #[test]
+    fn a_profile_says_how_many_chat_assistants_may_run_at_once() {
+        let directory = testdir::TestDir::new("assistant-live-sessions");
+        let program = directory.join("agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        let config_path = directory.join("config.toml");
+        let program_toml = serde_json::to_string(&program.display().to_string()).unwrap();
+        let cwd_toml = serde_json::to_string(&directory.display().to_string()).unwrap();
+        let resolve = |extra: &str| {
+            let contents = format!(
+                "assistant = \"on\"\nassistant_profile = \"p\"\n\
+                 [assistant_profiles.p]\ncommand = [{program_toml}]\ncwd = {cwd_toml}\n{extra}\n"
+            );
+            let env = |_: &str| None;
+            let settings = assistant_settings_with_env(&contents, &env);
+            resolve_assistant_command_from_config(&settings, &config_path, None, &env)
+        };
+
+        let live = |extra: &str| resolve(extra).unwrap().unwrap().live_sessions;
+        assert_eq!(live(""), settings::DEFAULT_LIVE_SESSIONS, "unset");
+        assert_eq!(live("live_sessions = 1"), 1);
+        assert_eq!(live("live_sessions = 12"), 12);
+        assert_eq!(
+            live(&format!("live_sessions = {}", settings::MAX_LIVE_SESSIONS)),
+            settings::MAX_LIVE_SESSIONS
+        );
+        for bad in [
+            "live_sessions = 0",
+            &format!("live_sessions = {}", settings::MAX_LIVE_SESSIONS + 1),
+            "live_sessions = 4000000000",
+        ] {
+            let error = resolve(bad).unwrap_err();
+            assert!(
+                error.contains("assistant profile 'p'") && error.contains("live_sessions"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]

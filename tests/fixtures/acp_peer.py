@@ -45,7 +45,9 @@ def run(mode, pid_file=None):
                 {
                     "protocolVersion": 1,
                     "agentInfo": {"name": "fixture", "version": "1"},
-                    "agentCapabilities": {},
+                    "agentCapabilities": (
+                        {"sessionCapabilities": {"close": {}}} if mode == "closing" else {}
+                    ),
                     "authMethods": [
                         {"id": "fixture.cached", "name": "Fixture login", "kind": "agent"}
                     ],
@@ -141,6 +143,10 @@ def run(mode, pid_file=None):
             return 0
         elif method == "session/cancel":
             continue
+        elif method == "session/close" and mode == "closing":
+            with open(pid_file, "a", encoding="ascii") as output:
+                output.write(request["params"]["sessionId"] + "\n")
+            response(request_id, {})
         else:
             return 8
 

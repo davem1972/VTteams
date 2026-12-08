@@ -434,8 +434,8 @@ sign-in browser, which is the browser's own.
   never you, and nothing when `presence = off`.
 - **The banner** (`banner.rs`, pure): at most two rows of notes (and a third, under them, for what the open chat's
   assistant is doing: `Agent is working|thinking|replying…` with a spinner, from `App::agent_activity`, made in
-  `ui::prepare` and gone when the turn ends; the title pill says only "agent", and "agent offline", "starting" or
-  "restoring" when that is so) between the transcript and the message box, `Name: words` in grey (`SUBTLE`) and
+  `ui::prepare` and gone when the turn ends; the title pill says only "agent", and "agent offline", "starting", "restoring" or
+  "asleep" (drawn in DIM) when that is so) between the transcript and the message box, `Name: words` in grey (`SUBTLE`) and
   `Name is out of office until <time>: words` in red (`theme::OUT_OF_OFFICE`), `+N more` in the colour of the line it
   ends, plain text only. `view::layout` takes a banner closure and fills `Geometry.banner`; `ui::prepare` decides the
   rows and `draw` only draws them, so clicks and scrolling agree. Not verified: whether the Teams client shows a note to
@@ -446,8 +446,9 @@ sign-in browser, which is the browser's own.
   an assistant is **bound to a chat** and its turns are woven into that chat's timeline. `Ctrl-G` turns the box into a
   prompt to the open chat's assistant (binding one first if there is none) and back to a message; `:agent on` /
   `:agent off` show and hide it (hidden is not deleted: the session and its turn times are kept), `:agent unbind`
-  removes it for good, `:agent stop` stops the process. Sessions share one ACP connection and are capped at four
-  including the main one, which is still started but has no screen of its own (its future is undecided).
+  removes it for good, `:agent stop` stops the process. Sessions share one ACP connection. Every chat can have one,
+  but only the profile's `live_sessions` run at once (see **Sleeping assistants**); the main session is still started
+  and is not counted, though it has no screen of its own (its future is undecided).
 - `assistant_profile` selects `[assistant_profiles.NAME]` from `config.toml`; each profile supplies argv, cwd, and names
   of reusable `[assistant_mcp_servers.NAME]` stdio definitions. `assistant_cwd` overrides the profile cwd. MCP
   environment configuration names variables whose values are sent to the agent for the MCP servers; never store literal
@@ -484,14 +485,39 @@ sign-in browser, which is the browser's own.
   and cwd, so switching agents does not lose the other's, and vtteams asks the agent to `session/load` them; the replay
   (`user_message_chunk`, `tool_call`, `agent_message_chunk`) rebuilds the transcript through `Transcript::replay`.
   `NewSession.restore` is a request: an agent that cannot load, or answers with another id, has opened a new session and
-  the chat says so (`replaced_sessions`). The main session loads at start, the others when first shown
-  (`load_restored_session`, in `switch_to_agent_session`); `:agent stop` attempts to forget only the current
+  the chat says so (`replaced_sessions`). The main session loads at start, the others when first needed
+  (`load_restored_session`, from `switch_to_agent_session` and `select_chat`); `:agent stop` attempts to forget only the current
   profile-and-cwd set, preserving other valid sets and unreadable state; quitting does not. Hidden visibility is not
   saved. Every session request goes through `request_agent_session`. A replay has no stop reasons, so a turn ends at the
   next user message. Our own text in a prompt is wrapped in `<vtteams-briefing>` and stripped from a replayed user
   message at its start only (`briefing::strip`); anything vtteams adds to a prompt later needs the same, or it will show
   up in a restored tab. While a load runs the supervisor holds the pipe when the queue is half full (`is_filling`).
   Check against a real agent with the ignored `real_agent_load_replays_an_earlier_session` (its doc comment says how).
+- **Sleeping assistants** (`app.rs`: `free_agent_slot`, `put_agent_session_to_sleep`, `load_restored_session`).
+  A Claude adapter session is a Claude Code process of about 200 MB, plus every MCP server of the profile started
+  with it (measured: three sessions, about 350 MB each), and the adapter has no limit or idle timeout of its own, so a
+  chat that has an assistant must not mean a running session. The saved set keeps every bound chat (`MAX_SAVED` 256)
+  and only `assistant_live_sessions` (profile `live_sessions`, 1 to `settings::MAX_LIVE_SESSIONS`, default 4)
+  have a session open in the agent. A session is live when it is not `unloaded` and not `dead`; restored sessions
+  start `unloaded` and so are not live. A chat that needs a place (`add_agent_session`, or waking one) calls
+  `free_agent_slot`, which, while the places are taken, picks the live session with the lowest `last_used` (a counter
+  `touch_agent_session` advances on creation, selecting the chat, switching to it and a prompt) among those
+  `agent_session_can_sleep` allows: ready, not restoring, no prompt open, no `watching_turns`, no pending permission
+  or write, and not the one on screen. `Outbound::CloseSession` makes the transport send `session/close` and forget
+  the session at once (its answer is ignored: `Pending::CloseSession`); the app marks the session `asleep` and
+  `unloaded`, drops its MCP endpoint, and keeps its transcript. If none can sleep, or the agent did not declare
+  `sessionCapabilities.close` (`AgentInfo::closes_sessions`; the capability is an empty object, not a boolean),
+  the person is told which chats hold the places and `:agent unbind` is suggested. Waking is a `session/load`, which
+  replays history *into* the transcript, so `load_restored_session` first moves the old transcript to
+  `AgentSession::shadow` (keeping the turn times) and `overlay_for_chat` draws the shadow, greyed
+  (`agent_layout::grey`), until `SessionOpened` or `LoadFailed` drops it. Opening a chat wakes its assistant at
+  once when a place is free; when that would put another to sleep it waits until the chat has been open for
+  `agent_wake_dwell` (1 s), so moving down the list does not start and stop a session per chat. `:agent unbind`
+  closes a running session. The shutdown `session/close` for every open session is registered as pending too, since an
+  answer with no request waiting is a protocol error. Not verified against a live agent: a `session/load` of a
+  session closed in the same run (the adapter's `closeSession` and `loadSession` read correctly in its source), and
+  the time a wake takes with many sessions in the history. `session/resume` (no replay) is declared by the Claude
+  adapter and not used; it would make a wake faster and keep the transcript as it is.
 - **What the agents do (ACP and MCP) is written down in `docs/details.md`, "ACP and MCP: what the agents do"**: the
   replay shape, config options, which tools load upfront, the MCP revisions, and the research on pushing to an agent
   (channels, tasks, notifications, long-running calls) with what is still unverified. Add to it when a live run teaches

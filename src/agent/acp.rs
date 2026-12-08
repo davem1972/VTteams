@@ -41,7 +41,8 @@ const MAX_PERMISSION_DETAILS: usize = 16;
 const MAX_PERMISSION_LOCATIONS: usize = 4;
 const MAX_PERMISSION_DETAIL_CHARS: usize = 2048;
 const MAX_PERMISSION_REVIEW_CHARS: usize = 8192;
-const MAX_SESSIONS: usize = 4;
+/// The most sessions the link holds at once: as many as a profile may keep live, and the main one.
+const MAX_SESSIONS: usize = crate::settings::MAX_LIVE_SESSIONS + 1;
 const DEFAULT_SHUTDOWN: Duration = Duration::from_secs(2);
 const WRITER_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 
@@ -594,7 +595,7 @@ fn request_weight(request: &Outbound) -> usize {
             PermissionResult::Selected { option_id } => option_id.len().saturating_add(128),
             PermissionResult::Cancelled => 128,
         },
-        Outbound::Cancel { .. } | Outbound::Stop => 128,
+        Outbound::Cancel { .. } | Outbound::CloseSession { .. } | Outbound::Stop => 128,
     }
 }
 
@@ -1016,6 +1017,8 @@ enum Pending {
         session: SessionId,
         turn: u64,
     },
+    /// A `session/close`. The session is forgotten here when the request goes out, so the answer changes nothing.
+    CloseSession,
 }
 
 #[derive(Debug)]
@@ -1362,15 +1365,18 @@ fn graceful_protocol_stop(state: &mut AcpState) {
         }
         if state.supports_close {
             for remote in state.sessions.values() {
+                let id = state.next_rpc_id;
                 let _ = runtime.send_json(
                     json!({
                         "jsonrpc": "2.0",
-                        "id": state.next_rpc_id,
+                        "id": id,
                         "method": "session/close",
                         "params": { "sessionId": remote }
                     }),
                     true,
                 );
+                // An answer with no request waiting is a protocol error, so each one is expected.
+                state.pending.insert(id, Pending::CloseSession);
                 state.next_rpc_id = state.next_rpc_id.saturating_add(1);
             }
         }
@@ -1688,6 +1694,55 @@ fn handle_outbound(
             remember_settled(state, id);
             Ok(())
         }
+        Outbound::CloseSession { session } => {
+            if !state.supports_close {
+                return Err(AgentError::InvalidState("the agent cannot close sessions"));
+            }
+            if state.prompts.contains_key(&session) {
+                return Err(AgentError::InvalidState("the session has a prompt running"));
+            }
+            let remote = state
+                .sessions
+                .get(&session)
+                .ok_or(AgentError::InvalidState("unknown local agent session"))?
+                .clone();
+            // A question the session had put to the person goes unanswered with it.
+            for (id, wire_id) in state
+                .permissions
+                .iter()
+                .filter(|(_, permission)| permission.session == session)
+                .map(|(id, permission)| (*id, permission.wire_id.clone()))
+                .collect::<Vec<_>>()
+            {
+                if let Some(runtime) = state.runtime.as_ref() {
+                    send_permission_response(runtime, wire_id, PermissionResult::Cancelled)?;
+                }
+                state.permissions.remove(&id);
+                remember_settled(state, id);
+            }
+            let id = state.alloc_id()?;
+            let runtime = state
+                .runtime
+                .as_ref()
+                .ok_or(AgentError::InvalidState("agent process is unavailable"))?;
+            runtime.send_json(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/close",
+                    "params": { "sessionId": remote }
+                }),
+                false,
+            )?;
+            // Forgotten as the request goes out: the agent's own updates for it from here on name no session we have.
+            state.sessions.remove(&session);
+            state.reverse_sessions.remove(&remote);
+            state.setup.remove(&session);
+            state.options.remove(&session);
+            state.pending.insert(id, Pending::CloseSession);
+            log::info!("assistant: session {session:?} closed");
+            Ok(())
+        }
         Outbound::Stop => Ok(()),
     }
 }
@@ -1756,10 +1811,13 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                 Pending::LoadSession(_) => "session/load",
                 Pending::SetOption { .. } => "session/set_config_option",
                 Pending::Prompt { .. } => "session/prompt",
+                Pending::CloseSession => "session/close",
             }
         );
         match pending {
             Pending::Initialize => return Err(failure),
+            // Nothing waits on it: the agent keeps the session until it ends, which is all a refusal means.
+            Pending::CloseSession => {}
             Pending::NewSession(local_id) => {
                 state.setup.remove(&local_id);
                 let _ = shared.events.push(Inbound::Failed(failure), None);
@@ -1815,14 +1873,8 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
             let agent_info = result.get("agentInfo").unwrap_or(&Value::Null);
             let name = safe_optional_text(agent_info.get("name"), 128);
             let version = safe_optional_text(agent_info.get("version"), 128);
-            state.supports_close = result
-                .pointer("/agentCapabilities/sessionCapabilities/close")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || result
-                    .pointer("/agentCapabilities/session/close")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+            state.supports_close = declares(result, "/agentCapabilities/sessionCapabilities/close")
+                || declares(result, "/agentCapabilities/session/close");
             state.supports_load = result
                 .pointer("/agentCapabilities/loadSession")
                 .and_then(Value::as_bool)
@@ -1855,6 +1907,7 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                     name,
                     version,
                     images,
+                    closes_sessions: state.supports_close,
                 }),
                 None,
             );
@@ -1919,6 +1972,7 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
                 run_setup(shared, state, session, setup)?;
             }
         }
+        Pending::CloseSession => {}
         Pending::Prompt { session, turn } => {
             let mut took = None;
             if state
@@ -1961,7 +2015,7 @@ fn handle_response(shared: &Shared, state: &mut AcpState, value: &Value) -> Resu
 
 fn pending_session(pending: &Pending) -> Option<SessionId> {
     match pending {
-        Pending::Initialize => None,
+        Pending::Initialize | Pending::CloseSession => None,
         Pending::NewSession(session) | Pending::LoadSession(session) => Some(*session),
         Pending::SetOption { session, .. } => Some(*session),
         Pending::Prompt { session, .. } => Some(*session),
@@ -1990,6 +2044,16 @@ fn emit_auth_notice(shared: &Shared, state: &AcpState, session: Option<SessionId
         },
         None,
     );
+}
+
+/// Whether the agent declares a capability. The schema spells a session capability as an object (`"close": {}`), so
+/// an empty object counts; `false`, `null` and a missing key do not.
+fn declares(result: &Value, pointer: &str) -> bool {
+    match result.pointer(pointer) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
 }
 
 fn parse_auth_methods(value: Option<&Value>) -> Vec<AuthMethod> {
@@ -2995,6 +3059,30 @@ mod tests {
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/acp_peer.py");
     const TEST_DEADLINE: Duration = Duration::from_secs(15);
 
+    #[test]
+    fn a_session_capability_is_declared_by_an_empty_object() {
+        // What claude-agent-acp answers: `close` is an empty object, not `true`.
+        let answer = json!({ "agentCapabilities": { "sessionCapabilities": { "close": {}, "list": null, "fork": false } } });
+        let close = "/agentCapabilities/sessionCapabilities/close";
+        assert!(declares(&answer, close));
+        assert!(!declares(
+            &answer,
+            "/agentCapabilities/sessionCapabilities/list"
+        ));
+        assert!(!declares(
+            &answer,
+            "/agentCapabilities/sessionCapabilities/fork"
+        ));
+        assert!(!declares(
+            &answer,
+            "/agentCapabilities/sessionCapabilities/resume"
+        ));
+        assert!(declares(
+            &json!({ "agentCapabilities": { "session": { "close": true } } }),
+            "/agentCapabilities/session/close"
+        ));
+    }
+
     fn python_program() -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
         let names: &[&str] = if cfg!(windows) {
@@ -3255,6 +3343,82 @@ mod tests {
         link.shutdown(Duration::from_secs(2));
     }
 
+    #[test]
+    fn a_session_is_closed_on_request_and_is_then_unknown_to_the_link() {
+        let directory = TestDir::new("agent-acp-close");
+        let record = directory.join("closed");
+        let extra_args = [record.as_os_str().to_owned()];
+        let (mut link, _directory, session) = start_fixture("closing", &extra_args);
+        request_until_accepted(&mut link, || Outbound::CloseSession { session });
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while !record.exists() && Instant::now() < deadline {
+            let _ = link.poll(64);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap().trim(),
+            "fixture-session",
+            "the agent was asked to close the session it had given"
+        );
+        request_until_accepted(&mut link, || Outbound::Prompt {
+            session,
+            text: "anyone there?".to_owned(),
+            attachments: Vec::new(),
+        });
+        let events = poll_until(&mut link, TEST_DEADLINE, |event| {
+            matches!(event, Inbound::Failed(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Inbound::Failed(_))),
+            "a closed session takes no prompt: {events:?}"
+        );
+        // Closing frees the place: the same local id opens again.
+        request_until_accepted(&mut link, || {
+            Outbound::NewSession(NewSession {
+                local_id: session,
+                cwd: directory.to_path_buf(),
+                mcp_servers: Vec::new(),
+                model: None,
+                effort: None,
+                mode: None,
+                directories: Vec::new(),
+                restore: None,
+            })
+        });
+        let reopened = poll_until(&mut link, TEST_DEADLINE, |event| {
+            matches!(event, Inbound::SessionOpened { .. })
+        });
+        assert!(
+            reopened
+                .iter()
+                .any(|event| matches!(event, Inbound::SessionOpened { .. }))
+        );
+        link.shutdown(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_agent_that_cannot_close_sessions_is_not_asked_to() {
+        let (mut link, _directory, session) = start_fixture("permission_idle", &[]);
+        request_until_accepted(&mut link, || Outbound::CloseSession { session });
+        let events = poll_until(&mut link, TEST_DEADLINE, |event| {
+            matches!(event, Inbound::Failed(_) | Inbound::Exited { .. })
+        });
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Inbound::Failed(AgentError::InvalidState(_)))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Inbound::Exited { .. })),
+            "the fixture exits on a method it does not know, so nothing was sent"
+        );
+        link.shutdown(Duration::from_secs(2));
+    }
     #[test]
     fn child_exit_with_prompt_pending_settles_turn_before_exit() {
         let (mut link, _directory, session) = start_fixture("exit_pending", &[]);

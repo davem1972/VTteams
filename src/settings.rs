@@ -327,7 +327,19 @@ pub struct AssistantProfile {
     /// and may refuse a Teams write before vtteams is asked; vtteams applies its own `assistant_confirm` policy.
     #[serde(default)]
     pub mode: Option<String>,
+    /// How many chat assistants may be running at once (`1` to [`MAX_LIVE_SESSIONS`]; [`DEFAULT_LIVE_SESSIONS`] when
+    /// unset). Every chat can have an assistant; one over this number puts the one used longest ago to sleep (the agent
+    /// closes its session, the conversation stays), and it wakes when it is next needed. Set it by what the agent costs
+    /// per session: Claude's adapter starts a process of about 200 MB for each, another agent may hold far less.
+    #[serde(default)]
+    pub live_sessions: Option<u32>,
 }
+
+/// The most chat assistants a profile may keep running at once.
+pub const MAX_LIVE_SESSIONS: usize = 16;
+
+/// How many a profile keeps running when it does not say.
+pub const DEFAULT_LIVE_SESSIONS: usize = 4;
 
 /// One named stdio MCP server from `[assistant_mcp_servers.NAME]`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -820,6 +832,7 @@ pub fn sample() -> String {
          # mcp_servers = [\"github\"]\n\
          # model = \"opus\"      # the agent's own name or alias for a model; unset keeps its default\n\
          # effort = \"high\"     # the agent's name for a reasoning level; unset keeps its default\n\
+         # live_sessions = 4   # chat assistants running at once (1 to 16); more are put to sleep, least recently used first\n\
          # [assistant_mcp_servers.github]\n\
          # command = \"npx\"\n\
          # args = [\"-y\", \"@modelcontextprotocol/server-github\"]\n\

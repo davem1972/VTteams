@@ -23,14 +23,15 @@ use teams_client::{CredentialStore, FileStore};
 const VERSION: u32 = 2;
 const SEALED_FILE: &str = "assistant-sessions.enc";
 const PLAIN_FILE: &str = "assistant-sessions.json";
-/// More sessions than the app ever opens, so a larger set is not ours.
-const MAX_SAVED: usize = 8;
+/// More sessions than the app ever keeps (one for each chat that has an assistant, and the main one), so a larger set is
+/// not ours.
+const MAX_SAVED: usize = 256;
 /// The most agent setups kept; the one saved longest ago is dropped for a new one.
 const MAX_SETS: usize = 8;
 /// The most turn times kept for one session.
 const MAX_TURNS: usize = 10_000;
 /// Maximum bytes read from the plaintext assistant-session file before parsing.
-const MAX_SAVED_FILE_BYTES: usize = 1024 * 1024;
+const MAX_SAVED_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// The longest agent session id taken.
 const MAX_REMOTE_ID: usize = 256;
 
