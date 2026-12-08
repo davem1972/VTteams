@@ -44,7 +44,8 @@ update it in the same change when the mechanism changes. Facts about the service
   show every preview row in a contiguous sequence for the current content and layout, as well as the current dialog,
   selection and required details; display coverage does not establish that a person read them. ACP permission requests
   show bounded operation details and option kinds; unknown, truncated or clipped details block Allow, not rejection or
-  cancellation. Keep the drawn plan, mouse hitboxes and keyboard selection tied to that successful frame.
+  cancellation. The exception is `_meta` on the request or its tool call (the Claude adapter names the tool and its MCP
+  server there): it is shown as `Metadata` and bounded like any detail, but does not block. On an option it still does. Keep the drawn plan, mouse hitboxes and keyboard selection tied to that successful frame.
 - **A session approval covers only turns the person is part of.** `App::session_approval_withheld` names the cases
   where `assistant_confirm = session` must not skip the dialog: a session in `AgentHost::watching_turns` (its turn has
   called `teams_wait_for_messages`, set in `start_watch` even for a refused call and cleared at `PromptFinished`); one

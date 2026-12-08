@@ -2201,10 +2201,15 @@ fn append_permission_notice(details: &mut Vec<String>, used_chars: &mut usize, n
     }
 }
 
+/// Show every field of a permission request that is not understood, and block approval unless it is `_meta` and
+/// `meta_informs` says that is only description: ACP's extension field, which the Claude adapter fills with the tool's
+/// name and MCP server on the tool call. It is shown (as "Metadata") and bounded like any detail, but a request that
+/// carries it can still be approved. On an option it would say what Allow does, so there it blocks.
 fn append_unrecognized_permission_fields(
     fields: Option<&serde_json::Map<String, Value>>,
     known: &[&str],
     label: &str,
+    meta_informs: bool,
     details: &mut Vec<String>,
     used_chars: &mut usize,
     reviewable: &mut bool,
@@ -2214,6 +2219,10 @@ fn append_unrecognized_permission_fields(
         .flat_map(|fields| fields.iter())
         .filter(|(name, _)| !known.contains(&name.as_str()));
     for (name, value) in unrecognized.by_ref().take(MAX_PERMISSION_DETAILS) {
+        if meta_informs && name == "_meta" {
+            append_permission_detail(details, used_chars, "Metadata", value, reviewable);
+            continue;
+        }
         *reviewable = false;
         let (name, name_reviewable) = permission_text(name, MAX_PERMISSION_OPTION_NAME_CHARS);
         *reviewable &= name_reviewable;
@@ -2428,6 +2437,7 @@ fn handle_server_request(
                             location_value.as_object(),
                             &["path", "line", "_meta"],
                             &format!("location {} field", index + 1),
+                            false,
                             &mut details,
                             &mut detail_chars,
                             &mut reviewable,
@@ -2493,6 +2503,7 @@ fn handle_server_request(
                 "rawOutput",
             ],
             "toolCall field",
+            true,
             &mut details,
             &mut detail_chars,
             &mut reviewable,
@@ -2502,6 +2513,7 @@ fn handle_server_request(
         params.as_object(),
         &["sessionId", "options", "toolCall", "title"],
         "request field",
+        true,
         &mut details,
         &mut detail_chars,
         &mut reviewable,
@@ -2511,6 +2523,7 @@ fn handle_server_request(
             option.as_object(),
             &["optionId", "name", "kind"],
             &format!("option {} field", index + 1),
+            false,
             &mut details,
             &mut detail_chars,
             &mut reviewable,
@@ -4156,6 +4169,69 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn metadata_on_a_tool_call_is_shown_and_does_not_block_approval() {
+        // The Claude adapter's request for one of vtteams's own tools: the tool and its server are named in `_meta`.
+        let ask = |tool_meta: Value, option_meta: Option<Value>| {
+            let shared = Shared::new();
+            let mut state = AcpState::new();
+            state
+                .reverse_sessions
+                .insert("remote-session".to_owned(), SessionId::new(5));
+            let mut allow = json!({ "optionId": "allow", "name": "Yes", "kind": "allow_once" });
+            if let Some(meta) = option_meta {
+                allow["_meta"] = meta;
+            }
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": "meta",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "remote-session",
+                    "toolCall": {
+                        "title": "vtteams: teams_send",
+                        "toolCallId": "toolu_1",
+                        "status": "pending",
+                        "rawInput": { "body": "Hi Mo", "conversation_id": "19:x@thread.v2" },
+                        "_meta": tool_meta
+                    },
+                    "_meta": { "trace": "abc" },
+                    "options": [allow, {
+                        "optionId": "reject", "name": "No", "kind": "reject_once"
+                    }]
+                }
+            });
+            handle_server_request(&shared, &mut state, &request).unwrap();
+            let events = shared.events.drain(1);
+            let Some(Inbound::NeedsReply { permission, .. }) = events.into_iter().next() else {
+                panic!("permission request was not emitted");
+            };
+            permission
+        };
+
+        let meta = json!({ "claudeCode": { "toolName": "mcp__vtteams__teams_send" } });
+        let permission = ask(meta, None);
+        assert!(permission.reviewable, "{:?}", permission.details);
+        assert!(
+            permission
+                .details
+                .iter()
+                .any(|d| d.starts_with("Metadata: ") && d.contains("mcp__vtteams__teams_send")),
+            "it is still shown: {:?}",
+            permission.details
+        );
+        assert!(permission.details.iter().any(|d| d.starts_with("Input: ")));
+
+        // What it says is held to the same limits as any detail: too long to show whole, it blocks.
+        let long = json!({ "note": "x".repeat(MAX_PERMISSION_DETAIL_CHARS + 10) });
+        assert!(!ask(long, None).reviewable);
+        // On an option it would say what Allow does, so it still blocks.
+        let option_meta = json!({ "remember": true });
+        assert!(
+            !ask(json!({}), Some(option_meta)).reviewable,
+            "an option's metadata blocks"
+        );
+    }
     #[test]
     fn permission_request_marks_malformed_location_unreviewable() {
         let shared = Shared::new();
