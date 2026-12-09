@@ -25,6 +25,7 @@ use crate::clipboard::Attachable;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The most attachments one prompt carries.
 pub const MAX_ATTACHMENTS: usize = 8;
@@ -180,7 +181,7 @@ impl App {
             },
         };
         let home = self.home_dir.clone();
-        let Some(paths) = attach::paths_in_paste(text, home.as_deref(), &|p| p.is_file()) else {
+        let Some(paths) = attach::paths_in_paste(text, home.as_deref(), &|p| file_exists(p)) else {
             return false;
         };
         match to_message {
@@ -204,7 +205,7 @@ impl App {
             self.set_status("that is not a file name", true);
             return;
         };
-        if !path.is_file() {
+        if !file_exists(&path) {
             self.set_status(format!("{}: no such file", shown_name(&path)), true);
             return;
         }
@@ -641,6 +642,28 @@ fn read_attachment(path: &Path, pictures: bool) -> Result<Attached, String> {
     })
 }
 
+/// How long the screen waits to learn whether a file on another computer exists.
+const NETWORK_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether `path` is an existing file. A path on another computer (`\\server\share\...`) can take a minute to be
+/// answered when the computer is not there, and the key that asked would hold up every other key meanwhile, so it is
+/// asked of a thread that is waited for only a moment: no answer by then is "no". The thread ends when the system gives
+/// up.
+fn file_exists(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if !(text.starts_with(r"\\") || text.starts_with("//")) {
+        return path.is_file();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("vtteams-network-path".into())
+        .spawn(move || {
+            let _ = tx.send(path.is_file());
+        });
+    spawned.is_ok() && rx.recv_timeout(NETWORK_WAIT).unwrap_or(false)
+}
+
 /// The entries of the folder `dir` for Tab, each with whether it is a folder; `None` if it cannot be listed. At most
 /// a few thousand are looked at, so a huge folder cannot hold up a key press for long.
 fn list_folder(dir: &Path) -> Option<Vec<(String, bool)>> {
@@ -684,6 +707,16 @@ pub(super) fn read_message_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_on_this_computer_is_found_where_it_is_and_nowhere_else() {
+        let dir = crate::testdir::TestDir::new("exists");
+        let here = dir.join("a.txt");
+        std::fs::write(&here, b"x").unwrap();
+        assert!(file_exists(&here));
+        assert!(!file_exists(&dir.join("missing.txt")));
+        assert!(!file_exists(&dir.join("")), "a folder is not a file");
+    }
 
     #[test]
     fn sizes_read_as_a_person_reads_them() {

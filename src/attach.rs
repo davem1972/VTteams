@@ -25,7 +25,8 @@
 //! 5. A path may be written as a `file://` address (`file:///C:/x%20y.png`, `file:///home/me/x.png`, `file://localhost/...`;
 //!    `%XX` is decoded; any other host is refused) and a leading `~/` is the home directory.
 //! 6. A path must be absolute: a Windows drive (`C:\` or `C:/`), a UNC path (`\\server\share\x`), or one starting with `/`.
-//!    A bare `README.md` is never read as a file, whatever the current directory holds.
+//!    A bare `README.md` is never read as a file, whatever the current directory holds, and neither is `//host/x`, which
+//!    is the rest of a web address and which Windows would take for a network path.
 //! 7. The answer is `Some` only when **every** candidate is an existing file (the closure says what exists) and there
 //!    are at most [`MAX_FILES`] of them. Otherwise it is `None` and the caller should insert the text as typed, so
 //!    nothing a person pasted is ever swallowed.
@@ -342,7 +343,9 @@ fn absolute(text: &str) -> bool {
     let drive =
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     let unc = text.starts_with("\\\\") && text.len() > 2 && !text.starts_with("\\\\?\\");
-    drive || unc || text.starts_with('/')
+    // `//host/x` is the rest of a web address (`http:` typed, then the paste), not a path; and Windows would read it as
+    // `\\host\x` and go looking for a computer by that name.
+    drive || unc || (text.starts_with('/') && !text.starts_with("//"))
 }
 
 /// The `file://` address of an absolute path, as an ACP `resource_link` wants it: `C:\a b\x.png` is
@@ -656,6 +659,23 @@ mod tests {
         ] {
             assert_eq!(found(text, &files), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_rest_of_a_web_address_is_never_asked_of_the_disk() {
+        // Windows reads `//host/share` as a network path and waits for a computer of that name; the tail of a pasted
+        // link must not get that far.
+        let never = |path: &Path| -> bool { panic!("the disk was asked about {path:?}") };
+        for text in [
+            "//teams.microsoft.com/l/message/19:abc/123?context=x",
+            "//example.com/a.png",
+            "file:////server/share/a.png",
+        ] {
+            assert_eq!(paths_in_paste(text, None, &never), None, "{text:?}");
+        }
+        // A UNC path in its own spelling still is one, and one slash still is a path.
+        assert!(paths_in_paste(r"\\server\share\a.png", None, &|_| true).is_some());
+        assert!(paths_in_paste("/home/me/a.png", None, &|_| true).is_some());
     }
 
     #[test]

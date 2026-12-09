@@ -818,7 +818,9 @@ a picture, the file's name for a file, with its size.
 - **Other ways in for files:** pasting the paths of existing files into the message box (Explorer's "Copy as path", or
   dragging files onto the terminal) attaches them instead of typing the paths. A paste counts only when it is nothing
   but absolute paths, one per line or each in quotes, and every one of them is an existing file; anything else is
-  typed as text, so a sentence that mentions a path stays a sentence. Files copied in a file manager attach with
+  typed as text, so a sentence that mentions a path stays a sentence. The tail of a web address (`//host/page`, what
+  follows `http:` when a link arrives in two pieces) is never a path. A file on another computer (`\\server\share\x`)
+  is waited for 2 seconds; no answer by then is "not a file". Files copied in a file manager attach with
   `Alt-V`, or with `Ctrl-V` or `p` when no text is copied.
 - **A picture file is a file:** a `.png` attached with `:attach`, a pasted path or a copy in a file manager is sent as a
   file, with a preview, as Teams sends one attached with its paperclip. Only picture data on the clipboard is shown in
