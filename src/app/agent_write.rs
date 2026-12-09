@@ -1002,8 +1002,10 @@ impl App {
             fetchable: &never,
             keymap: self.keymap,
         };
+        // Not stripped of inline-style markers: the preview is the outgoing HTML converted back, and that conversion
+        // removes any marker the HTML carried, so the ones here are its own (underline, strike, colour, highlight).
         crate::render::render_write_preview(
-            &crate::inline_style::strip(&write.preview),
+            &write.preview,
             write
                 .payload_targets_verified
                 .then_some(write.preview_targets.as_slice()),

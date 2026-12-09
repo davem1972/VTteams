@@ -1985,6 +1985,58 @@ fn assistant_write_preview_shows_exact_payload_link_targets() {
 }
 
 #[test]
+fn assistant_write_preview_draws_inline_styles_as_the_timeline_does() {
+    use ratatui::style::Modifier;
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let mut prepared = prepared_agent_send(&app, "demo-platform", "styled");
+    let payload = concat!(
+        "<p><strong>bold</strong> <del>struck</del> <u>under</u> ",
+        "<span style=\"color:#c00\">red</span> <span>&#xE001;planted&#xE000;</span></p>"
+    )
+    .to_owned();
+    prepared.payload = payload.clone();
+    let crate::agent::tools::WriteOperation::Send { html, .. } = &mut prepared.operation else {
+        panic!("prepared write is a send");
+    };
+    *html = payload;
+    let (response, _) = std::sync::mpsc::sync_channel(1);
+    let session = app.agent.as_ref().unwrap().session;
+    app.queue_agent_write(session, prepared, response);
+    crate::ui::render_to_string(&mut app, 120, 40);
+    let Overlay::AgentWrite(write) = app.overlay.clone() else {
+        panic!("the write is being asked about");
+    };
+    let lines = app.write_preview_lines(&write, 80);
+    let style_of = |word: &str| {
+        lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains(word))
+            .unwrap_or_else(|| panic!("no span with {word}: {lines:?}"))
+            .style
+    };
+    assert!(style_of("bold").add_modifier.contains(Modifier::BOLD));
+    assert!(
+        style_of("struck")
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT)
+    );
+    assert!(
+        style_of("under")
+            .add_modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert_ne!(style_of("red").fg, style_of("bold").fg);
+    // A marker planted in the payload is not a style: it was removed on the way, so the word is drawn plain.
+    let planted = style_of("planted");
+    assert!(
+        !planted.add_modifier.contains(Modifier::CROSSED_OUT)
+            && !planted.add_modifier.contains(Modifier::UNDERLINED),
+        "{planted:?}"
+    );
+}
+
+#[test]
 fn an_unverified_outgoing_link_attribute_cannot_be_approved() {
     let (mut app, sent) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
     let mut prepared = prepared_agent_send(&app, "demo-platform", "link");

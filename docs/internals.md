@@ -39,8 +39,10 @@ update it in the same change when the mechanism changes. Facts about the service
   last frame's link cells written again (`AlwaysUpdate`) where no link is now, so no character keeps a stale link.
 
 ## Assistant write approvals
-- **Assistant approvals fail closed.** Teams write previews derive destinations from the exact outgoing HTML;
-  unverifiable targets cannot be approved, and links always require review even in session mode. Successful frames must
+- **Assistant approvals fail closed.** Teams write previews derive destinations from the exact outgoing HTML and show
+  the message as a timeline message is drawn (the HTML converted back to Markdown, with underline, strike-through, colour
+  and highlight; the preview is not passed through `inline_style::strip`, because `html_to_markdown` already removes any
+  marker the HTML carried); unverifiable targets cannot be approved, and links always require review even in session mode. Successful frames must
   show every preview row in a contiguous sequence for the current content and layout, as well as the current dialog,
   selection and required details; display coverage does not establish that a person read them. ACP permission requests
   show bounded operation details and option kinds; unknown, truncated or clipped details block Allow, not rejection or
