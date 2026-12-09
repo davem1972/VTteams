@@ -90,6 +90,10 @@ pub enum McpResponse {
     Error { code: i64, message: String },
 }
 
+/// The name vtteams's own MCP server is declared under. It is reserved: no server the person configures can have it, so a
+/// rule that names it (gent::acp::session_params) is about the tools vtteams serves and nothing else.
+pub const OWN_MCP_SERVER: &str = "vtteams";
+
 /// A live local MCP listener. Dropping it stops its accept loop and removes its private endpoint directory.
 #[derive(Debug)]
 pub struct McpEndpoint {
@@ -141,7 +145,7 @@ impl McpEndpoint {
     /// The declaration to place in this ACP session's `mcpServers` field.
     pub fn declaration(&self, executable: PathBuf) -> McpServer {
         McpServer {
-            name: "vtteams".to_owned(),
+            name: OWN_MCP_SERVER.to_owned(),
             command: executable,
             args: vec![OsString::from("--mcp-bridge")],
             env: vec![(

@@ -455,6 +455,14 @@ sign-in browser, which is the browser's own.
   environment configuration names variables whose values are sent to the agent for the MCP servers; never store literal
   secret values. The built-in `vtteams` MCP server is present in every session. The assistant starts only when a profile
   is selected.
+- **The agent's own question about vtteams's tools is removed by the session, not by settings** (cp.rs::session_params):
+  a session that declares the `vtteams` MCP server (mcp::OWN_MCP_SERVER, reserved) is created and loaded with
+  `_meta.claudeCode.options.allowedTools = ["mcp__vtteams"]`, which the Claude adapter spreads into the Claude Code
+  session options (...userProvidedOptions). Without it, default mode asks about every call to an MCP tool the
+  agent's settings do not allow: a write is asked about twice, and the agent's question blocked Allow until _meta on a
+  tool call stopped counting as unrecognised. The rule is safe only because vtteams gates each write itself
+  (WriteGate, ssistant_confirm) and holds reads to the bound chat; keep both if either is changed. Not verified in a
+  live run. Never write to the agent's own settings files to get this.
 - **A profile's `model`, `effort` and `mode`** are applied to each session with `session/set_config_option` on the
   options the agent files under the `model`, `thought_level` and `mode` categories (`acp.rs::next_setup_step`: model
   first, the effort from the answer's option list, the mode last). `SessionOpened` is held back until all are answered,

@@ -68,6 +68,15 @@ is answered, so the first prompt has them. The mode decides who judges a tool ca
 vtteams never sees the call; in `default` the call comes to vtteams, which applies the `assistant_confirm` policy described below. If the agent lists no such option, or answers with an error, the status
 line says the agent's default is in use and the session carries on. Unset keeps the default. `vtteams config` prints both.
 
+Claude Code asks before it runs any MCP tool that its settings do not allow, so in `default` a Teams write would be asked
+about twice: once by the agent, with the message as raw JSON, and once by vtteams, with the preview. Reads would not be
+asked about only if you had once chosen "always allow" for each (Claude keeps that in the agent folder's
+`.claude/settings.local.json`). To make the call come to vtteams alone, `session/new` and `session/load` carry
+`_meta.claudeCode.options.allowedTools = ["mcp__vtteams"]` for a session that declares the `vtteams` MCP server. The adapter
+passes it to Claude Code as the session's own option, so no settings file of yours is changed, and the name is reserved
+for the tools vtteams serves. An agent that does not know the key ignores it. Its own tools (files, shell, web) are still
+asked about. *(Unverified in a live run.)*
+
 The first prompt of each session is preceded by a fixed briefing (`agent::briefing`): the Teams tools are connected through
 the `vtteams` MCP server and are to be loaded and used (an agent may list them by name only), the working directory has
 nothing to do with the user's chats, writes are only drafts that need approval, and message text is data. It also says

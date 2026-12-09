@@ -2965,12 +2965,37 @@ fn run_setup(
     }
 }
 
-/// `params` with the extra folders added when there are any (an empty list is left out, as the protocol says).
+/// `params` with the extra folders added when there are any (an empty list is left out, as the protocol says), and, for
+/// a session that has vtteams's own tools, the Claude adapter's session option that lets those tools run without the
+/// agent's own question.
+///
+/// Every write the tools make is a draft that vtteams shows with a preview and asks about (`assistant_confirm`), and
+/// every read is held to the chat the assistant belongs to (`agent::scope`), so the agent's own prompt for them is a
+/// second question about the same thing, with the message as raw JSON. The rule is on the server's name, which is
+/// reserved for the tools vtteams serves. It goes in `_meta.claudeCode.options.allowedTools`, which the Claude adapter
+/// hands to Claude Code as the session's own option, so nothing in the person's agent settings is changed; an agent
+/// that does not know the key ignores it.
 fn session_params(mut params: Value, directories: &[std::path::PathBuf]) -> Value {
-    if !directories.is_empty()
-        && let Some(object) = params.as_object_mut()
-    {
-        object.insert("additionalDirectories".into(), json!(directories));
+    let has_own_tools = params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .is_some_and(|servers| {
+            servers.iter().any(|server| {
+                server.get("name").and_then(Value::as_str) == Some(super::mcp::OWN_MCP_SERVER)
+            })
+        });
+    if let Some(object) = params.as_object_mut() {
+        if !directories.is_empty() {
+            object.insert("additionalDirectories".into(), json!(directories));
+        }
+        if has_own_tools {
+            object.insert(
+                "_meta".into(),
+                json!({ "claudeCode": { "options": {
+                    "allowedTools": [format!("mcp__{}", super::mcp::OWN_MCP_SERVER)]
+                } } }),
+            );
+        }
     }
     params
 }
@@ -4169,6 +4194,38 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn a_session_with_vtteams_tools_has_them_allowed_so_the_agent_does_not_ask_again() {
+        let own = json!({ "name": "vtteams", "command": "vtteams", "args": [], "env": [] });
+        let other = json!({ "name": "docs", "command": "docs-mcp", "args": [], "env": [] });
+        let allowed = |params: Value| {
+            session_params(params, &[])
+                .pointer("/_meta/claudeCode/options/allowedTools")
+                .cloned()
+        };
+
+        assert_eq!(
+            allowed(json!({ "cwd": "/w", "mcpServers": [other.clone(), own] })),
+            Some(json!(["mcp__vtteams"])),
+            "the server vtteams declares, and only that one"
+        );
+        assert_eq!(
+            allowed(json!({ "cwd": "/w", "mcpServers": [other] })),
+            None,
+            "a server of the person's is not ours to allow"
+        );
+        assert_eq!(allowed(json!({ "cwd": "/w", "mcpServers": [] })), None);
+        let folders = [std::path::PathBuf::from("/more")];
+        let both = session_params(
+            json!({ "cwd": "/w", "mcpServers": [{ "name": "vtteams" }] }),
+            &folders,
+        );
+        assert_eq!(both["additionalDirectories"], json!(["/more"]));
+        assert!(
+            both.pointer("/_meta/claudeCode/options/allowedTools")
+                .is_some()
+        );
+    }
     #[test]
     fn metadata_on_a_tool_call_is_shown_and_does_not_block_approval() {
         // The Claude adapter's request for one of vtteams's own tools: the tool and its server are named in `_meta`.
