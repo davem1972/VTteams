@@ -72,12 +72,13 @@ fn first_sighting(seen: &Mutex<Vec<(String, NamedGroup)>>, host: &str, group: Na
     true
 }
 
-/// A connection ended up with `group`, which has no post-quantum part.
+/// A connection ended up with `group`, which has no post-quantum part. News, not a warning: every Microsoft host does
+/// this today, so a warning would be one on each start with nothing for anyone to do.
 fn classical(group: NamedGroup) {
     let host = HOST.with(|h| h.borrow().clone());
     let host = host.as_deref().unwrap_or(UNNAMED);
     if first_sighting(&REPORTED, host, group) {
-        log::warn!(
+        log::info!(
             "a TLS connection to {host} used the key exchange {group:?}, which is not post-quantum: the server did not choose the hybrid {:?} that was offered first",
             NamedGroup::X25519MLKEM768
         );

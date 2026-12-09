@@ -189,7 +189,8 @@ and the NIST curves. `ring` is
 not in the build: it has no ML-KEM. Trust is still the operating system's (`rustls-platform-verifier`). A server that
 does not know the hybrid group answers with another and the connection goes on, so nothing depends on the services
 changing. Each group of the provider is wrapped (`tls::Watched`), so a connection that ends up without a post-quantum part is
-written to the log once per host and group in a run, at `warn`: when a non-hybrid exchange completes (`complete`), and
+written to the log once per host and group in a run, at `info` (every Microsoft host does it today, so a warning would
+fire on each start with nothing to do about it): when a non-hybrid exchange completes (`complete`), and
 when the server takes only the X25519 half of the hybrid share (`complete_hybrid_component`). A group does not know the
 server's name, so the host comes on the thread: every agent's resolver (`tls::HostNoting`, given to `Agent::with_parts`
 in `http::build_agent`) records the host it is asked about, and the Trouter dial records its own, just before the
