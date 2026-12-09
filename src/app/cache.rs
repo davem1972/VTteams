@@ -43,6 +43,7 @@ impl App {
             rosters,
         } = restored;
         if let Some(at) = chats_at {
+            self.cache_hold = Some((chats.len(), Instant::now() + self.cache_gap));
             self.chats.receive_cached(chats, at);
             // The people of the group chats the last session had to ask about are not asked about again while the
             // answer is young; this goes in before the first read of the list, which is what would ask.
@@ -82,9 +83,21 @@ impl App {
         if self
             .cache_last
             .is_some_and(|at| at.elapsed() < self.cache_gap)
+            || self.cache_would_lose_chats()
         {
             return;
         }
+        let snapshot = self.cache_snapshot(&cache);
+        self.cache_dirty = false;
+        self.cache_last = Some(Instant::now());
+        if snapshot.is_empty() {
+            return;
+        }
+        self.spawn_task(move || Ev::CacheWritten(cache.write(&snapshot)));
+    }
+
+    /// What the cache would say now.
+    fn cache_snapshot(&self, cache: &Cache) -> Snapshot {
         let chats = self
             .chats
             .read_at()
@@ -95,14 +108,40 @@ impl App {
             .read_at()
             .filter(|_| self.teams.loaded())
             .map(|at| (self.teams.items(), at));
-        let snapshot = Snapshot::capture(cache.account(), Utc::now(), chats, teams)
-            .with_rosters(&self.backend.rosters_read());
+        Snapshot::capture(cache.account(), Utc::now(), chats, teams)
+            .with_rosters(&self.backend.rosters_read())
+    }
+
+    /// Whether writing now would leave the cache with fewer chats than it was started with, because the list has not
+    /// caught up: the first read after a start gives the newest 200 or so chats, and the service's change feed brings
+    /// in the rest over the next reads. Writing that first partial list would throw away the older chats and the rosters
+    /// of the last session, so a restart a minute later began again. The hold ends when the list is as long as the cache
+    /// was or after a [`WRITE_GAP`], so chats that are really gone do leave it.
+    fn cache_would_lose_chats(&self) -> bool {
+        self.cache_hold.is_some_and(|(chats, until)| {
+            Instant::now() < until && self.chats.items().len() < chats
+        })
+    }
+
+    /// Write the cache now if it is out of date, for the end of a session: the gap between writes exists to spare the
+    /// disk while the program runs, not to lose a short session's rosters. It waits for the write, which is a file of
+    /// about a hundred kilobytes, and never writes a list that has not caught up (see `cache_would_lose_chats`).
+    pub fn save_cache_on_exit(&mut self) {
+        if !self.cache_dirty || self.read_only || self.cache_would_lose_chats() {
+            return;
+        }
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let snapshot = self.cache_snapshot(&cache);
         self.cache_dirty = false;
-        self.cache_last = Some(Instant::now());
         if snapshot.is_empty() {
             return;
         }
-        self.spawn_task(move || Ev::CacheWritten(cache.write(&snapshot)));
+        match cache.write(&snapshot) {
+            Ok(bytes) => log::debug!("start-up cache: written on exit ({bytes} bytes)"),
+            Err(why) => log::warn!("start-up cache: not written on exit: {why}"),
+        }
     }
 }
 
@@ -609,6 +648,78 @@ mod tests {
             2,
             "and only once: nothing has changed since"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_that_has_not_caught_up_is_not_written_over_the_cache_until_it_has_or_a_minute_has_passed()
+     {
+        let dir = temp("hold");
+        let keys = MemoryKeys::new();
+        // More chats than the demo's list has: the first answer after a start is shorter than what was cached.
+        let many = (0..60)
+            .map(|n| cached_chat(&format!("old-{n}"), &format!("Chat {n}"), false))
+            .collect::<Vec<_>>();
+        let cache = written(&dir, &keys, &many, &[]);
+        let before = cache.writes();
+        let mut app = app_for(Arc::new(DemoBackend::instant()));
+        app.use_cache(cache.clone());
+        first_real_refresh(&mut app);
+        assert!(app.chats.items().len() < many.len());
+        app.cache_gap = Duration::ZERO;
+        for _ in 0..3 {
+            app.on_tick();
+        }
+        assert_eq!(cache.writes(), before, "the shorter list is held back");
+        assert_eq!(
+            cache.read(Utc::now()).unwrap().chats.len(),
+            many.len(),
+            "the cache still has its chats, and so their rosters"
+        );
+
+        // A minute later the chats that did not come back are taken to be gone.
+        app.cache_hold = app.cache_hold.map(|(n, _)| (n, Instant::now()));
+        app.on_tick();
+        assert_eq!(cache.writes(), before + 1);
+        assert_eq!(
+            cache.read(Utc::now()).unwrap().chats.len(),
+            app.chats.items().len()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cache_is_written_when_the_program_ends_whatever_the_gap_and_never_from_a_list_that_has_not_caught_up()
+     {
+        let dir = temp("exit");
+        let keys = MemoryKeys::new();
+        let cache = cache_in(&dir, &keys);
+        let mut app = app_for(Arc::new(DemoBackend::instant()));
+        app.use_cache(cache.clone());
+        first_real_refresh(&mut app);
+        app.on_tick();
+        assert_eq!(cache.writes(), 1, "the first answer is written at once");
+
+        // Another read inside the minute is held back by the gap, but is not lost when the program ends.
+        app.chats.sched.refresh_soon();
+        pump(&mut app, |a| {
+            !a.chats.is_fetching() && !a.chats.sched.due(Duration::from_secs(3600))
+        });
+        app.on_tick();
+        assert_eq!(cache.writes(), 1);
+        app.save_cache_on_exit();
+        assert_eq!(cache.writes(), 2, "written on the way out");
+        app.save_cache_on_exit();
+        assert_eq!(cache.writes(), 2, "and only if something changed");
+
+        // A list still shorter than the cache it started from is not written, on the way out any more than before.
+        app.cache_dirty = true;
+        app.cache_hold = Some((
+            app.chats.items().len() + 1,
+            Instant::now() + Duration::from_secs(60),
+        ));
+        app.save_cache_on_exit();
+        assert_eq!(cache.writes(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

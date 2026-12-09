@@ -793,6 +793,9 @@ pub struct App {
     cache_last: Option<Instant>,
     /// The least time between two writes of the cache.
     cache_gap: Duration,
+    /// How many chats the cache this run started from held, and until when a list shorter than that is not written
+    /// over it (see `cache_would_lose_chats`).
+    cache_hold: Option<(usize, Instant)>,
     /// Who is signed in, as the cache says, until the service has said so itself: it is what tells the person's own
     /// name in a chat's title from the others, and the bell's own messages from theirs, before `me` has arrived.
     account_hint: Option<String>,
@@ -1637,6 +1640,38 @@ impl App {
         match self.agent_tab {
             FocusTab::Teams => None,
             FocusTab::Session(session) => Some(session),
+        }
+    }
+
+    /// Whether the chat or channel list says `id` has a message newer than any this app holds for it, or holds none
+    /// yet. A conversation the lists do not know is treated as having news, so it is never read less than before.
+    fn list_has_news_for(&self, id: &str) -> bool {
+        let listed = self
+            .chats
+            .items()
+            .iter()
+            .find(|chat| chat.id == id)
+            .map(|chat| chat.preview.as_ref().map(|preview| preview.created))
+            .or_else(|| {
+                self.teams
+                    .channel(id)
+                    .map(|(_, channel)| channel.last.as_ref().map(|last| last.created))
+            });
+        let Some(listed) = listed else {
+            return true;
+        };
+        let held = self.states.get(id).and_then(|state| {
+            state
+                .messages()
+                .iter()
+                .filter(|message| !message.id.starts_with("local-"))
+                .map(|message| message.created)
+                .max()
+        });
+        match (listed, held) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(listed), Some(held)) => listed > held,
         }
     }
 
@@ -2631,6 +2666,7 @@ impl App {
             cache_dirty: false,
             cache_last: None,
             cache_gap: cache::WRITE_GAP,
+            cache_hold: None,
             account_hint: None,
             assistant_confirm: crate::settings::AssistantConfirm::Always,
         }
@@ -3170,9 +3206,11 @@ impl App {
                 if self.current.as_deref() == Some(id.as_str()) {
                     continue;
                 }
-                let due = self.states.get(&id).is_none_or(|state| {
-                    !state.is_fetching() && state.sched.due(cadence::messages_poll(&facts))
-                });
+                let every = cadence::background_chat_poll(&facts, self.list_has_news_for(&id));
+                let due = self
+                    .states
+                    .get(&id)
+                    .is_none_or(|state| !state.is_fetching() && state.sched.due(every));
                 if due {
                     self.start_message_fetch(&id, Fetch::Newest { quiet: true });
                 }

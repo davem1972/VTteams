@@ -3979,6 +3979,78 @@ fn the_prompt_and_the_message_are_two_boxes_and_another_chat_gets_a_message_agai
 }
 
 #[test]
+fn a_chat_with_an_assistant_that_is_not_open_is_read_when_the_list_has_news_and_otherwise_rarely() {
+    let (mut app, _) = agent_write_app(crate::settings::AssistantConfirm::Always, false);
+    let bound = app
+        .chats
+        .items()
+        .iter()
+        .find(|chat| app.is_unread(chat))
+        .expect("demo has an unread chat")
+        .id
+        .clone();
+    let other = app
+        .chats
+        .items()
+        .iter()
+        .find(|chat| chat.id != bound)
+        .unwrap()
+        .id
+        .clone();
+    app.show_teams_tab();
+    app.select_chat(&bound);
+    app.agent_on();
+    pump(&mut app, |app| {
+        app.states
+            .get(&bound)
+            .is_some_and(|state| state.loaded && !state.is_fetching())
+    });
+    app.select_chat(&other);
+    let held = app.states[&bound]
+        .messages()
+        .iter()
+        .map(|message| message.created)
+        .max()
+        .expect("the chat was read");
+    // What the chat list says is the newest message of the chat with the assistant.
+    let say_newest = |app: &mut App, at: chrono::DateTime<chrono::Utc>| {
+        let mut chats = app.chats.items().to_vec();
+        for chat in chats.iter_mut().filter(|chat| chat.id == bound) {
+            chat.preview.as_mut().expect("a newest message").created = at;
+        }
+        app.chats.receive(chats);
+    };
+    let read_a_minute_ago = |app: &mut App| {
+        let then = Instant::now() - Duration::from_secs(60);
+        app.states.get_mut(&bound).unwrap().sched.set_last(then);
+        then
+    };
+
+    // Nothing newer in the list: a minute is not long enough to read it again, though an open chat would be.
+    say_newest(&mut app, held);
+    let then = read_a_minute_ago(&mut app);
+    app.on_tick();
+    assert_eq!(app.current.as_deref(), Some(other.as_str()));
+    assert_eq!(app.states[&bound].sched.last(), then, "not read: no news");
+
+    // The list has a newer message: it is read at once.
+    say_newest(&mut app, held + chrono::Duration::minutes(1));
+    let then = read_a_minute_ago(&mut app);
+    app.on_tick();
+    assert!(
+        app.states[&bound].sched.last() > then,
+        "read: the list has news"
+    );
+
+    // And with no news for a long time, still now and then, which is how an edit or a deletion is found.
+    say_newest(&mut app, held);
+    let then = Instant::now() - cadence::BACKGROUND_FLOOR - Duration::from_secs(1);
+    app.states.get_mut(&bound).unwrap().sched.set_last(then);
+    app.on_tick();
+    assert!(app.states[&bound].sched.last() > then, "read: the floor");
+}
+
+#[test]
 fn off_hides_the_assistant_and_keeps_it_and_only_unbind_removes_it() {
     let (mut app, _) = app_with_agent(crate::agent::scripted::ScriptedLink::new(), false);
     ready_agent(&mut app);

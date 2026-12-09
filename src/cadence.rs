@@ -104,6 +104,22 @@ pub fn messages_poll(facts: &Facts) -> Duration {
     })
 }
 
+/// The longest a chat that is not open, and has an assistant, goes unread when the chat list has nothing newer to say
+/// about it. Edits and deletions do not change a chat's newest message, so this is what finds them.
+pub const BACKGROUND_FLOOR: Duration = Duration::from_secs(3 * 60);
+
+/// How long to wait between fetches of a chat that is not open and has an assistant. The chat list is read every 20 to
+/// 180 seconds anyway and says when a chat has a newer message, so while it does not (`behind` is false) such a chat
+/// costs a request only at the slow [`BACKGROUND_FLOOR`]; once it does, the chat is read at the pace of an open one. With
+/// an assistant in every chat this is what keeps a hundred of them from being a request every few seconds each.
+pub fn background_chat_poll(facts: &Facts, behind: bool) -> Duration {
+    if behind {
+        messages_poll(facts)
+    } else {
+        BACKGROUND_FLOOR
+    }
+}
+
 /// How long to wait between fetches of the chat list.
 pub fn chats_refresh(facts: &Facts) -> Duration {
     Duration::from_secs(match engagement(facts) {
@@ -266,6 +282,20 @@ mod tests {
         assert!(is_away(&facts(1800, true, None)));
         // A terminal behind other windows is as good as away once the idle time has passed too.
         assert!(!is_away(&facts(0, false, None)));
+    }
+
+    #[test]
+    fn a_chat_in_the_background_is_read_fast_only_when_the_list_says_it_has_news() {
+        for f in [
+            facts(0, true, Some(10)),
+            facts(0, true, None),
+            facts(400, true, None),
+            facts(4000, true, None),
+        ] {
+            assert_eq!(background_chat_poll(&f, true), messages_poll(&f), "{f:?}");
+            assert_eq!(background_chat_poll(&f, false), BACKGROUND_FLOOR, "{f:?}");
+            assert!(background_chat_poll(&f, false) > messages_poll(&facts(0, true, Some(10))));
+        }
     }
 
     #[test]

@@ -1375,6 +1375,7 @@ fn run_tui(
     restore_keys();
     title::restore();
     ratatui::restore();
+    app.save_cache_on_exit();
     app.shutdown_agent(Duration::from_secs(2));
     result.map_err(|e| e.to_string())
 }

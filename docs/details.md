@@ -219,8 +219,11 @@ react and the other message actions do not apply to it. `e`/F4 on a prompt of yo
 (it becomes a new prompt; the agent has already heard the old one), and on a reply says it cannot be edited. Clicking one
 selects it. Tool calls and thoughts are not stops.
 
-Chats with an assistant that are not open are quietly polled on their
-existing schedule. The chat that is open is read, and marked read, as any chat is.
+A chat with an assistant that is not open is read quietly, and only when it needs it: when the chat list (read every 20
+to 180 seconds anyway) shows a message newer than the ones vtteams holds, it is read at the pace of an open chat, and
+otherwise once every three minutes, which is how an edit or a deletion is found. With an assistant in every chat that
+keeps a hundred of them from costing a request every few seconds each. The chat that is open is read, and marked read,
+as any chat is.
 
 An assistant bound to a chat or channel may read only that conversation. Before a tool runs, vtteams compares the
 `conversation_id` of `teams_read_messages`, `teams_search` and `teams_wait_for_messages` with the bound conversation's id
@@ -509,7 +512,10 @@ favourite and where, for a group chat with no name of its own (Teams web) when T
 start does not ask about every such chat again; an answer a day old is asked for again), and for the newest message only *when* it was sent, *by whom* (an id) and whether a service posted it (which
 is what "unread" is worked out from). For teams: the names, the channels and their flags, their order, which are favourites
 and which are unread. It holds **no message text, no preview text, no subject, no attachment name and no link.** It is one file
-per service in the cache folder, written in the background at most once a minute after a successful refresh, and thrown away
+per service in the cache folder, written in the background at most once a minute after a successful refresh (and once more
+when you quit, whatever the gap, so a short session keeps what it learned; neither write happens while the list is still
+shorter than the cache the session started from, which the first read after a start is, until the list has caught up or a
+minute has passed), and thrown away
 (and the normal start used) when it is older than seven days, from another version or account, damaged, or when the key store
 cannot be read; this never stops vtteams starting. It is never written as readable text, so it needs the key: with
 `credentials = file` it is only kept if the credential store works anyway, otherwise there is none. `cache = off` turns it

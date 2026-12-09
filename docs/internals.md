@@ -163,8 +163,13 @@ update it in the same change when the mechanism changes. Facts about the service
   (conversation, active, idle, away) and from it the message and list intervals (seconds when engaged, minutes when
   away). `Schedule` times one resource: last fetch, a fetch-at-once flag, failures (back-off doubling, capped) and a
   hold-off when the service asked to wait (`Throttled`, default 30 s, capped at 10 minutes; it beats a back-off or a
-  refresh-now). Only the open chat is polled; `App::set_focused(true)` asks for an immediate refresh. "Away" looks at
-  input only.
+  refresh-now). Only the open chat is polled at that pace; `App::set_focused(true)` asks for an immediate refresh.
+  "Away" looks at input only. A chat bound to an assistant that is not open is read at the open pace only when
+  `App::list_has_news_for` says the chat or channel list has a newer message than the state holds, and otherwise at
+  `BACKGROUND_FLOOR` (3 minutes; `cadence::background_chat_poll`): at the open pace regardless, a chat per assistant
+  cost a request every 4 to 8 seconds each, which does not scale to an assistant in every chat. A watched conversation
+  has its own 15-second schedule. A message edited or deleted does not change the newest message's time, so only the
+  floor finds it.
 - **An unchanged poll does no UI work.** `merge_messages` reports whether anything changed (`Merged::changed`: a new
   message, or a replaced copy that differs; `Msg` is `PartialEq` for this) and `ChatState::receive_page` bumps the
   transcript `version` only then, so the layout is not rebuilt for a page the app already holds. The transcript key also
@@ -568,7 +573,7 @@ sign-in browser, which is the browser's own.
   and workspace sessions are bound to nothing and unrestricted. The briefing's reach text has to follow `Reach`
   (`briefing::briefing` takes `all_chats`), or the agent is told it can reach what is refused. The bound chat is the
   open one, so it is read and marked read like any chat; one that is not open is
-  polled quietly.
+  polled quietly, and only when the list shows news or the floor is up (see "Polling and cadence").
 - **Attachments** (`app/attachments.rs`, held per session in `AgentHost.attachments`; chips on the prompt box's bottom
   border, `ui::attachment_chips`). Only while prompting, three ways in: a paste (terminal or Ctrl-V text) that
   `attach::paths_in_paste` reads as existing files, Ctrl-V when the clipboard has no text but `Clipboard::attachable`
@@ -694,6 +699,14 @@ sign-in browser, which is the browser's own.
   the snapshot by `Snapshot::with_rosters`), and `apply_cache` hands the restored ones to `Backend::seed_rosters` before
   the first list read. The field is absent for a chat whose people the list gave and in a file from before it existed
   (no version bump); a time after the file's own is cut back to it.
+- **The cache is not written from a list that has not caught up.** The first read after a start returns the newest
+  200 or so chats and the change feed brings in the rest over about ten reads (304 chats here), so a write two
+  seconds after a start replaced a complete cache with a partial one, and a restart a minute later seeded 17 of the
+  44 rosters it could have and read the rest again. `apply_cache` records how many chats it restored and a time one
+  `cache_gap` later (`cache_hold`); `cache_would_lose_chats` holds every write while the list is shorter than that
+  and the time has not passed. `App::save_cache_on_exit` (called from `run` after the terminal is restored) writes
+  at once if anything changed, past the gap and under the same hold, so a session shorter than the gap keeps what it
+  read. The write is synchronous: about 120 KB, sealed.
 
 ## Pictures
 
