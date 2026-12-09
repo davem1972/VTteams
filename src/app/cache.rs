@@ -242,6 +242,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A group with no topic and these people, named or not.
+    fn group_of(id: &str, people: &[(&str, &str)]) -> Chat {
+        let mut chat = cached_chat(id, "unused", false);
+        chat.topic = None;
+        chat.members = people
+            .iter()
+            .map(|(person, name)| Member {
+                not_in_directory: false,
+                id: (*person).into(),
+                name: (*name).into(),
+            })
+            .collect();
+        chat
+    }
+
+    #[test]
+    fn people_the_first_read_does_not_name_keep_the_names_the_cache_gave_them() {
+        let dir = temp("names");
+        let keys = MemoryKeys::new();
+        let cache = written(
+            &dir,
+            &keys,
+            &[
+                group_of(
+                    "g1",
+                    &[("u-ada", "Ada Lovelace"), ("u-grace", "Grace Hopper")],
+                ),
+                group_of("g2", &[("u-alan", "Alan Turing")]),
+            ],
+            &[],
+        );
+        let mut app = app_for(Arc::new(DemoBackend::instant()));
+        app.use_cache(cache);
+        assert_eq!(app.chats.items().len(), 2);
+        // What the service's first list gives: the people of each group by id, none of them named yet, and one group
+        // whose person is only known from the other group. Alan is named afresh, and Grace is not in the cache's g3.
+        app.chats.receive(vec![
+            group_of("g1", &[("u-ada", ""), ("u-grace", "")]),
+            group_of("g2", &[("u-alan", "Alan M. Turing")]),
+            group_of("g3", &[("u-ada", ""), ("u-new", "")]),
+        ]);
+        let title = |id: &str| {
+            app.chats
+                .items()
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .title("someone-else")
+        };
+        assert_eq!(title("g1"), "Ada Lovelace, Grace Hopper");
+        assert_eq!(
+            title("g2"),
+            "Alan M. Turing",
+            "a name the service gives wins"
+        );
+        assert_eq!(
+            title("g3"),
+            "Ada Lovelace +1",
+            "a person known from another chat is named; one nobody has named is still counted, not named"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_real_answer_replaces_the_cached_list_and_a_chat_that_is_gone_goes_with_it() {
         let dir = temp("replace");

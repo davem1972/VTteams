@@ -815,15 +815,19 @@ sign-in browser, which is the browser's own.
   were read it queues `PushHint::Titles`, once after the rosters and once more when the thread is free, so the app
   reads the list again (not within `HINT_FLOOR_CHATS` of the last read) and that read starts the next job. A backend that is not attached reads them in the call and
   queues no hint. The app keeps a group's known members until the real list has a roster for it (`ChatList::receive`),
-  so the start-up cache's titles are not downgraded.
+  so the start-up cache's titles are not downgraded. A roster seeded from the cache gives ids without names, and a name
+  is learned only from someone's message or the bulk lookup, so a group whose newest message was your own had nobody
+  named for the first few seconds; `receive` therefore gives a member with no name the name the previous list (the cache
+  on a first read) held for that id, in any chat, and a name the service does give replaces it.
 - **A roster is used until it is a day old.** `store_roster` stamps each answer (`roster_read_at`, taken after
   `members`), and `roster_wanted` is what the list read and `members()` ask: no roster, or one read `roster_max_age()`
   (24 h) ago, is read; one with no stamp (given with the list) never is. The old roster shows until the new one is in,
   and `members()` keeps it if the read fails. A new session is seeded from the cache with the previous session's
   stamps, so a start reads only the rosters that have aged out or are new; before that every start read each unnamed
   group again, the burst that got a 429. `PushHint::Titles` follows only a roster that came out different
-  (`store_roster` says so), so a re-read that changed nothing does not cost a list read. Names are not seeded: the list
-  read looks every id up in bulk (50 a request) anyway.
+  (`store_roster` says so), so a re-read that changed nothing does not cost a list read. Names are not seeded into the
+  backend: the list read looks every id up in bulk (50 a request) anyway, and the titles meanwhile come from the cache's
+  names through `receive`.
 - **People the directory no longer lists.** `fetchShortProfile` answers 200 and leaves some ids out (see the protocol
   doc): an id asked about in an answer that listed anyone is put in `TeamsBackend::unlisted` (taken out again when an
   answer lists it; an empty answer says nothing; the signed-in person never), and `TeamsBackend::member` gives it as

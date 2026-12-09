@@ -3,8 +3,8 @@
 use super::{describe_running, throttle_hold};
 use crate::cadence::Schedule;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
-use teams_client::{Chat, ChatKind, Error, Msg, Preview, preview_text};
+use std::collections::{HashMap, HashSet};
+use teams_client::{Chat, ChatKind, Error, Member, Msg, Preview, preview_text};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Refresh {
@@ -118,6 +118,25 @@ impl ChatList {
                     .find(|old| old.id == chat.id && !old.members.is_empty())
             {
                 chat.members.clone_from(&known.members);
+            }
+        }
+        // The people of a group are known by id from the first read (the backend keeps their rosters) but their names
+        // are looked up afterwards, and a group whose newest message was the person's own names nobody on its own.
+        // Until the lookup answers, a person is called what the list held them as: the cache of the last session on a
+        // first read, the previous read after that. A name that comes back replaces it, so this cannot hide a change.
+        let known_names: HashMap<&str, &Member> = self
+            .items
+            .iter()
+            .flat_map(|chat| &chat.members)
+            .filter(|member| !member.name.is_empty())
+            .map(|member| (member.id.as_str(), member))
+            .collect();
+        for member in chats.iter_mut().flat_map(|chat| &mut chat.members) {
+            if member.name.is_empty()
+                && let Some(known) = known_names.get(member.id.as_str())
+            {
+                member.name.clone_from(&known.name);
+                member.not_in_directory |= known.not_in_directory;
             }
         }
         self.pending.retain(|p| !chats.iter().any(|c| c.id == p.id));
