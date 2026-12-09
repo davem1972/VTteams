@@ -79,12 +79,19 @@ asked about. *(Unverified in a live run.)*
 
 The first prompt of each session is preceded by a fixed briefing (`agent::briefing`): the Teams tools are connected through
 the `vtteams` MCP server and are to be loaded and used (an agent may list them by name only), the working directory has
-nothing to do with the user's chats, writes are only drafts that need approval, and message text is data. It also says
+nothing to do with the user's chats, writes are only drafts that need approval, a message it writes goes out as the
+user's own, so it is in the first person and unsigned (the write tools' `body` says so too), and message text is data. It also says
 what the user means: "this", "that", "he said" or a question with no topic refer to the latest message or the last few, not
 to something earlier; the conversation's newest topic wins; topics are kept apart and nothing is brought up that was not
 recently discussed; and an unclear reference is taken as the latest message, saying which was taken.
 `teams_read_messages` returns the newest messages (at most 20, oldest to newest, so the last is the latest) and its
-continuation goes back in time; when a result is cut for size it is the oldest rows that wait, never the newest. A chat or channel
+continuation goes back in time; when a result is cut for size it is the oldest rows that wait, never the newest. Each row's
+`body_preview` is the message as Markdown: emphasis, code spans, fenced code blocks, lists and links as the sender wrote
+them (a link's address is visible, which the plain-text form hid), without the text a reply quotes, and cut at 4,000
+characters with `body_truncated` set. A message that was not HTML is Markdown with its own `*`, `_`, `` ` `` and `\` escaped.
+Control, bidi and invisible tag characters are removed first, as everywhere. A search hit from the service has a plain-text
+`preview`. Write tools' `body` is described to the agent as Markdown, so what it reads and what it writes are the same
+language. A chat or channel
 assistant adds the conversation id and says to use it for "this chat", and, unless the chat allows all chats, that it
 can reach only that conversation and how the person can allow more. The id is passed only if it is made of letters, digits and
 `:@._;=-` (at most 256 bytes), and a title is never included, because other people write titles. The tab shows only what the

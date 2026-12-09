@@ -153,7 +153,7 @@ pub use model::{
 #[cfg(any(feature = "graph", feature = "teams"))]
 pub use record::ShapeRecorder;
 pub use store::{CredentialStore, FileStore, MemoryStore, create_private_dir};
-pub use text::{clean, html_to_plain, id_tag, preview_text};
+pub use text::{clean, html_to_plain, id_tag, preview_text, without_quotes};
 
 // Types from these crates appear in this crate's public API (`DateTime<Utc>` in the model, `RgbImage` from
 // `Backend::image`), so they are re-exported: depend on these paths and you always use the same versions we do.

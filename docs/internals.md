@@ -42,12 +42,22 @@ update it in the same change when the mechanism changes. Facts about the service
 - **Assistant approvals fail closed.** Teams write previews derive destinations from the exact outgoing HTML and show
   the message as a timeline message is drawn (the HTML converted back to Markdown, with underline, strike-through, colour
   and highlight; the preview is not passed through `inline_style::strip`, because `html_to_markdown` already removes any
-  marker the HTML carried); unverifiable targets cannot be approved, and links always require review even in session mode. Successful frames must
+  marker the HTML carried). The write tools' `body` schema says the body is Markdown (`BODY_DESCRIPTION`); an agent
+  that is not told writes plain text, and what it would have put in backticks reaches the preview as ordinary words.
+  Unverifiable targets cannot be approved, and links always require review even in session mode. Successful frames must
   show every preview row in a contiguous sequence for the current content and layout, as well as the current dialog,
   selection and required details; display coverage does not establish that a person read them. ACP permission requests
   show bounded operation details and option kinds; unknown, truncated or clipped details block Allow, not rejection or
   cancellation. The exception is `_meta` on the request or its tool call (the Claude adapter names the tool and its MCP
   server there): it is shown as `Metadata` and bounded like any detail, but does not block. On an option it still does. Keep the drawn plan, mouse hitboxes and keyboard selection tied to that successful frame.
+- **An assistant reads messages as Markdown.** `message_value` takes `body_preview` from
+  `convert::body_markdown_for_assistant`: `html_to_markdown` of the body without its `<blockquote>`s
+  (`teams_client::without_quotes`, the same cut `preview_text` made), or `plain_to_markdown` for a body that is not HTML,
+  then `inline_style::strip` and `clean`. A code block therefore stays one, which a plain-text read lost, and a link's
+  address is now visible to the agent. Those are the new exposure: a message can carry a link or a fence for the agent
+  to read, as it could always carry any text; the rules for message text as data, and approval of every write, are
+  unchanged. Local search still matches against `preview_text`, and a service hit's `preview` stays plain text. Not
+  verified: whether an agent that reads Markdown writes Markdown more often.
 - **A session approval covers only turns the person is part of.** `App::session_approval_withheld` names the cases
   where `assistant_confirm = session` must not skip the dialog: a session in `AgentHost::watching_turns` (its turn has
   called `teams_wait_for_messages`, set in `start_watch` even for a refused call and cleared at `PromptFinished`); one

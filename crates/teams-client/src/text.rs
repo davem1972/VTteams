@@ -102,7 +102,8 @@ pub fn preview_text(body: &str, html: bool) -> String {
 
 /// `html` without its `<blockquote>` elements and what is inside them (nested ones too). An opening tag that is never
 /// closed leaves the rest of the text out: it is all inside the quote.
-fn without_quotes(html: &str) -> String {
+#[must_use]
+pub fn without_quotes(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut depth = 0usize;
     let mut rest = html;

@@ -799,6 +799,20 @@ fn shorten(md: String) -> String {
     format!("{cut}\n\n*… message truncated*")
 }
 
+/// A message's body as Markdown for an assistant: emphasis, code spans, fenced blocks, lists and links kept as the
+/// sender wrote them, so a command quoted in a code block is still one. It has the reply quotes taken out (what was
+/// said, not what it answers), the style markers removed (they are ours and mean nothing to an assistant, and none may
+/// arrive from the network) and has been through `clean`, which drops control, bidi and invisible tag characters. No
+/// subject and no attachments: the tools give those as fields of their own.
+pub fn body_markdown_for_assistant(m: &Msg) -> String {
+    let md = if m.html {
+        html_to_markdown(&teams_client::without_quotes(&m.body), "")
+    } else {
+        plain_to_markdown(&m.body)
+    };
+    clean(&inline_style::strip(&md))
+}
+
 /// The whole Markdown of one message, however long: what copying it should give. Drawing uses `message_markdown`.
 pub fn message_markdown_in_full(m: &Msg, me_id: &str) -> String {
     if m.deleted {
