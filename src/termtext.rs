@@ -169,6 +169,78 @@ fn widen_table_delimiters(md: &str) -> String {
     out
 }
 
+/// Stands for the space of padding inside a table cell until the lines are drawn: termimad trims every space (and every
+/// other white space) from a cell, so a real one would not survive, but this counts as a character of the column's
+/// width. Plane 15 private use, like the other markers, so it is not a character anyone types.
+const CELL_PAD: char = '\u{F0005}';
+
+/// The cells of the table row `line` with [`CELL_PAD`] on each side of the ones that hold something, so a column has
+/// room between its text and the rules, as the Markdown source has. A pipe after a backslash is part of its cell.
+fn pad_row(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let (mut cell_start, mut escaped) = (0, false);
+    let flush = |out: &mut String, cell: &str| {
+        if cell.trim().is_empty() {
+            out.push_str(cell);
+        } else {
+            let lead = cell.len() - cell.trim_start().len();
+            let end = cell.trim_end().len();
+            out.push_str(&cell[..lead]);
+            out.push(CELL_PAD);
+            out.push_str(&cell[lead..end]);
+            out.push(CELL_PAD);
+            out.push_str(&cell[end..]);
+        }
+    };
+    for (at, c) in line.char_indices() {
+        if c == '|' && !escaped {
+            flush(&mut out, &line[cell_start..at]);
+            out.push('|');
+            cell_start = at + 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    flush(&mut out, &line[cell_start..]);
+    out
+}
+
+/// `md` with [`CELL_PAD`] around the text of every table cell. A table inside a quote is left alone, since its rows
+/// start with the quote's mark and not a cell; the delimiter row is not a row of cells.
+fn pad_table_cells(md: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    if !md.contains('|') {
+        return md.to_string();
+    }
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (event, range) in Parser::new_ext(md, Options::ENABLE_TABLES).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Table(_))) {
+            continue;
+        }
+        let table = &md[range.clone()];
+        if table.lines().any(|l| l.trim_start().starts_with('>')) {
+            continue;
+        }
+        let padded: String = table
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(i, line)| {
+                let text = line.trim_end_matches(['\r', '\n']);
+                if i == 1 {
+                    line.to_owned()
+                } else {
+                    format!("{}{}", pad_row(text), &line[text.len()..])
+                }
+            })
+            .collect();
+        edits.push((range, padded));
+    }
+    let mut out = md.to_string();
+    for (range, text) in edits.into_iter().rev() {
+        out.replace_range(range, &text);
+    }
+    out
+}
+
 /// Whether `next`, written after `line_so_far` (the text of its line up to it), would start a heading, a quote, a list
 /// item or a numbered one if it lost its backslash.
 fn starts_something(line_so_far: &str, next: char) -> bool {
@@ -188,9 +260,15 @@ pub fn render_markdown(md: &str, width: usize) -> Vec<Line<'static>> {
     // ourselves rather than print them, so always emit them.
     termimad::crossterm::style::force_color_output(true);
     let skin = skin();
-    let md = normalize_emphasis(&widen_table_delimiters(md));
+    let md = normalize_emphasis(&pad_table_cells(&widen_table_delimiters(md)));
     let text = FmtText::from(&skin, &md, Some(width.max(10)));
-    ansi_to_lines(&text.to_string())
+    let mut lines = ansi_to_lines(&text.to_string());
+    for span in lines.iter_mut().flat_map(|line| line.spans.iter_mut()) {
+        if span.content.contains(CELL_PAD) {
+            span.content = span.content.replace(CELL_PAD, " ").into();
+        }
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +641,46 @@ mod tests {
             widen_table_delimiters("| a | b |\n|:-|-:|\n| 1 | 2 |"),
             "| a | b |\n|:--|--:|\n| 1 | 2 |"
         );
+    }
+
+    fn drawn(md: &str, width: usize) -> Vec<String> {
+        render_markdown(md, width)
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_column_is_drawn_aligned_the_way_the_rule_row_says_with_room_around_its_text() {
+        let rows = drawn(
+            "| Name | Amount | Mid |\n|:--|--:|:-:|\n| a | 1,234,567 | xxxxxxxxx |\n| bbbb | 89 | y |",
+            60,
+        );
+        assert!(
+            rows[2].contains("│ a    │ 1,234,567 │ xxxxxxxxx │"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[3].contains("│ bbbb │        89 │     y     │"),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains(CELL_PAD)), "{rows:?}");
+    }
+
+    #[test]
+    fn a_cell_with_a_pipe_in_it_or_nothing_or_a_quote_around_the_table_is_padded_only_where_it_can_be()
+     {
+        // An escaped pipe stays inside its cell, and an empty cell stays empty.
+        let rows = drawn("| a \\| b | c |\n|---|---|\n| | d |", 60);
+        assert!(rows[0].contains("│ a | b │ c │"), "{rows:?}");
+        assert!(rows[2].contains("│       │ d │"), "{rows:?}");
+        // A table in a quote is drawn as it was.
+        let quoted = pad_table_cells("> | a | b |\n> |---|---|\n> | 1 | 2 |");
+        assert!(!quoted.contains(CELL_PAD), "{quoted}");
+        // Text that is not a table is not touched, and neither is a table's delimiter row.
+        assert_eq!(pad_table_cells("a | b"), "a | b");
+        let table = pad_table_cells("| a |\n|:-:|\n| b |");
+        assert_eq!(table.replace(CELL_PAD, "_"), "| _a_ |\n|:-:|\n| _b_ |");
     }
 
     /// A directory tree is box-drawing characters in a fence, and a message may use one in a sentence. Neither is a table

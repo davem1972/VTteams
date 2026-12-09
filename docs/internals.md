@@ -267,6 +267,17 @@ sign-in browser, which is the browser's own.
   than CommonMark): do not hand-craft `_..._` italics elsewhere. `Chat::title` never claims you are alone when people
   are merely unknown. The chat list's preview is introduced by `ui::preview_prefix`: "You: ", a group sender's first
   name, and nothing for a 1:1 chat, a cached list or an unknown sender (never a bare ": ").
+- **Tables.** Outgoing, pulldown-cmark writes a column's alignment as `style="text-align: ..."` on each cell. htmd
+  has no word for it and always writes a plain delimiter row, so `convert::mark_column_alignment` puts a plane-15
+  marker at the start of each aligned `<th>` (`text-align` style, else the `align` attribute) and
+  `apply_column_alignment` turns it into `---:`, `:-:` or `:--` under that header and removes every marker, wherever
+  it ended up. The markers are stripped from incoming HTML first, so a message cannot plant one, though a numeric
+  reference that decodes to one still gets through to align a column (which the sender could do with a style). Only
+  the header row decides, and a table inside a quote loses its alignment. termimad draws the body cells by
+  the delimiter row but always centres a header cell, and trims every space from a cell, so
+  `termtext::pad_table_cells` puts a plane-15 `CELL_PAD` on each side of a non-empty cell (not in a quoted table) and
+  `render_markdown` turns it into a space once the layout is done. Whether Teams keeps `text-align` on a table it stores is not
+  verified: a table that comes back without it is shown left-aligned.
 - **Mentions.** `Msg.mentions` and `Msg::mentions_me` come from the service's structured data, never from text. A
   mention of you is drawn bold red (`theme::MENTION_ME`), anyone else's link blue, per `<at>` tag; a message mentioning
   you gets an `@` badge. Graph's `<at id>` is not comparable to a real id, so a Graph mention is always the "someone

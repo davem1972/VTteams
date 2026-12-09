@@ -534,6 +534,13 @@ have `Enter` add a line and `Shift-Enter`/`Ctrl-Enter`/`Ctrl-s` send, set `enter
 `VTTEAMS_ENTER`). `Ctrl-v` is usually your terminal's own paste (which vtteams
 receives as pasted text); the key itself is handled when the terminal passes it on.
 
+## Tables
+
+A Markdown table keeps the alignment of its columns: `---:` right-aligns a column, `:-:` centres it and `:--` aligns it
+left, in the cells and when the message is sent and read back. A column header is always drawn centred. Each cell has a space of padding on both sides, as in the Markdown source. The alignment
+is read from the header cells' `text-align` style or `align` attribute, so a table that Teams stores without them comes
+back left-aligned. A table inside a quote is not aligned.
+
 ## Links
 
 A footnote shows the whole address, wrapped over as many rows as it needs, and clicking any of its rows opens all of it. Links are also marked as terminal hyperlinks (OSC 8), so Ctrl-click in Windows Terminal, iTerm2, kitty, WezTerm or a VTE terminal opens the whole address, even from a label a sender's client shortened with "…" (`hyperlinks = "off"` if your terminal prints them as stray characters).

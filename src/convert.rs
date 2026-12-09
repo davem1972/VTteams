@@ -254,6 +254,166 @@ fn normalize_tables(html: &str) -> String {
     out
 }
 
+/// Private-use characters (like the mention markers, plane 15, so never in remote text) that carry a header cell's
+/// alignment through the converter, which has no word for it, to [`apply_column_alignment`].
+const ALIGN_LEFT: char = '\u{F0002}';
+const ALIGN_CENTER: char = '\u{F0003}';
+const ALIGN_RIGHT: char = '\u{F0004}';
+const ALIGN_MARKERS: [char; 3] = [ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT];
+
+/// The word after `key` and `sep` in the lower-case start tag `tag` (`text-align: right` gives `right`).
+fn word_after<'a>(tag: &'a str, key: &str, sep: char) -> Option<&'a str> {
+    let at = tag.find(key)?;
+    let rest = tag[at + key.len()..]
+        .trim_start()
+        .strip_prefix(sep)?
+        .trim_start()
+        .trim_start_matches(['"', '\'']);
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The marker for the alignment a header cell's lower-case start tag asks for: its `text-align` style, else its
+/// `align` attribute.
+fn cell_alignment(tag: &str) -> Option<char> {
+    let word = word_after(tag, "text-align", ':').or_else(|| {
+        tag.find(" align")
+            .and_then(|at| word_after(&tag[at + 1..], "align", '='))
+    })?;
+    match word {
+        "left" => Some(ALIGN_LEFT),
+        "center" => Some(ALIGN_CENTER),
+        "right" => Some(ALIGN_RIGHT),
+        _ => None,
+    }
+}
+
+/// Puts a marker at the start of each header cell that is aligned, for [`apply_column_alignment`]. Markdown keeps a
+/// column's alignment in the delimiter row, which the converter writes as plain dashes, and a header cell is the one
+/// place it can be carried on the way there.
+fn mark_column_alignment(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let (mut copied, mut from) = (0, 0);
+    while let Some(start) = lower[from..].find("<th").map(|i| from + i) {
+        from = start + "<th".len();
+        if !tag_at(&lower, start, "th") {
+            continue;
+        }
+        let Some(end) = lower[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        if let Some(marker) = cell_alignment(&lower[start..end]) {
+            out.push_str(&html[copied..end]);
+            out.push(marker);
+            copied = end;
+        }
+        from = end;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// The cells of a Markdown table row, each with its surrounding spaces, split at the pipes that are not escaped.
+fn row_cells(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let mut cells = Vec::new();
+    let (mut from, mut escaped) = (0, false);
+    for (at, c) in line.char_indices() {
+        if c == '|' && !escaped {
+            cells.push(&line[from..at]);
+            from = at + 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    cells.push(&line[from..]);
+    // A row starts and ends with a pipe, which leaves an empty piece outside each.
+    if cells.first().is_some_and(|c| c.trim().is_empty()) {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|c| c.trim().is_empty()) {
+        cells.pop();
+    }
+    cells
+}
+
+/// Whether `line` is a table's delimiter row (`| --- | :-: |`).
+fn is_delimiter_row(line: &str) -> bool {
+    let cells = row_cells(line);
+    line.trim_start().starts_with('|')
+        && !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = c.trim();
+            c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':'))
+        })
+}
+
+/// Writes the alignment [`mark_column_alignment`] carried into the delimiter row under each marked header (`---:` for
+/// right, `:-:` for centre, `:--` for left), and removes every marker, wherever it ended up. A header's cell keeps the
+/// width it was padded to.
+fn apply_column_alignment(md: &str) -> String {
+    if !md.contains(ALIGN_MARKERS) {
+        return md.to_owned();
+    }
+    let lines: Vec<&str> = md.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let header = row_cells(lines[i]);
+        let rule = lines.get(i + 1).copied().unwrap_or("");
+        if lines[i].contains(ALIGN_MARKERS)
+            && is_delimiter_row(rule)
+            && header.len() == row_cells(rule).len()
+        {
+            let indent = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+            let mut head = String::from(indent);
+            let mut rule_row = String::from(indent);
+            for (cell, rule_cell) in header.iter().zip(row_cells(rule)) {
+                let marker = cell.chars().find(|c| ALIGN_MARKERS.contains(c));
+                head.push('|');
+                head.push_str(&cell.replace(ALIGN_MARKERS, ""));
+                if marker.is_some() {
+                    // The marker took a column of the padding; give it back.
+                    head.push(' ');
+                }
+                let core = rule_cell.trim();
+                let lead = &rule_cell[..rule_cell.len() - rule_cell.trim_start().len()];
+                let trail = &rule_cell[rule_cell.trim_end().len()..];
+                let mut dashes: Vec<char> = "-".repeat(core.len().max(3)).chars().collect();
+                let last = dashes.len() - 1;
+                match marker {
+                    Some(ALIGN_RIGHT) => dashes[last] = ':',
+                    Some(ALIGN_CENTER) => {
+                        dashes[0] = ':';
+                        dashes[last] = ':';
+                    }
+                    Some(_) => dashes[0] = ':',
+                    None => {}
+                }
+                rule_row.push('|');
+                rule_row.push_str(lead);
+                if marker.is_some() {
+                    rule_row.extend(dashes);
+                } else {
+                    rule_row.push_str(core);
+                }
+                rule_row.push_str(trail);
+            }
+            head.push('|');
+            rule_row.push('|');
+            out.push(head);
+            out.push(rule_row);
+            i += 2;
+        } else {
+            out.push(lines[i].to_owned());
+            i += 1;
+        }
+    }
+    out.join("\n").replace(ALIGN_MARKERS, "")
+}
+
 fn normalize_bare_code(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -505,13 +665,14 @@ fn has_more_elements_than(html: &str, max: usize) -> bool {
 /// the checks above still cannot take the interface down.
 pub fn html_to_markdown(html: &str, me_id: &str) -> String {
     // Our own markers are added below; none may arrive from the network.
-    let html = &inline_style::strip(&inline_style::strip_references(html));
+    let html =
+        &inline_style::strip(&inline_style::strip_references(html)).replace(ALIGN_MARKERS, "");
     if nests_too_deeply(html) || has_more_elements_than(html, MAX_HTML_ELEMENTS) {
         return tidy(&html_to_plain(html));
     }
-    let html = normalize_bare_code(&normalize_pre(&normalize_codeblocks(&normalize_tables(
-        html,
-    ))));
+    let html = normalize_bare_code(&normalize_pre(&normalize_codeblocks(
+        &mark_column_alignment(&normalize_tables(html)),
+    )));
     let converted = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("vtteams-convert".into())
@@ -537,7 +698,7 @@ pub fn html_to_markdown(html: &str, me_id: &str) -> String {
             html_to_plain(&html)
         }
     };
-    tidy(&md)
+    tidy(&apply_column_alignment(&md))
 }
 
 /// Link and image destinations in generated outgoing HTML. The HTML5 parser supplies exactly the attribute values the
@@ -1655,6 +1816,84 @@ mod tests {
         );
     }
 
+    fn table_with(header_cells: &str) -> String {
+        format!(
+            "<table><thead><tr>{header_cells}</tr></thead><tbody><tr><td>a</td><td>1</td><td>2</td></tr></tbody></table>"
+        )
+    }
+
+    #[test]
+    fn a_tables_column_alignment_survives_a_message_going_out_and_coming_back() {
+        let md = "| Category | Amount | Mid | Plain |\n|:--|--:|:-:|---|\n| **Total** | **1,234** | x | y |\n";
+        let (html, _) = markdown_to_html(md, &[], "me", CodeBlockStyle::default());
+        let back = html_to_markdown(&html, "me");
+        let rule = back.lines().nth(1).unwrap();
+        let cells: Vec<&str> = rule.trim_matches('|').split('|').map(str::trim).collect();
+        assert!(
+            cells[0].starts_with(':') && cells[0].ends_with('-'),
+            "{back}"
+        );
+        assert!(
+            cells[1].starts_with('-') && cells[1].ends_with(':'),
+            "{back}"
+        );
+        assert!(
+            cells[2].starts_with(':') && cells[2].ends_with(':'),
+            "{back}"
+        );
+        assert!(!cells[3].contains(':'), "{back}");
+        assert!(
+            back.contains("**1,234**") && back.contains("**Total**"),
+            "{back}"
+        );
+        assert!(!back.contains(ALIGN_MARKERS), "{back}");
+        // The header row is as wide as the rows under it.
+        let widths: Vec<usize> = back.lines().map(|l| l.chars().count()).collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{back}");
+    }
+
+    #[test]
+    fn a_header_cell_asks_for_its_alignment_by_style_or_attribute() {
+        let html = table_with(
+            "<th align=\"right\">A</th><th style=\"color: red; TEXT-ALIGN:center\">B</th><th>C</th>",
+        );
+        let md = html_to_markdown(&html, "me");
+        let rule: Vec<&str> = md
+            .lines()
+            .nth(1)
+            .unwrap()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert!(rule[0].ends_with(':') && !rule[0].starts_with(':'), "{md}");
+        assert!(rule[1].starts_with(':') && rule[1].ends_with(':'), "{md}");
+        assert!(!rule[2].contains(':'), "{md}");
+        // A table that says nothing about alignment is written as before.
+        let plain = html_to_markdown(&table_with("<th>A</th><th>B</th><th>C</th>"), "me");
+        assert!(!plain.contains(':'), "{plain}");
+    }
+
+    #[test]
+    fn an_aligned_cell_that_is_not_in_the_header_row_leaves_nothing_behind() {
+        let html = "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>\
+                    <tr><th align=\"right\">r</th><td>1</td></tr></tbody></table>\
+                    <blockquote><table><thead><tr><th align=\"right\">q</th></tr></thead>\
+                    <tbody><tr><td>1</td></tr></tbody></table></blockquote>";
+        let md = html_to_markdown(html, "me");
+        assert!(!md.contains(ALIGN_MARKERS), "{md}");
+        assert!(md.contains('q'), "{md}");
+    }
+
+    #[test]
+    fn alignment_markers_in_a_message_are_not_a_way_to_align_a_column() {
+        let html = table_with(&format!(
+            "<th>A{ALIGN_RIGHT}</th><th>{ALIGN_CENTER}B</th><th>C</th>"
+        ));
+        let md = html_to_markdown(&html, "me");
+        assert!(!md.contains(ALIGN_MARKERS), "{md}");
+        assert!(!md.contains(':'), "{md}");
+    }
     #[test]
     fn mention_markers_are_disjoint_from_inline_style_markers() {
         assert!(!inline_style::is_marker(MENTION_OPEN));
