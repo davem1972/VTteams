@@ -15,8 +15,8 @@ license = "MIT"
 chrono = "0.4.45"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 log = "0.4.34"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 url = "2.5.8"
 
 [workspace.lints.rust]
@@ -50,7 +50,7 @@ acp-probe = []
 
 [dependencies]
 teams-client = { path = "crates/teams-client" }
-interprocess = { version = "=2.4.10", default-features = false }
+interprocess = { version = "=2.4.11", default-features = false }
 
 # `image-data` reads a picture on the clipboard (a screenshot) to attach to an assistant prompt; files copied in a file
 # manager come without it.
@@ -59,7 +59,7 @@ chrono.workspace = true
 # Sealing the stored sign-in and the start-up cache (src/vault.rs). XChaCha20-Poly1305 with a random 192-bit nonce for
 # each write; `zeroize` wipes the key when it is dropped. No default features: nothing else of the crate is used.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
-htmd = "0.6.1"
+htmd = "0.7.0"
 image.workspace = true
 # The operating system's credential store holds the one key that seals everything else (src/vault.rs). `keyring-core`
 # is the interface; each platform's store is its own crate, so a build links only its own (below).
@@ -73,10 +73,10 @@ syntect = { version = "5.2", default-features = false, features = ["default-synt
 termimad = "0.35.5"
 # Settings are only read, never written, so the writer half is left out.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"] }
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2"
 url.workspace = true
-webbrowser = "1.2.5"
+webbrowser = "1.2.8"
 zeroize = "1.9"
 
 # The tree-sitter based ObjectScript highlighter, pinned to one tagged release.
@@ -108,7 +108,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
-agent-client-protocol = { version = "=5.6.1", features = ["process"] }
+agent-client-protocol = { version = "=5.7.0", features = ["process"] }
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 

@@ -43,7 +43,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # than just harvesting root certs the way plain `rustls-native-certs`/bundled `webpki-roots` would), while removing
 # the OpenSSL build dependency `native-tls` needed on Linux and fitting `#![forbid(unsafe_code)]` far better than a
 # C library does.
-ureq = { version = "3.5.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json", "gzip"], optional = true }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json", "gzip"], optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -63,6 +63,8 @@ pub struct TranscriptKey {
     pub unread_marker: Option<chrono::DateTime<chrono::Utc>>,
     /// The chat's people the directory no longer lists, whose names are drawn dim and in italics: a change redraws.
     pub unlisted: std::collections::BTreeSet<String>,
+    /// The signed-in person's id. Own messages and @ badges depend on it, so another account must not reuse these lines.
+    pub me: String,
 }
 
 pub struct CacheEntry {
@@ -499,11 +501,19 @@ fn render_message(
 /// (which depends on a message other than `m`: the post's sender and text). The per-message render cache is keyed by it,
 /// so a change to any of those redraws the message. Equal messages have equal keys within one run; the value is never stored.
 /// `reactor_display` is the formatted display text for each reaction's reactors, so a name arriving later changes the key.
-fn message_key(m: &Msg, reply: Option<&str>, reactor_display: &[String], unlisted: bool) -> u64 {
+/// `me_id` is the signed-in person: "You", the @ badge and the reply line's "you" all depend on it.
+fn message_key(
+    m: &Msg,
+    reply: Option<&str>,
+    reactor_display: &[String],
+    unlisted: bool,
+    me_id: &str,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     reply.hash(&mut h);
     unlisted.hash(&mut h);
+    me_id.hash(&mut h);
     m.root_id.hash(&mut h);
     m.id.hash(&mut h);
     m.created.timestamp_millis().hash(&mut h);
@@ -697,7 +707,7 @@ pub fn build_with_overlay(
             .from_id
             .as_ref()
             .is_some_and(|id| key.unlisted.contains(id));
-        let ck = message_key(m, note.as_deref(), &reactor_display, unlisted);
+        let ck = message_key(m, note.as_deref(), &reactor_display, unlisted, me_id);
         let reuse = cache.get(&m.id).filter(|e| {
             e.key == ck
                 && e.width == key.width
@@ -817,6 +827,7 @@ mod tests {
             day: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
             unread_marker: None,
             unlisted: Default::default(),
+            me: "me".into(),
         }
     }
 
@@ -1403,10 +1414,10 @@ mod tests {
     fn the_cache_key_changes_with_everything_that_is_drawn() {
         use teams_client::Reaction;
         let base = msg("1", "ada", 1, "<p>hello</p>");
-        let key = message_key(&base, None, &[], false);
+        let key = message_key(&base, None, &[], false, "me");
         assert_eq!(
             key,
-            message_key(&base.clone(), None, &[], false),
+            message_key(&base.clone(), None, &[], false, "me"),
             "equal messages have equal keys"
         );
         let mut m = base.clone();
@@ -1416,11 +1427,11 @@ mod tests {
             users: vec![],
             names: vec![],
         }];
-        let one = message_key(&m, None, &[String::new()], false);
+        let one = message_key(&m, None, &[String::new()], false, "me");
         assert_ne!(one, key, "a first reaction");
         m.reactions[0].count = 2;
         assert_ne!(
-            message_key(&m, None, &[String::new()], false),
+            message_key(&m, None, &[String::new()], false, "me"),
             one,
             "the same reaction from a second person"
         );
@@ -1435,17 +1446,46 @@ mod tests {
         ] {
             let mut changed = base.clone();
             change(&mut changed);
-            assert_ne!(message_key(&changed, None, &[], false), key);
+            assert_ne!(message_key(&changed, None, &[], false, "me"), key);
         }
         // What the reply line says depends on another message (the post): it is part of the key.
         assert_ne!(
-            message_key(&base, Some("↳ reply to Ada: hi"), &[], false),
+            message_key(&base, Some("↳ reply to Ada: hi"), &[], false, "me"),
             key
         );
         assert_ne!(
-            message_key(&base, Some("↳ reply to Ada: hi"), &[], false),
-            message_key(&base, Some("↳ reply to Ada: hello"), &[], false)
+            message_key(&base, Some("↳ reply to Ada: hi"), &[], false, "me"),
+            message_key(&base, Some("↳ reply to Ada: hello"), &[], false, "me")
         );
+        assert_ne!(
+            message_key(&base, None, &[], false, "me"),
+            message_key(&base, None, &[], false, "someone-else"),
+            "another signed-in account redraws own messages and badges"
+        );
+    }
+
+    #[test]
+    fn a_cached_message_is_not_reused_for_another_signed_in_account() {
+        let msgs = vec![msg("1", "ada", 1, "<p>hello</p>")];
+        let imgs = ImageStore::default();
+        let mut cache = Cache::new();
+        let ctx = ctx(&imgs, &|_| false);
+        let mut mine = key(40);
+        mine.me = "ada".into();
+        let mine_lines = build(&msgs, "ada", None, mine, &ctx, &mut cache, &HashMap::new());
+        assert!(
+            mine_lines
+                .lines
+                .iter()
+                .any(|line| text(line).contains("You")),
+            "the sender is the signed-in person"
+        );
+        let mut other = key(40);
+        other.me = "bob".into();
+        let other_lines = build(&msgs, "bob", None, other, &ctx, &mut cache, &HashMap::new());
+        let drawn: String = other_lines.lines.iter().map(text).collect();
+        assert!(drawn.contains("ada"), "{drawn}");
+        assert!(!drawn.contains("You"), "{drawn}");
     }
 
     fn reply(id: &str, who: &str, mins_ago: i64, post: &str, html: &str) -> Msg {

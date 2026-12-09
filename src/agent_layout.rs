@@ -167,7 +167,7 @@ pub fn overlay_key(
             row.turn,
             row.kind,
             status,
-            row.text.len(),
+            &row.text,
             time_of(row.turn, row.kind),
         )
             .hash(&mut hasher);
@@ -465,6 +465,21 @@ mod tests {
         rows[1].text.push_str(" two");
         let grown = overlay_key(&rows, &none, 0);
         assert_ne!(base, grown, "a reply that grows");
+        let mut same_length = rows.clone();
+        same_length[1].text = "xyz".into();
+        assert_ne!(
+            overlay_key(&same_length, &none, 0),
+            overlay_key(
+                &[row(RowKind::User, "q"), row(RowKind::Assistant, "one")],
+                &none,
+                0
+            ),
+            "a reply of the same length and a different text"
+        );
+        assert_eq!(
+            same_length[1].text.len(),
+            row(RowKind::Assistant, "one").text.len()
+        );
         assert_ne!(
             grown,
             overlay_key(&rows, &|_, _| Some(Utc::now()), 0),

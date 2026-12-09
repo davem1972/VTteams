@@ -412,6 +412,58 @@ fn encoding_happens_on_a_worker_after_the_frame_and_block_art_shows_until_then()
 }
 
 #[test]
+fn an_older_encode_does_not_fill_a_picture_that_was_queued_again() {
+    use crate::gfx::encode::Encoded;
+    let mut app = picture_app(ImageChoice::Protocol(Protocol::Sixel), Some(CELL));
+    let mut screen = Screen::new(140, 60);
+    for _ in 0..60 {
+        screen.frame(&mut app);
+        app.on_tick();
+        if app
+            .images
+            .store()
+            .map
+            .values()
+            .any(|s| matches!(s, ImgState::Ready(_)))
+        {
+            break;
+        }
+    }
+    app.on_tick();
+    screen.frame(&mut app);
+    assert_eq!(app.queued_encodings(), 1, "asked for");
+    app.on_tick();
+    let (key, generation) = app
+        .running_encode()
+        .expect("the first encoding is in flight");
+    app.forget_encodings(&key.0);
+    screen.frame(&mut app);
+    app.dispatch_encodes();
+    let (_, again) = app
+        .running_encode()
+        .expect("the same picture was queued again");
+    assert_ne!(generation, again);
+    let stale = Arc::new(Encoded {
+        id: 9_999,
+        protocol: Protocol::Sixel,
+        size: (1, 1),
+        stream: vec![1],
+        layout: None,
+    });
+    app.on_encoded(key, generation, Ok(stale));
+    assert!(
+        !app.ready_encode_ids().contains(&9_999),
+        "the older result does not fill the newer slot"
+    );
+    app.on_tick();
+    assert!(!app.ready_encode_ids().contains(&9_999));
+    assert!(
+        !app.ready_encode_ids().is_empty(),
+        "the newer encoding is kept"
+    );
+}
+
+#[test]
 fn encoding_on_a_thread_of_its_own_reaches_the_screen_with_real_workers_too() {
     // The same, with the real pool and real threads: the encoding does not queue behind backend calls, and its answer
     // is drawn without anything else happening (no key, no event).

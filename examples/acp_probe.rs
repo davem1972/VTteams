@@ -589,7 +589,7 @@ fn run() -> Result<(), ()> {
     let summary = ProbeSummary {
         provider: cli.provider.clone(),
         provider_auth_path: auth_path.clone(),
-        acp_sdk: "agent-client-protocol 5.6.1",
+        acp_sdk: "agent-client-protocol 5.7.0",
         acp_protocol: "ACP v1",
         negotiated_protocol_version: core.negotiated_protocol_version,
         advertised_agent_capabilities: core.advertised_agent_capabilities,

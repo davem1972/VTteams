@@ -14,7 +14,7 @@
 //!
 //! The crate never decides where credentials live, takes settings from the environment, or prints anything (finding a browser for the Teams sign-in looks at `PATH` and the standard install folders): the application hands
 //! each backend a [`CredentialStore`] ([`FileStore`], [`MemoryStore`], or its own) and receives failures as typed
-//! [`Error`]s. Text from the network is sanitised of terminal control characters before it reaches the caller.
+//! [`Error`]s. Text from the network is sanitised of terminal control characters and line separators before it reaches the caller.
 //!
 //! # Cargo features
 //!

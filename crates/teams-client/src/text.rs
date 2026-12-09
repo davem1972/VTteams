@@ -1,10 +1,11 @@
 //! Plain-text helpers for text that arrives from the network.
 
 /// Strip characters that must never reach a terminal from remote text: C0/C1 controls (so no escape sequences,
-/// OSC-52 clipboard writes, ...) other than newline and tab, bidi overrides and marks (including the Arabic letter
-/// mark, U+061C) that can disguise text, and the invisible tag characters (U+E0000 to U+E007F), which spell ASCII that
-/// no reader sees but an assistant fed the chat would act on. (A flag of a region written with tags loses them and
-/// shows as the plain black flag.)
+/// OSC-52 clipboard writes, ...) other than newline and tab, Unicode line and paragraph separators (U+2028, U+2029),
+/// which are not controls but start a new row, bidi overrides and marks (including the Arabic letter mark, U+061C)
+/// that can disguise text, and the invisible tag characters (U+E0000 to U+E007F), which spell ASCII that no reader
+/// sees but an assistant fed the chat would act on. (A flag of a region written with tags loses them and shows as
+/// the plain black flag.) Line separators are dropped, not turned into newlines.
 #[must_use]
 pub fn clean(s: &str) -> String {
     s.chars()
@@ -12,7 +13,8 @@ pub fn clean(s: &str) -> String {
             if c == '\n' || c == '\t' {
                 return true;
             }
-            !(c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}'))
+            !(c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}'))
         })
         .collect()
 }
@@ -269,6 +271,7 @@ mod tests {
         );
         // The Arabic letter mark is a bidi control too, and invisible.
         assert_eq!(clean("ab\u{061C}c"), "abc");
+        assert_eq!(clean("a\u{2028}b\u{2029}c"), "abc");
     }
 
     /// Tag characters (U+E0000 to U+E007F) draw nothing, yet each stands for an ASCII letter, so a message can carry text
@@ -311,7 +314,7 @@ mod tests {
             let cleaned = clean(&s);
             let bad = |c: char| {
                 (c.is_control() && c != '\n' && c != '\t')
-                    || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}')
+                    || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}')
             };
             prop_assert!(!cleaned.chars().any(bad));
             prop_assert_eq!(clean(&cleaned), cleaned);

@@ -5837,6 +5837,27 @@ fn a_label_that_reads_as_a_different_address_is_not_made_a_link_but_its_entry_is
 }
 
 #[test]
+fn a_shortened_label_cut_inside_another_host_is_not_made_a_link() {
+    let dest = "https://login.microsoft.com.attacker.example/phish";
+    let (mut app, _) = app_showing(&format!(
+        r#"<p><a href="{dest}">https://login.microsoft.com…</a></p>"#
+    ));
+    app.hyperlinks = true;
+    crate::ui::render_to_string(&mut app, 100, 40);
+    let (_, links) = frame_links(&mut app, 100, 40);
+    assert!(
+        !links
+            .iter()
+            .any(|(_, _, text)| text.contains("login.microsoft.com…")),
+        "the shortened label must not open the other host: {links:?}"
+    );
+    assert!(
+        links.iter().any(|(_, url, _)| url == dest),
+        "the footnote still shows the real address: {links:?}"
+    );
+}
+
+#[test]
 fn nothing_is_marked_while_a_popup_is_open_over_the_conversation() {
     let (mut app, _) = app_showing(r#"<p><a href="https://e.example/doc">the doc</a></p>"#);
     app.hyperlinks = true;
@@ -11036,6 +11057,7 @@ fn unread_marker_is_part_of_transcript_key() {
         day: chrono::Utc::now().date_naive(),
         unread_marker: Some(Utc::now() - chrono::Duration::hours(1)),
         unlisted: Default::default(),
+        me: "me".into(),
     };
     let key2 = TranscriptKey {
         unread_marker: None,
@@ -11044,6 +11066,14 @@ fn unread_marker_is_part_of_transcript_key() {
     assert_ne!(
         key1, key2,
         "transcript key must differ when unread marker changes"
+    );
+    let key3 = TranscriptKey {
+        me: "someone-else".into(),
+        ..key1.clone()
+    };
+    assert_ne!(
+        key1, key3,
+        "transcript key must differ for another signed-in account"
     );
 }
 

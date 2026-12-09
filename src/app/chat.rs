@@ -538,6 +538,7 @@ impl ChatState {
             spinner,
             day: chrono::Local::now().date_naive(),
             unread_marker: self.unread_marker,
+            me: me.to_string(),
         };
         if self.transcript.key.as_ref() != Some(&key) || self.overlay_key != overlay.key {
             self.overlay_key = overlay.key;

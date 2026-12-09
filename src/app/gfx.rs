@@ -62,8 +62,12 @@ enum Slot {
     Queued {
         image: Arc<RgbImage>,
         id: u64,
+        /// Which request this is. A result is kept only when the slot is still this request.
+        generation: u64,
     },
-    Running,
+    Running {
+        generation: u64,
+    },
     Ready {
         image: Arc<Encoded>,
         used: u64,
@@ -83,6 +87,9 @@ pub struct Gfx {
     /// What to draw this frame, decided by [`App::plan_graphics`].
     plan: Vec<Placement>,
     next_id: u64,
+    /// Bumped for every encoding that is queued. Not part of [`EncodeKey`]: a ready picture is looked up by the URL,
+    /// protocol and size, and a new generation would miss it on the next frame.
+    next_generation: u64,
     running: usize,
     /// When each picture was decoded, by URL (bounded).
     decoded: HashMap<String, Instant>,
@@ -102,6 +109,7 @@ impl Default for Gfx {
             cache: HashMap::new(),
             plan: Vec::new(),
             next_id: 0,
+            next_generation: 0,
             running: 0,
             decoded: HashMap::new(),
             marks: HashMap::new(),
@@ -354,9 +362,21 @@ impl App {
                 None => {
                     self.gfx.next_id += 1;
                     let id = self.gfx.next_id;
+                    self.gfx.next_generation = self.gfx.next_generation.wrapping_add(1);
+                    if self.gfx.next_generation == 0 {
+                        self.gfx.next_generation = 1;
+                    }
+                    let generation = self.gfx.next_generation;
                     let (protocol, w, h) = (key.1, key.2, key.3);
                     let url = key.0.clone();
-                    self.gfx.cache.insert(key, Slot::Queued { image, id });
+                    self.gfx.cache.insert(
+                        key,
+                        Slot::Queued {
+                            image,
+                            id,
+                            generation,
+                        },
+                    );
                     self.gfx.start_marks(id, &url);
                     self.gfx.mark(
                         id,
@@ -434,11 +454,17 @@ impl App {
             if self.gfx.running >= MAX_ENCODES_AT_ONCE {
                 break;
             }
-            let Some(Slot::Queued { image, id }) =
-                self.gfx.cache.insert(key.clone(), Slot::Running)
+            let Some(Slot::Queued {
+                image,
+                id,
+                generation,
+            }) = self.gfx.cache.remove(&key)
             else {
                 continue;
             };
+            self.gfx
+                .cache
+                .insert(key.clone(), Slot::Running { generation });
             self.gfx.running += 1;
             let (_, protocol, w, h) = key.clone();
             self.gfx.mark(id, "handed to a worker");
@@ -467,18 +493,28 @@ impl App {
                         Arc::new(e)
                     })
                     .map_err(|e| e.to_string());
-                Ev::Encoded { key, result }
+                Ev::Encoded {
+                    key,
+                    generation,
+                    result,
+                }
             });
         }
     }
 
-    pub(super) fn on_encoded(&mut self, key: EncodeKey, result: Result<Arc<Encoded>, String>) {
+    pub(super) fn on_encoded(
+        &mut self,
+        key: EncodeKey,
+        generation: u64,
+        result: Result<Arc<Encoded>, String>,
+    ) {
         self.gfx.running = self.gfx.running.saturating_sub(1);
-        // The picture may have been replaced or evicted while it was being encoded.
+        // The picture may have been replaced or evicted while it was being encoded. A result for an older request
+        // (the same URL and size, queued again after the bytes changed) must not fill the newer slot.
         let Some(slot) = self.gfx.cache.get_mut(&key) else {
             return;
         };
-        if !matches!(slot, Slot::Running) {
+        if !matches!(slot, Slot::Running { generation: current } if *current == generation) {
             return;
         }
         let done = result.as_ref().ok().map(|e| e.id);
@@ -501,6 +537,28 @@ impl App {
     #[cfg(test)]
     pub(super) fn timelines(&self) -> usize {
         self.gfx.marks.len()
+    }
+
+    /// The encoding in flight, and which request it is (for tests).
+    #[cfg(test)]
+    pub(super) fn running_encode(&self) -> Option<(EncodeKey, u64)> {
+        self.gfx.cache.iter().find_map(|(key, slot)| match slot {
+            Slot::Running { generation } => Some((key.clone(), *generation)),
+            _ => None,
+        })
+    }
+
+    /// Ids of pictures whose encoding is ready to draw (for tests).
+    #[cfg(test)]
+    pub(super) fn ready_encode_ids(&self) -> Vec<u64> {
+        self.gfx
+            .cache
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Ready { image, .. } => Some(image.id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Encodings asked for and not started (for tests).

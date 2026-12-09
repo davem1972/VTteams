@@ -500,9 +500,9 @@ fn one_line(text: &str) -> String {
 }
 
 fn clean_text(text: &str) -> String {
-    teams_client::clean(text)
-        .replace('\t', "    ")
-        .replace(['\u{2028}', '\u{2029}'], "\n")
+    // `clean` drops line separators. Map them to newlines first so a break in assistant text stays a break.
+    let breaks = text.replace(['\u{2028}', '\u{2029}'], "\n");
+    teams_client::clean(&breaks).replace('\t', "    ")
 }
 
 fn clean_text_limited(text: &str) -> String {
@@ -953,8 +953,8 @@ mod tests {
     #[test]
     fn transcript_text_is_cleaned_before_storage() {
         let mut transcript = Transcript::default();
-        transcript.begin_turn("hello\u{1b}[31m\tworld\u{202e}");
-        assert_eq!(transcript.rows()[0].text, "hello[31m    world");
+        transcript.begin_turn("hello\u{1b}[31m\tworld\u{202e}\u{2028}next");
+        assert_eq!(transcript.rows()[0].text, "hello[31m    world\nnext");
     }
 
     #[test]

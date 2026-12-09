@@ -123,6 +123,9 @@ pub(super) fn remember(threads: &mut HashMap<String, Thread>, chat_id: &str, thr
 /// The conversation list as last read, kept current by following the service's `syncState` links.
 pub(super) struct ChatIndex {
     conversations: HashMap<String, Value>,
+    /// When each conversation was last written, so a list past [`super::MAX_CHATS`] drops the quietest.
+    touched: HashMap<String, u64>,
+    next_touch: u64,
     /// The link to follow for the next change; `None` when the service gave none (then every read is a full one).
     pub(super) sync: Option<String>,
     read_at: Instant,
@@ -143,6 +146,8 @@ impl ChatIndex {
             .map(String::from);
         let mut index = Self {
             conversations: HashMap::new(),
+            touched: HashMap::new(),
+            next_touch: 0,
             sync: chain.or(own),
             read_at: Instant::now(),
         };
@@ -179,7 +184,36 @@ impl ChatIndex {
             {
                 entry["lastMessage"] = known["lastMessage"].clone();
             }
+            self.next_touch = self.next_touch.saturating_add(1);
+            let stamp = self.next_touch;
+            self.touched.insert(id.to_string(), stamp);
             self.conversations.insert(id.to_string(), entry);
+        }
+        self.evict();
+    }
+
+    /// Keep at most [`super::MAX_CHATS`], the same bound as a full list read. The least recently updated go, and come
+    /// back on the next full read (a feed that only names new ids would otherwise grow without a limit).
+    fn evict(&mut self) {
+        let before = self.conversations.len();
+        while self.conversations.len() > super::MAX_CHATS {
+            let oldest = self
+                .touched
+                .iter()
+                .min_by_key(|(_, stamp)| *stamp)
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.conversations.remove(&oldest);
+            self.touched.remove(&oldest);
+        }
+        let dropped = before.saturating_sub(self.conversations.len());
+        if dropped > 0 {
+            log::debug!(
+                "chat list: dropped {dropped} least recently updated conversation(s) past {}",
+                super::MAX_CHATS
+            );
         }
     }
 
@@ -254,6 +288,32 @@ mod tests {
         assert!(
             new["lastMessage"].as_object().unwrap().is_empty(),
             "nothing to keep for an unknown chat"
+        );
+    }
+
+    #[test]
+    fn the_index_keeps_at_most_as_many_chats_as_a_full_read_and_drops_the_quietest() {
+        let mut convs = Vec::new();
+        for n in 0..super::super::MAX_CHATS {
+            convs.push(json!({"id": format!("c{n}"), "lastMessage": {"content": "m"}}));
+        }
+        let mut index = ChatIndex::from_full(&json!({"conversations": convs}), |_| true, None);
+        assert_eq!(index.conversations().len(), super::super::MAX_CHATS);
+        // The oldest is written again, then one new chat arrives: the next-oldest is the one that goes.
+        index.merge(
+            &json!({"conversations": [
+                {"id": "c0", "lastMessage": {"content": "still"}},
+                {"id": "c-new", "lastMessage": {"content": "new"}}
+            ]}),
+            |_| true,
+        );
+        let all = index.conversations();
+        assert_eq!(all.len(), super::super::MAX_CHATS);
+        assert!(all.iter().any(|c| c["id"] == "c0"));
+        assert!(all.iter().any(|c| c["id"] == "c-new"));
+        assert!(
+            all.iter().all(|c| c["id"] != "c1"),
+            "the least recently updated chat waits for the next full read"
         );
     }
     #[test]

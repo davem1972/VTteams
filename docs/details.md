@@ -529,7 +529,8 @@ cache, and the browser profile, carries on past any failure and reports every on
 Some terminals cannot tell `Shift-Enter` or `Ctrl-Enter` from `Enter` (a plain terminal sends the same
 byte for all three; Windows Terminal locally, and kitty, WezTerm, foot, Ghostty, iTerm2 and other terminals that speak the
 kitty keyboard protocol, which vtteams asks for, can, over SSH too). `Ctrl-j` (new line) and `Ctrl-s` (send) work everywhere,
-and `Alt-Enter` works in most terminals; a newline is added inside an open code block either way. If you would rather
+and `Alt-Enter` works in most terminals. `Ctrl` together with `Alt` types the character (that is how Windows reports
+AltGr), so `Ctrl+Alt+S` does not send. A newline is added inside an open code block either way. If you would rather
 have `Enter` add a line and `Shift-Enter`/`Ctrl-Enter`/`Ctrl-s` send, set `enter = "newline"` (`--enter newline`,
 `VTTEAMS_ENTER`). `Ctrl-v` is usually your terminal's own paste (which vtteams
 receives as pasted text); the key itself is handled when the terminal passes it on.
@@ -543,7 +544,7 @@ back left-aligned. A table inside a quote is not aligned.
 
 ## Links
 
-A footnote shows the whole address, wrapped over as many rows as it needs, and clicking any of its rows opens all of it. Links are also marked as terminal hyperlinks (OSC 8), so Ctrl-click in Windows Terminal, iTerm2, kitty, WezTerm or a VTE terminal opens the whole address, even from a label a sender's client shortened with "…" (`hyperlinks = "off"` if your terminal prints them as stray characters).
+A footnote shows the whole address, wrapped over as many rows as it needs, and clicking any of its rows opens all of it. Links are also marked as terminal hyperlinks (OSC 8), so Ctrl-click in Windows Terminal, iTerm2, kitty, WezTerm or a VTE terminal opens the whole address, even from a label a sender's client shortened with "…" (`hyperlinks = "off"` if your terminal prints them as stray characters). A shortened label is marked only when the host and port it shows are the real ones, with or without a scheme. A label cut off in the middle of a host is not a hyperlink; the footnote still shows the address.
 
 ## People, presence and your own status
 

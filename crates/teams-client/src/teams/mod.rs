@@ -87,6 +87,12 @@ const MAX_INCREMENT_REFUSALS: u32 = 3;
 /// The most conversations one request is asked for. The service answered 500 (a whole account of 479 conversations in
 /// one answer) and refused 1000 with a 400, so 500 is as far as this has been checked.
 const MAX_CHATS: usize = 500;
+/// Most people of one chat that are stored or returned (a very large meeting): the rest are not asked about.
+const MAX_ROSTER: usize = 500;
+/// Display names and "already looked up" marks kept at once. Past this, the least recently stored person is
+/// forgotten and can be asked about again. A name and its mark are dropped together, so a forgotten person is not
+/// left permanently unnamed.
+const MAX_REMEMBERED_PEOPLE: usize = 4096;
 /// How long one API request, and one picture download, may take altogether.
 /// Where a picture or file named in a message is fetched from: the address, the credential (empty for none) and which
 /// hosts a redirect may go to.
@@ -270,6 +276,12 @@ pub struct TeamsBackend {
     client_version: String,
     /// Object ids already looked up, so ones the directory does not name are not asked about on every refresh.
     looked_up: Mutex<HashSet<String>>,
+    /// When each remembered person was last stored, shared by [`Self::names`] and [`Self::looked_up`].
+    people_touch: Mutex<HashMap<String, u64>>,
+    people_clock: AtomicU64,
+    /// When each roster was last stored, so a session past [`MAX_CHATS`] drops the quietest chat's people.
+    roster_touch: Mutex<HashMap<String, u64>>,
+    roster_clock: AtomicU64,
     /// Object ids a name lookup asked about that its answer left out (the service answered the rest, so it is not the
     /// lookup failing): accounts the directory no longer has, such as people who have left. `Member::not_in_directory`.
     unlisted: Mutex<HashSet<String>>,
@@ -399,6 +411,10 @@ impl TeamsBackend {
             max_chats: DEFAULT_CHATS,
             client_version: DEFAULT_CLIENT_VERSION.to_string(),
             looked_up: Mutex::new(HashSet::new()),
+            people_touch: Mutex::new(HashMap::new()),
+            people_clock: AtomicU64::new(1),
+            roster_touch: Mutex::new(HashMap::new()),
+            roster_clock: AtomicU64::new(1),
             unlisted: Mutex::new(HashSet::new()),
             unlisted_changes: AtomicU64::new(0),
             people_extras_refused: AtomicBool::new(false),
@@ -1526,7 +1542,65 @@ impl TeamsBackend {
                 .map(clean)
                 .filter(|n| !n.is_empty()),
         ) {
-            lock(&self.names).insert(id, name);
+            self.remember_name(id, name);
+        }
+    }
+
+    /// Remember one display name, and forget the least recently stored person once [`MAX_REMEMBERED_PEOPLE`] is passed.
+    /// The forgotten id is taken out of [`Self::looked_up`] too, so the next read can ask about them again.
+    fn remember_name(&self, id: String, name: String) {
+        let mut names = lock(&self.names);
+        let mut looked_up = lock(&self.looked_up);
+        let mut touch = lock(&self.people_touch);
+        self.touch_person(&mut touch, &id);
+        names.insert(id, name);
+        self.trim_people(&mut names, &mut looked_up, &mut touch);
+    }
+
+    /// Mark ids as looked up, under the same cap as [`Self::remember_name`].
+    fn mark_looked_up(&self, ids: impl IntoIterator<Item = String>) {
+        let mut names = lock(&self.names);
+        let mut looked_up = lock(&self.looked_up);
+        let mut touch = lock(&self.people_touch);
+        for id in ids {
+            self.touch_person(&mut touch, &id);
+            looked_up.insert(id);
+        }
+        self.trim_people(&mut names, &mut looked_up, &mut touch);
+    }
+
+    fn touch_person(&self, touch: &mut HashMap<String, u64>, id: &str) {
+        let stamp = self.people_clock.fetch_add(1, Ordering::Relaxed);
+        touch.insert(id.to_string(), stamp);
+    }
+
+    fn trim_people(
+        &self,
+        names: &mut HashMap<String, String>,
+        looked_up: &mut HashSet<String>,
+        touch: &mut HashMap<String, u64>,
+    ) {
+        touch.retain(|id, _| names.contains_key(id) || looked_up.contains(id));
+        // One cap for the two maps together. Each map staying at the cap still leaves every name and every looked-up
+        // id in memory when the sets do not overlap.
+        while names.len()
+            + looked_up
+                .iter()
+                .filter(|id| !names.contains_key(*id))
+                .count()
+            > MAX_REMEMBERED_PEOPLE
+        {
+            let victim = touch
+                .iter()
+                .filter(|(id, _)| names.contains_key(*id) || looked_up.contains(*id))
+                .min_by_key(|(_, stamp)| *stamp)
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            names.remove(&victim);
+            looked_up.remove(&victim);
+            touch.remove(&victim);
         }
     }
 
@@ -1668,15 +1742,17 @@ impl TeamsBackend {
             return Ok(());
         }
         // Each id once, in the order first seen: a chat list names the same person in many chats, and a request that
-        // repeats an id is longer than it needs to be.
+        // repeats an id is longer than it needs to be. The name map is locked before the looked-up set, which is the
+        // order `remember_name` uses; taking them the other way deadlocks against a chat-list thread that is learning
+        // a sender.
         let unknown: Vec<&String> = {
+            let names = lock(&self.names);
             let asked = lock(&self.looked_up);
             let mut seen = HashSet::new();
             ids.iter()
                 .filter(|i| {
-                    (named_too || self.name_of(i).is_empty())
-                        && !asked.contains(i.as_str())
-                        && seen.insert(*i)
+                    let unnamed = names.get(i.as_str()).is_none_or(String::is_empty);
+                    (named_too || unnamed) && !asked.contains(i.as_str()) && seen.insert(*i)
                 })
                 .collect()
         };
@@ -1766,8 +1842,8 @@ impl TeamsBackend {
                 }
             };
             let profiles = v["value"].as_array().map_or(0, Vec::len);
-            let mut names = lock(&self.names);
             let mut listed: HashSet<String> = HashSet::new();
+            let mut learned = Vec::new();
             for p in v["value"].as_array().into_iter().flatten() {
                 let Some(id) = p["mri"].as_str().and_then(mri) else {
                     continue;
@@ -1778,10 +1854,12 @@ impl TeamsBackend {
                     .map(clean)
                     .filter(|n| !n.is_empty())
                 {
-                    names.insert(id, name);
+                    learned.push((id, name));
                 }
             }
-            drop(names);
+            for (id, name) in learned {
+                self.remember_name(id, name);
+            }
             // An answer that lists nobody says nothing about anyone: it may be the service, not the people.
             let left_out = if listed.is_empty() {
                 0
@@ -1806,7 +1884,7 @@ impl TeamsBackend {
                 "names: {shape}, {profiles} profile(s) back, {left_out} not in the directory, {} ms",
                 started.elapsed().as_millis()
             );
-            lock(&self.looked_up).extend(batch.iter().map(|id| (*id).clone()));
+            self.mark_looked_up(batch.iter().map(|id| (*id).clone()));
             answered = true;
             self.lookup_failures.store(0, Ordering::Relaxed);
         }
@@ -1820,7 +1898,7 @@ impl TeamsBackend {
                 "names: gave up on {} id(s) the service could not look up",
                 suspects.len()
             );
-            lock(&self.looked_up).extend(suspects.into_iter().cloned());
+            self.mark_looked_up(suspects.into_iter().cloned());
         } else {
             // Nothing was answered, so this is the service (or the network) and not any one id: try again later.
             self.pause_lookups();
@@ -1831,12 +1909,44 @@ impl TeamsBackend {
 
     /// Keep the roster the service has just given for `chat_id`, stamped with now. Returns whether it is new or
     /// differs from the one held, that is whether a title could come out differently.
-    fn store_roster(&self, chat_id: String, member_ids: Vec<String>) -> bool {
+    fn store_roster(&self, chat_id: String, mut member_ids: Vec<String>) -> bool {
+        member_ids.truncate(MAX_ROSTER);
         let mut known = lock(&self.members);
-        lock(&self.roster_read_at).insert(chat_id.clone(), Utc::now());
+        let mut read_at = lock(&self.roster_read_at);
+        let mut touch = lock(&self.roster_touch);
+        self.touch_roster(&mut touch, &chat_id);
+        read_at.insert(chat_id.clone(), Utc::now());
         let changed = known.get(&chat_id) != Some(&member_ids);
         known.insert(chat_id, member_ids);
+        self.trim_rosters(&mut known, &mut read_at, &mut touch);
         changed
+    }
+
+    fn touch_roster(&self, touch: &mut HashMap<String, u64>, chat_id: &str) {
+        let stamp = self.roster_clock.fetch_add(1, Ordering::Relaxed);
+        touch.insert(chat_id.to_string(), stamp);
+    }
+
+    fn trim_rosters(
+        &self,
+        known: &mut HashMap<String, Vec<String>>,
+        read_at: &mut HashMap<String, DateTime<Utc>>,
+        touch: &mut HashMap<String, u64>,
+    ) {
+        touch.retain(|id, _| known.contains_key(id));
+        while known.len() > MAX_CHATS {
+            let victim = touch
+                .iter()
+                .filter(|(id, _)| known.contains_key(*id))
+                .min_by_key(|(_, stamp)| *stamp)
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            known.remove(&victim);
+            read_at.remove(&victim);
+            touch.remove(&victim);
+        }
     }
 
     /// Whether the roster of `chat_id` has to be read: none is held, or the one held was read long ago. A roster with
@@ -2279,8 +2389,6 @@ impl Backend for TeamsBackend {
     }
 
     fn members(&self, chat_id: &str) -> Result<Vec<Member>> {
-        /// Most people of one chat that are returned (a very large meeting): the rest are not asked about.
-        const MAX_ROSTER: usize = 500;
         let live = self.live(None)?;
         // A person asked, so a roster that has grown old is read again; if that fails the old one is better than none.
         let (known, stale) = {
@@ -3053,15 +3161,20 @@ impl Backend for TeamsBackend {
         let mut known = lock(&self.members);
         let mut read_at = lock(&self.roster_read_at);
         let mut seeded = 0;
+        let mut touch = lock(&self.roster_touch);
         for r in rosters {
             if known.contains_key(&r.chat_id) {
                 continue;
             }
+            let mut member_ids = r.member_ids;
+            member_ids.truncate(MAX_ROSTER);
             // A time in the future, from a clock that was wrong, is not trusted to say how old the roster is.
             read_at.insert(r.chat_id.clone(), r.read_at.min(now));
-            known.insert(r.chat_id, r.member_ids);
+            self.touch_roster(&mut touch, &r.chat_id);
+            known.insert(r.chat_id, member_ids);
             seeded += 1;
         }
+        self.trim_rosters(&mut known, &mut read_at, &mut touch);
         log::debug!("chat titles: {seeded} roster(s) from the last session");
     }
 
@@ -6929,6 +7042,53 @@ mod tests {
         b.resolve_names(&live, &ids, false).unwrap();
         assert_eq!(server.seen().len(), 5, "no further request");
         assert!(lock(&b.lookup_paused_until).is_none());
+    }
+
+    #[test]
+    fn remembered_people_and_rosters_stay_within_a_cap() {
+        let server = serve(vec![]);
+        let b = backend(&server);
+        b.learn(&json!({"from": "8:orgid:old", "imdisplayname": "Old"}));
+        b.mark_looked_up(std::iter::once("old".to_string()));
+        for n in 0..MAX_REMEMBERED_PEOPLE {
+            b.learn(&json!({
+                "from": format!("8:orgid:n{n}"),
+                "imdisplayname": "N"
+            }));
+        }
+        assert_eq!(lock(&b.names).len(), MAX_REMEMBERED_PEOPLE);
+        assert!(
+            b.name_of("old").is_empty(),
+            "the quietest name is forgotten"
+        );
+        assert!(
+            !lock(&b.looked_up).contains("old"),
+            "forgetting a name also forgets that it was looked up"
+        );
+        assert!(lock(&b.names).contains_key(&format!("n{}", MAX_REMEMBERED_PEOPLE - 1)));
+        b.mark_looked_up((0..MAX_REMEMBERED_PEOPLE).map(|n| format!("asked{n}")));
+        let names = lock(&b.names);
+        let asked = lock(&b.looked_up);
+        let union = names.len() + asked.iter().filter(|id| !names.contains_key(*id)).count();
+        assert!(
+            union <= MAX_REMEMBERED_PEOPLE,
+            "names and looked-up ids share one cap, got {union}"
+        );
+        assert!(asked.contains(&format!("asked{}", MAX_REMEMBERED_PEOPLE - 1)));
+        drop(asked);
+        drop(names);
+
+        for n in 0..=MAX_CHATS {
+            b.store_roster(format!("c{n}"), vec!["m".into(); MAX_ROSTER + 100]);
+        }
+        assert_eq!(lock(&b.members).len(), MAX_CHATS);
+        assert!(!lock(&b.members).contains_key("c0"));
+        assert!(!lock(&b.roster_read_at).contains_key("c0"));
+        assert_eq!(lock(&b.members)[&format!("c{MAX_CHATS}")].len(), MAX_ROSTER);
+        b.store_roster("c0".into(), vec!["back".into()]);
+        assert!(lock(&b.members).contains_key("c0"));
+        assert!(!lock(&b.members).contains_key("c1"));
+        assert!(!lock(&b.roster_read_at).contains_key("c1"));
     }
 
     #[test]

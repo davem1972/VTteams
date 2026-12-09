@@ -30,8 +30,11 @@ update it in the same change when the mechanism changes. Facts about the service
   set). A link's label in the text and each row of its `[n]` entry are marked with OSC 8, so Ctrl-click opens the whole
   address. The address must pass `hyperlink::target`: `http(s)`/`mailto:`, printable ASCII only (nothing can end the
   sequence), at most `MAX_TARGET` bytes, a `mailto:`'s parameters dropped; anything else is not marked. A label that
-  reads as a different address is never marked (`render::label_may_link`; an address shortened with "…" counts as the
-  same one), so a link never leads somewhere other than what it says; its `[n]` entry still is. Positions travel through
+  reads as a different address is never marked (`render::label_may_link`). An address shortened with "…" or "..." counts
+  as the same one only when the host and port shown before the ellipsis are the destination's; a cut inside the host
+  (`login.microsoft` of `login.microsoft.com.example`) is not marked. That includes a host with no scheme, and a scheme
+  hidden behind an invisible character. Its `[n]` entry still is, so a link never leads
+  somewhere other than what it says. Positions travel through
   termimad's wrapping as an `inline_style::Format::link` marker (`apply_linked`), become `Transcript::link_cells`, and
   `ui::prepare` plans the visible ones (`View.links`; none while a popup, overlay or the mention list is open, none
   under the hint labels). ratatui has no hyperlink type: `hyperlink::mark` puts the whole link in a run's first cell
@@ -235,7 +238,9 @@ sign-in browser, which is the browser's own.
 - After the first full read the backend asks only for what changed and returns the same whole page or list
   (`teams/incremental.rs`). Messages: `startTime` = newest version seen minus a margin; a message's `version` changes on
   edit, reaction and delete, so those come back; the remembered page is trimmed to `KEEP` and a trim forces a full read.
-  Chat list: follow the `syncState` link one step per call and merge by id (`ChatIndex`).
+  Chat list: follow the `syncState` link one step per call and merge by id (`ChatIndex`). The index keeps at most
+  `MAX_CHATS` (500, the full-read page): past that the least recently updated conversation is dropped until the next
+  full read.
 - A full read happens on a schedule (`FULL_REFRESH`, 5 minutes, for a chat's messages and the favourites;
   `FULL_REFRESH_CHATS`, 30 minutes, for the chat list, whose full answer is hundreds of kilobytes and whose feed
   carries every change), when an answer has 50 or more items (it may be cut short), and after a 4xx to an incremental
@@ -374,8 +379,9 @@ sign-in browser, which is the browser's own.
   "You" first, then first names (full names when two share one), at most `REACTORS_SHOWN`, then "+N" (named but not
   shown, unknown, or counted without a name); names missing from the backend come from the chat's people and loaded
   senders (`App` passes them as `known_names`); nothing when nobody can be named. Rows break between reactions only, and
-  one too wide for a row has its names cut. The formatted names are part of `message_key`, so a name that arrives later
-  redraws the message.
+  one too wide for a row has its names cut. The formatted names and the signed-in id are part of `message_key`, and the
+  id is part of `TranscriptKey`, so a name that arrives later, or another account in the same process, redraws the
+  message.
 ## Editing
 
 - `F4`, vim `e`, and `Up` in an empty standard-keymap box call `begin_edit` (`app/edit.rs`): yours, sent and not deleted
@@ -515,7 +521,7 @@ sign-in browser, which is the browser's own.
   (`starts`/`ends`/`links` index messages only) and the chat's own data is never written to. Rows go through
   `render::render_body`, the Teams message pipeline, after `inline_style::strip`; no URL is fetchable, so an image an
   agent names is only listed. A block is set apart by a dotted `┆` bar and its prompt row is labelled "Prompt".
-  `Interleaved::key` (`overlay_key`: rows' kind/turn/status/text length and times, plus the spinner for a running tool)
+  `Interleaved::key` (`overlay_key`: rows' kind, turn, status, text and times, plus the spinner for a running tool)
   is what makes `ChatState::layout` rebuild; zero means no overlay. Tool calls are one row each, updated in place.
 - **Turn times** (`agent::transcript::Transcript::turn_times`) are when each turn began, kept with the saved session
   (`SavedSession::turns`, times only) because the agent's replay carries none; `expect_turn_times` gives them back at
@@ -748,7 +754,9 @@ sign-in browser, which is the browser's own.
   cannot, so a partly visible picture stays block art there). A changed `rect` or `rows` is a new placement; an
   unchanged one writes nothing. The transcript's hint labels do not cut a picture (Sixel/iTerm2 redraw the label cells
   over it, Kitty places it under text). Streams are bounded (`MAX_STREAM_BYTES`); encoding runs on `vtteams-encode`;
-  `present::emergency_cleanup` runs on every exit and from the panic hook. `vtteams --terminal-report` prints what a
+  `present::emergency_cleanup` runs on every exit and from the panic hook. An encoding result is kept only when that
+  slot is still the request that was started (`generation` on the slot and on `Ev::Encoded`); the lookup key stays the
+  URL, protocol and pixel size, so a finished picture is found again on the next frame. `vtteams --terminal-report` prints what a
   terminal answers, escaped (`report::escape`).
 
 ## The editor and keymaps
@@ -844,12 +852,14 @@ sign-in browser, which is the browser's own.
   is learned only from someone's message or the bulk lookup, so a group whose newest message was your own had nobody
   named for the first few seconds; `receive` therefore gives a member with no name the name the previous list (the cache
   on a first read) held for that id, in any chat, and a name the service does give replaces it.
-- **A roster is used until it is a day old.** `store_roster` stamps each answer (`roster_read_at`, taken after
+- **A roster is used until it is a day old.** `store_roster` keeps at most `MAX_ROSTER` (500) people and at most
+  `MAX_CHATS` (500) chats, stamps each answer (`roster_read_at`, taken after
   `members`), and `roster_wanted` is what the list read and `members()` ask: no roster, or one read `roster_max_age()`
   (24 h) ago, is read; one with no stamp (given with the list) never is. The old roster shows until the new one is in,
   and `members()` keeps it if the read fails. A new session is seeded from the cache with the previous session's
   stamps, so a start reads only the rosters that have aged out or are new; before that every start read each unnamed
-  group again, the burst that got a 429. `PushHint::Titles` follows only a roster that came out different
+  group again, the burst that got a 429. A chat dropped because the roster map is full is read again the next time it
+  is opened (`roster_read_at` goes with it). `PushHint::Titles` follows only a roster that came out different
   (`store_roster` says so), so a re-read that changed nothing does not cost a list read. Names are not seeded into the
   backend: the list read looks every id up in bulk (50 a request) anyway, and the titles meanwhile come from the cache's
   names through `receive`.
@@ -865,7 +875,10 @@ sign-in browser, which is the browser's own.
   the sender line of their messages draw them with `ui::unlisted_style` (dim, italic, not bold). The set is part of
   `TranscriptKey` and of the cached member (`not_in_directory`, absent in older caches). Whether everyone left out is a
   deleted account is not verified.
-- **Name lookups** (`resolve_names`) split a batch that fails with a 5xx in halves for a bounded time (`SPLIT_BUDGET`),
+- **Name lookups** (`resolve_names`) keep at most `MAX_REMEMBERED_PEOPLE` (4096) people across the name map and the
+  looked-up set together. Past that, the least recently stored person is dropped from both, so a forgotten name is
+  asked about again instead of staying blank. The name map is locked before the looked-up set, including while deciding
+  who still needs a lookup. They split a batch that fails with a 5xx in halves for a bounded time (`SPLIT_BUDGET`),
   write an id off only if some other lookup in the call was answered, and never hold up the chat list
   (`TeamsBackend::attach` runs them on one `teams-names` thread). **Reads are repeated, writes never:**
   `http::call_json` (GET) and `fetch_image` resend up to `RECONNECTS` times on `connection_dropped` (not a refusal, DNS
@@ -882,7 +895,11 @@ The rules are in `AGENTS.md`; these are the details behind them.
   sign-in lost. Pauses (`REFUSAL_PAUSE`, `RENEWAL_PAUSE`) come after, never instead. When adding a failure path ask:
   what is the first thing that could repair this, and who is told if it cannot be repaired?
 - **Remote content is hostile input.** All free text from the network passes `teams_client::clean` at the library
-  boundary and `html_to_plain`/`convert::tidy`; do not render remote text without that. `inline_style::strip` removes
+  boundary and `html_to_plain`/`convert::tidy`; do not render remote text without that. `clean` drops C0/C1 controls
+  other than newline and tab, bidi overrides, tag characters, and the line and paragraph separators U+2028 and U+2029
+  (they are not controls, and they are dropped rather than turned into extra newlines). `render::visible_destination`
+  still escapes any that reach a drawn span. A form, and assistant transcript text, map them to newlines before
+  `clean`, so those line breaks stay. `inline_style::strip` removes
   the private-use marker range from HTML, text, subjects, code and anything copied or quoted, including attachment and
   card names (`convert::escape_name`, which also swaps literal brackets for look-alikes so a name cannot read as a
   second link). Remote text never reaches an escape sequence, with one exception: a link's address inside an OSC 8
@@ -902,8 +919,8 @@ The rules are in `AGENTS.md`; these are the details behind them.
   case. `--demo`, `--dump` and helpers are flag-only; `--record-shapes`, `--log-headers` and `--config` also read a
   variable but are not settings rows. A flag's value is never another option (`--browser --teams` is an error).
 - **AltGr** is reported by Windows as Ctrl+Alt: `input::types_text` and `ctrl_shortcut` read Ctrl+Alt as text and Ctrl
-  alone as a shortcut. Pasted text goes to the open popup (ignored), else the command panel, the chat filter, then the
-  editor.
+  alone as a shortcut. The editor's send shortcut is the same (`Editor::handle_key`: Ctrl+S without Alt). Pasted text
+  goes to the open popup (ignored), else the command panel, the chat filter, then the editor.
 - **Windows.** The ACP child is started with a console of its own and no window (`agent/guard.rs`, `CREATE_NO_WINDOW`):
   sharing ours let Claude Code's own name, `claude`, become the console's title and so the Windows Terminal tab's, and
   would let anything it starts change our console modes or receive our Ctrl-C. No `unsafe` anywhere, so no
@@ -983,5 +1000,5 @@ The rules are in `AGENTS.md`; these are the details behind them.
 - Known and accepted, graphics: a pre-1.22 Windows Terminal that does not answer is trusted by `WT_SESSION` and would
   print garbage (use `images = "blocks"`); a terminal reply arriving after the start-up wait would be typed into the
   editor; a cell size from a reply or `cell_pixels` is not refreshed after a font-size change; selecting a message with
-  a graphics picture does not tint its rows; a stale encode result can be accepted for a re-queued picture key; the
+  a graphics picture does not tint its rows; the
   Windows console code page can garble multibyte overlay labels.

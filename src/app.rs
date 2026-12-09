@@ -285,6 +285,8 @@ pub enum Ev {
     /// A picture was encoded for the terminal's graphics protocol, or could not be (as text for the log).
     Encoded {
         key: gfx::EncodeKey,
+        /// The request that was started. A newer encoding of the same picture keeps its own.
+        generation: u64,
         result: Result<Arc<crate::gfx::encode::Encoded>, String>,
     },
     /// The service was told a chat is read up to a message.
@@ -3690,7 +3692,11 @@ impl App {
                 }
                 self.images.complete(&url, state);
             }
-            Ev::Encoded { key, result } => self.on_encoded(key, result),
+            Ev::Encoded {
+                key,
+                generation,
+                result,
+            } => self.on_encoded(key, generation, result),
         }
     }
 

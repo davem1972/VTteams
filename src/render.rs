@@ -369,22 +369,142 @@ fn same_address(text: &str, dest: &str) -> bool {
     plain(text) == plain(dest)
 }
 
+/// Host and port of an `http(s)` or `www.` address. `None` when `text` is not one, or the host cannot be taken
+/// (then a shortened label is not marked).
+fn authority(text: &str) -> Option<(String, Option<String>)> {
+    let t = text.trim().to_ascii_lowercase();
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .or_else(|| t.strip_prefix("www."))?;
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    if rest.is_empty() {
+        return None;
+    }
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, host)) if !host.is_empty() => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    if let Some(host) = hostport.strip_prefix('[') {
+        let end = host.find(']')?;
+        let name = &host[..end];
+        if name.is_empty() {
+            return None;
+        }
+        let after = &host[end + 1..];
+        let port = if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(port.to_string())
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        return Some((name.to_string(), port));
+    }
+    if let Some((host, port)) = hostport.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host.to_string(), Some(port.to_string())));
+    }
+    if hostport.is_empty() {
+        return None;
+    }
+    Some((hostport.to_string(), None))
+}
+
 /// Whether `text` is the start of the address `dest` cut short with an ellipsis, the way a sender's client shortens a
-/// long address it shows (Markdown's backslash escapes aside, and ignoring case).
+/// long address it shows (Markdown's backslash escapes aside, and ignoring case). The host and port shown before the
+/// ellipsis must be the destination's: a prefix cut inside the host (`login.microsoft` of `login.microsoft.com.example`)
+/// is a different address and is not marked.
 fn shortened_address(text: &str, dest: &str) -> bool {
     let t = text.trim().replace('\\', "");
     let Some(start) = t.strip_suffix('…').or_else(|| t.strip_suffix("...")) else {
         return false;
     };
-    let start = start.to_ascii_lowercase();
-    !start.is_empty() && dest.to_ascii_lowercase().starts_with(&start)
+    let start_lower = start.to_ascii_lowercase();
+    if start_lower.is_empty() || !dest.to_ascii_lowercase().starts_with(&start_lower) {
+        return false;
+    }
+    match (authority(start), authority(dest)) {
+        (Some((host, port)), Some((dest_host, dest_port))) => {
+            host == dest_host && port == dest_port
+        }
+        _ => false,
+    }
+}
+
+/// A character that is not a C0/C1 control but still starts a new row in a terminal.
+fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Characters a reader does not see. They must not hide a scheme from the host check (`https://…` with U+200B in
+/// front still reads as that address).
+fn ignorable_in_label(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+fn without_ignorables(text: &str) -> String {
+    text.chars().filter(|c| !ignorable_in_label(*c)).collect()
+}
+
+/// The text before a trailing ellipsis, with Markdown backslashes removed, when `text` is cut short that way.
+fn shortened_start(text: &str) -> Option<String> {
+    let t = text.trim().replace('\\', "");
+    let start = t.strip_suffix('…').or_else(|| t.strip_suffix("..."))?;
+    let start = start.trim();
+    if start.is_empty() {
+        None
+    } else {
+        Some(start.to_string())
+    }
 }
 
 /// Whether the label `text` of a link to `dest` may itself be made a link to `dest` in the terminal: anything but an
 /// address that names a different one, which would send a reader somewhere other than what they read (that label is
-/// still numbered, and the `[n]` list says where it really goes).
+/// still numbered, and the `[n]` list says where it really goes). A shortened host with no scheme
+/// (`login.microsoft.com…`) is still that host.
 fn label_may_link(text: &str, dest: &str) -> bool {
-    !looks_like_address(text) || same_address(text, dest) || shortened_address(text, dest)
+    let shown = without_ignorables(text);
+    if looks_like_address(&shown) {
+        return same_address(&shown, dest) || shortened_address(&shown, dest);
+    }
+    // No scheme. A dotted token cut with an ellipsis is still a host the reader can take for the destination.
+    // An ordinary sentence (`see the notes…`) has a space, so it is left as a link. A no-break space is not a space
+    // here: it stays in the token, the host does not match, and the label is not marked.
+    if let Some(start) = shortened_start(&shown)
+        && !start.chars().any(|c| c == ' ' || c == '\t')
+        && start.contains('.')
+        && let (Some((host, port)), Some((dest_host, dest_port))) =
+            (authority(&format!("https://{start}")), authority(dest))
+    {
+        // A no-break space or anything else that is not part of a host stays in the token. That is not the
+        // destination's host, so the label is not marked. A shown host that is only a prefix of the destination's
+        // (`login.microsoft.com` of `login.microsoft.com.attacker.example`, or port `443` of `4433`) is not marked
+        // either. A different dotted token (`report.pdf…`) is not that prefix, and stays a link.
+        let plain = host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        let host_cut = dest_host.starts_with(&host) && dest_host.len() != host.len();
+        let port_cut = host == dest_host && port != dest_port;
+        return plain && !host_cut && !port_cut;
+    }
+    true
 }
 
 /// Position of the first `)` in `md[from..]` that is not escaped with a backslash, or `None` if there is none.
@@ -506,14 +626,15 @@ fn number_links_marked(md: &str, links: &mut Vec<String>, mark: bool) -> String 
             continue;
         };
         out.push_str(&md[done..open]);
-        let text = text.replace('\n', " ");
+        let text = text.replace(['\n', '\u{2028}', '\u{2029}'], " ");
         let ok = ["http://", "https://", "mailto:"]
             .iter()
             .any(|p| dest.starts_with(p));
+        let dest_ok = !dest.chars().any(|c| c.is_control() || is_line_separator(c));
         // Text that looks like an address but names a different one is numbered like any other label, so the real
         // destination is what the link list (and the status line on opening) shows.
         if ok
-            && !dest.chars().any(char::is_control)
+            && dest_ok
             && !text.trim().is_empty()
             && !(looks_like_address(&text) && same_address(&text, &dest))
         {
@@ -522,7 +643,7 @@ fn number_links_marked(md: &str, links: &mut Vec<String>, mark: bool) -> String 
             // (as it is for `[https://a](https://b)`, the mismatch case above), gluing the number onto it
             // makes it read, and get matched by a terminal's own URL detector, as part of the address.
             out.push_str(&format!("{} [{n}]", link_label(&text, n, &dest)));
-        } else if ok && !dest.chars().any(char::is_control) {
+        } else if ok && dest_ok {
             // Link text is the URL itself (or empty): keep it visible and openable.
             let n = link_number(links, &dest);
             let shown = if text.trim().is_empty() { &dest } else { &text };
@@ -902,7 +1023,9 @@ fn visible_destination(destination: &str) -> String {
             || crate::inline_style::is_marker(c)
             || matches!(
                 c,
-                '\u{202A}'..='\u{202E}'
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
                     | '\u{2066}'..='\u{2069}'
                     | '\u{200E}'
                     | '\u{200F}'
@@ -1203,6 +1326,92 @@ mod tests {
                 code: "print(1)".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_shortened_label_must_show_the_destination_host_and_port() {
+        let real = "https://code.example.com/group/project/-/blob/main/src/main/module/Service/Dispatch.cls";
+        assert!(shortened_address(
+            "https://code.example.com/group/project/-/blob/main/src/ma…",
+            real
+        ));
+        assert!(shortened_address(
+            "https://login.microsoft.com…",
+            "https://login.microsoft.com/path"
+        ));
+        assert!(shortened_address(
+            "https://example.com:8443/a…",
+            "https://example.com:8443/abc"
+        ));
+        assert!(!shortened_address(
+            "https://login.microsoft.com…",
+            "https://login.microsoft.com.attacker.example/phish"
+        ));
+        assert!(!shortened_address(
+            "https://login.micro…",
+            "https://login.microsoft.com/a"
+        ));
+        assert!(!shortened_address(
+            "https://example.com:8…",
+            "https://example.com:8443/x"
+        ));
+        assert!(!shortened_address("http://…", "http://example.com/a"));
+        assert!(!label_may_link(
+            "https://login.microsoft.com…",
+            "https://login.microsoft.com.attacker.example/phish"
+        ));
+        assert!(!label_may_link(
+            "\u{200B}https://login.microsoft.com…",
+            "https://login.microsoft.com.attacker.example/phish"
+        ));
+        assert!(!label_may_link(
+            "login.microsoft.com…",
+            "https://login.microsoft.com.attacker.example/phish"
+        ));
+        assert!(!label_may_link(
+            "login.microsoft.com\u{00A0}…",
+            "https://login.microsoft.com.attacker.example/phish"
+        ));
+        assert!(label_may_link(
+            "code.example.com/group/project/-/blob/main/src/ma…",
+            real
+        ));
+        assert!(label_may_link(
+            "see the notes…",
+            "https://example.com/notes/in/full"
+        ));
+        assert!(label_may_link(
+            "report.pdf…",
+            "https://files.example/files/report.pdf"
+        ));
+        assert!(!label_may_link(
+            "example.com:443…",
+            "https://example.com:4433/x"
+        ));
+    }
+
+    #[test]
+    fn a_line_separator_is_not_left_in_a_cell() {
+        let store = ImageStore::default();
+        let ctx = Ctx {
+            images: &store,
+            mode: ImgMode::DEFAULT,
+            spinner: "⠋",
+            fetchable: &|_| false,
+            keymap: crate::editor::Keymap::default(),
+        };
+        let rendered = render_body("a\u{2028}b\u{2029}c", 40, &ctx);
+        let shown = rendered
+            .lines
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !shown.contains('\u{2028}') && !shown.contains('\u{2029}'),
+            "{shown}"
+        );
+        assert!(shown.contains("2028") && shown.contains("2029"), "{shown}");
     }
 
     #[test]

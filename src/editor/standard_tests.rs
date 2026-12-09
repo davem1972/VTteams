@@ -142,6 +142,15 @@ fn typing_inserts_and_enter_sends() {
 }
 
 #[test]
+fn ctrl_alt_s_types_the_character_and_ctrl_s_still_sends() {
+    let mut ed = editor("");
+    assert_eq!(run(&mut ed, "hi<C-A-s>"), []);
+    assert_eq!(ed.text(), "his", "AltGr+s is text, as on Windows");
+    assert_eq!(run(&mut ed, "<C-s>"), [EditorAction::Send]);
+    assert_eq!(ed.text(), "his");
+}
+
+#[test]
 fn shift_ctrl_or_alt_enter_and_ctrl_j_add_a_line() {
     for newline in ["<S-CR>", "<C-CR>", "<A-CR>", "<C-j>"] {
         let mut ed = editor("");

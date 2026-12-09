@@ -668,7 +668,9 @@ impl Editor {
             return EditorAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('s') {
+        // Ctrl+Alt is AltGr, which types a character. Ctrl alone (with or without Shift) sends.
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt && key.code == KeyCode::Char('s') {
             return EditorAction::Send;
         }
         if self.keymap == Keymap::Standard {

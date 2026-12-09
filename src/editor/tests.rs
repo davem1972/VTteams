@@ -249,6 +249,25 @@ fn send_actions() {
 }
 
 #[test]
+fn ctrl_alt_s_does_not_send() {
+    let mut e = ed("");
+    assert_eq!(run(&mut e, "i"), EditorAction::None);
+    let action = e.handle_key(key(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_ne!(action, EditorAction::Send);
+    assert_eq!(e.text(), "s");
+    run(&mut e, "<Esc>");
+    let action = e.handle_key(key(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_ne!(action, EditorAction::Send);
+    assert_eq!(e.text(), "s");
+}
+
+#[test]
 fn escape_action_only_when_idle() {
     let mut e = ed("hi");
     assert_eq!(run(&mut e, "<Esc>"), EditorAction::Escape);
