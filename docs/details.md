@@ -91,7 +91,19 @@ them (a link's address is visible, which the plain-text form hid), without the t
 characters with `body_truncated` set. A message that was not HTML is Markdown with its own `*`, `_`, `` ` `` and `\` escaped.
 Control, bidi and invisible tag characters are removed first, as everywhere. A search hit from the service has a plain-text
 `preview`. Write tools' `body` is described to the agent as Markdown, so what it reads and what it writes are the same
-language. A chat or channel
+language.
+
+Times and people. The briefing carries no clock, because a session runs for hours. Each message's `created`, a search
+hit's `sent` and the `now` and `weekday` of every result that carries messages (and of `teams_me`) are in your local
+time with its UTC offset, and the briefing says to take the time of day from them before writing "this morning" or
+"tomorrow". `teams_find_people` takes a name or an email address and returns up to 10 people from the directory, each
+with `id`, `name`, `email`, `title_and_department` and `office` (no phone number), and `more_matches` when there were
+more; it is the same lookup as the user search, and is loaded upfront. The briefing says to use it before writing to or
+about a person, matching on the `sender_id` of their messages because names are shared. The directory gives no time zone,
+so none is returned and the tool's description says not to guess one from an office. The fields are text other people
+wrote, and are cleaned and treated as data like a message. An assistant bound to one chat may use it.
+
+A chat or channel
 assistant adds the conversation id and says to use it for "this chat", and, unless the chat allows all chats, that it
 can reach only that conversation and how the person can allow more. The id is passed only if it is made of letters, digits and
 `:@._;=-` (at most 256 bytes), and a title is never included, because other people write titles. The tab shows only what the
@@ -213,7 +225,8 @@ existing schedule. The chat that is open is read, and marked read, as any chat i
 An assistant bound to a chat or channel may read only that conversation. Before a tool runs, vtteams compares the
 `conversation_id` of `teams_read_messages`, `teams_search` and `teams_wait_for_messages` with the bound conversation's id
 (an exact match), and refuses a different one, and also `teams_list_chats`, `teams_list_teams` and any tool it does not
-know, with a result that says why and how to allow more; nothing is read or started. `teams_me` is not limited. The
+know, with a result that says why and how to allow more; nothing is read or started. `teams_me` and `teams_find_people`
+are not limited. The
 chat's "Reach all chats" setting (off by default) removes the limit for that chat at once; turning it off again ends the
 session's waiting watches. The main session and a workspace session are bound to nothing and are not limited. The limit
 does not cover writes, each of which is a draft you review with its recipient named, or what the agent reads with its own
@@ -340,7 +353,7 @@ observed is marked *(unverified)*.
   by `ENABLE_TOOL_SEARCH=false`). An agent that is not told to load them answers from the files in its working directory.
 - A tool entry in `tools/list` with `"_meta": {"anthropic/alwaysLoad": true}` loads upfront (Claude Code 2.1.285 and
   later; the person configuring the server can override it). vtteams sets it on the read tools (`teams_list_chats`,
-  `teams_read_messages`, `teams_search`, `teams_me`, `teams_list_teams`) and not on the write tools, because each upfront
+  `teams_read_messages`, `teams_search`, `teams_me`, `teams_find_people`, `teams_list_teams`) and not on the write tools, because each upfront
   tool costs context on every turn. Other agents ignore a `_meta` key they do not know. The first prompt of a session also
   tells the agent to load the tools if they are listed by name only.
 

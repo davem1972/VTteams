@@ -58,6 +58,14 @@ update it in the same change when the mechanism changes. Facts about the service
   to read, as it could always carry any text; the rules for message text as data, and approval of every write, are
   unchanged. Local search still matches against `preview_text`, and a service hit's `preview` stays plain text. Not
   verified: whether an agent that reads Markdown writes Markdown more often.
+- **An assistant is given the time and can look people up.** `with_clock` adds `now` and `weekday` (local time, UTC
+  offset) to the results that carry messages and to `teams_me`; `created` and `sent` are written by `local_time`. The
+  clock is in the result, not the briefing, which is written once. `teams_find_people` runs `Backend::find_people` on the
+  interactive lane (`Operation::People`) and shapes at most `MAX_PEOPLE` rows without the phone number; `scope.rs` lets a
+  bound assistant call it, a decision and not a default (the directory is not a conversation), so a stricter reading
+  changes that line and its test. Throttling of this call is not tracked as the chat reads are: an error is returned to the
+  agent. Not verified: a time zone for a person (no call we make returns one; Graph's `mailboxSettings` would need its
+  own scope), and a team's description or a meeting's subject, which nothing reads yet.
 - **A session approval covers only turns the person is part of.** `App::session_approval_withheld` names the cases
   where `assistant_confirm = session` must not skip the dialog: a session in `AgentHost::watching_turns` (its turn has
   called `teams_wait_for_messages`, set in `start_watch` even for a refused call and cleared at `PromptFinished`); one

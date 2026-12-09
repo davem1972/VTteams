@@ -57,6 +57,9 @@ impl<'a> Reach<'a> {
         match tool {
             // The person's own name and id, which the agent is given anyway when it writes as them.
             "teams_me" => None,
+            // The directory is not a conversation: it is the same list the person sees when they search for someone, and
+            // it is what lets an assistant that may reach only this chat address the people in it.
+            "teams_find_people" => None,
             "teams_read_messages" | "teams_search" | "teams_wait_for_messages" => {
                 match arguments.get("conversation_id") {
                     Some(Value::String(id)) if id == own => None,
@@ -124,6 +127,11 @@ mod tests {
             assert_eq!(reach.refusal(tool, &json!({})), Some(LISTING), "{tool}");
         }
         assert_eq!(reach.refusal("teams_me", &json!({})), None);
+        // The directory is not a conversation, so a bound assistant can still look up the people it writes to.
+        assert_eq!(
+            reach.refusal("teams_find_people", &json!({ "query": "mo" })),
+            None
+        );
     }
 
     #[test]
