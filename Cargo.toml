@@ -108,7 +108,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
-agent-client-protocol = { version = "=5.7.0", features = ["process"] }
+agent-client-protocol = { version = "=5.9.0", features = ["process"] }
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
